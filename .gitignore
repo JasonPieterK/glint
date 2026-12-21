@@ -1,0 +1,7 @@
+target/
+.env*
+vendor/
+*.log
+dist/
+node_modules/
+reference/opensky/node_modules/
