@@ -58,7 +58,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         tool(
             "scroll",
-            "Scroll the window under the mouse.",
+            "Scroll the front window.",
             json!({
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
                 "amount": { "type": "integer", "minimum": 1, "maximum": 50 }

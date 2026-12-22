@@ -32,6 +32,8 @@ const SPEECH_LANGS: [(&str, &str); 5] = [
 
 /// Hotkeys another program owns, as of the last registration.
 pub static TAKEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The key dictation uses when its own is taken.
+pub static FALLBACK: std::sync::Mutex<Option<&str>> = std::sync::Mutex::new(None);
 
 // ---- pure logic ----
 
@@ -1101,13 +1103,19 @@ impl App {
             }
             let bad = glint_win::hotkey::parse_hotkey(v).is_none();
             let taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).contains(v);
+            let mut taken_text = t(lang, "settings.hk_taken").to_string();
+            if let Some(active) = *FALLBACK.lock().unwrap_or_else(|e| e.into_inner())
+                && i == 1
+            {
+                taken_text = format!("{taken_text} {}: {active}", t(lang, key));
+            }
             row(
                 ui,
                 t(lang, key),
                 if bad {
                     "Not valid. Example: Ctrl+Space"
                 } else if taken {
-                    t(lang, "settings.hk_taken")
+                    &taken_text
                 } else {
                     help
                 },

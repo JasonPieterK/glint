@@ -1,6 +1,7 @@
 //! Shared state: the pill state machine, commands and config.
 
 pub mod agent;
+pub mod catalog;
 pub mod commands;
 pub mod config;
 pub mod desktop;

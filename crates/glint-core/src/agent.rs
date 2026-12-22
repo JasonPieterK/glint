@@ -1,10 +1,12 @@
 //! The agent loop: look at the screen, ask the model, run its tool calls, repeat.
 use crate::commands::{self, Command, Target};
 use crate::config::AskBefore;
-use crate::desktop::{Badge, Button, Control, Desktop, Rect};
+use crate::desktop::{Badge, Button, Control, Desktop, Rect, WindowInfo};
 use crate::i18n::t;
 use crate::router;
-use crate::safety::{Risk, UiHooks, classify, confirm_destructive, needs_approval};
+use crate::safety::{
+    Risk, StopFlag, UiHooks, classify, classify_in, confirm_destructive, needs_approval,
+};
 use crate::tools;
 use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Role, ToolCall, estimate_tokens};
@@ -269,7 +271,11 @@ pub async fn exec(
         }
         Command::Open(n) => {
             d.open_app(n)?;
-            obs(format!("Opened {n}."))
+            if n.starts_with("ms-settings:") || n.starts_with("shell:") {
+                obs("Opened.")
+            } else {
+                obs(format!("Opened {n}."))
+            }
         }
         Command::OpenUrl(u) => {
             d.open_url(u)?;
@@ -321,6 +327,63 @@ pub async fn exec(
             })
         }
     }
+}
+
+/// True when `w` looks like a window of the target. An empty name means any browser.
+fn is_window_of(name: &str, w: &WindowInfo) -> bool {
+    let text = format!("{} {}", w.app, w.title).to_lowercase();
+    let has = |all: &[&str]| all.iter().any(|p| text.contains(p));
+    let name = name.to_lowercase();
+    match name.as_str() {
+        "" => has(&["chrome", "msedge", "firefox", "brave", "opera"]),
+        "kalkulator" => has(&["calc", "kalkulator"]),
+        "file explorer" | "file manager" => has(&["explorer.exe"]),
+        "pengaturan" => has(&["settings", "pengaturan"]),
+        n if n.starts_with("ms-settings:") => has(&["settings", "pengaturan"]),
+        n if n.starts_with("shell:") => has(&["explorer.exe"]),
+        n if n.ends_with(".msc") => has(&["mmc.exe"]),
+        "cmd.exe" | "powershell.exe" => has(&[&name, "windowsterminal"]),
+        n => n
+            .trim_end_matches(".exe")
+            .split_whitespace()
+            .all(|p| text.contains(p)),
+    }
+}
+
+/// After a chain step, wait until what it opened is in front, so the next step lands there.
+pub async fn settle(
+    cmd: &Command,
+    d: &dyn Desktop,
+    before: Option<WindowInfo>,
+    stop: &StopFlag,
+) -> Result<(), String> {
+    let name = match cmd {
+        Command::Open(n) => n.as_str(),
+        Command::OpenUrl(_) => "",
+        _ => {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            return Ok(());
+        }
+    };
+    let id = |w: &WindowInfo| (w.app.clone(), w.title.clone());
+    let before = before.as_ref().map(id);
+    let mut last = None;
+    for tick in 0..50 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if stop.is_set() {
+            return Ok(());
+        }
+        let now = d.foreground().ok();
+        let key = now.as_ref().map(id);
+        let changed = key.is_some() && key != before && key == last;
+        // already in front: nothing changes, so go on after 3 seconds
+        if changed || tick >= 15 && now.as_ref().is_some_and(|w| is_window_of(name, w)) {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            return Ok(());
+        }
+        last = key;
+    }
+    Err("The window did not come to the front. I stopped there.".into())
 }
 
 /// Run a local command: read the controls first, then `exec`.
@@ -415,8 +478,9 @@ impl Agent {
             let name = cmd
                 .target()
                 .and_then(|t| target_name(t, d, controls, display));
-            let app = d.foreground().map(|w| w.app).unwrap_or_default();
-            let risk = classify(&cmd, name.as_deref(), &app);
+            let front = d.foreground().unwrap_or_default();
+            let risk = classify_in(&cmd, name.as_deref(), &front);
+            let app = front.app;
             let secrets = match &cmd {
                 Command::Type(t) => crate::safety::secret_names(t),
                 _ => Vec::new(),
@@ -523,15 +587,51 @@ impl Agent {
         if hooks.stop().is_set() {
             return Some(self.out(Status::Stopped, "pill.stopped", steps));
         }
+        let is_app = |n: &str| desktop.is_app(n);
+        // Joined built-in commands need no model either. Stop on the first failure.
+        if let Some(chain) = commands::parse_chain(goal, &is_app) {
+            let mut text = String::new();
+            for (i, cmd) in chain.iter().enumerate() {
+                let controls = match cmd.target() {
+                    Some(_) => desktop.controls().unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let before = desktop.foreground().ok();
+                let act = self.act(
+                    cmd.clone(),
+                    desktop,
+                    hooks,
+                    &controls,
+                    &mut steps,
+                    is_local,
+                    false,
+                );
+                match act.await {
+                    None => return Some(self.out(Status::Stopped, "pill.stopped", steps)),
+                    Some(Err(e)) => return Some(fail(e, steps)),
+                    Some(Ok(o)) => text = o.text,
+                }
+                tiers.push("local-command");
+                if i + 1 < chain.len()
+                    && let Err(e) = settle(cmd, desktop, before, hooks.stop()).await
+                {
+                    return Some(fail(e, steps));
+                }
+            }
+            return Some(done(text, steps));
+        }
         // A goal that is a plain local command needs no model. If it fails, only a cloud model
         // gets the goal: a small local model flails on it.
         if let Some(
             cmd @ (Command::Open(_)
             | Command::OpenUrl(_)
             | Command::Scroll { .. }
-            | Command::Press(_)),
-        ) = commands::parse(goal)
+            | Command::Press(_)
+            | Command::Type(_)),
+        ) = commands::local(goal, &is_app)
         {
+            // a model must not type the text a second time
+            let typing = matches!(cmd, Command::Type(_));
             let act = self.act(cmd, desktop, hooks, &[], &mut steps, is_local, false);
             match act.await {
                 None => return Some(self.out(Status::Stopped, "pill.stopped", steps)),
@@ -539,7 +639,9 @@ impl Agent {
                     tiers.push("local-command");
                     return Some(done(o.text, steps));
                 }
-                Some(Err(e)) if is_local || e == t(&self.cfg.language, "error.declined") => {
+                Some(Err(e))
+                    if is_local || typing || e == t(&self.cfg.language, "error.declined") =>
+                {
                     return Some(fail(e, steps));
                 }
                 Some(Err(_)) => return None,
@@ -950,6 +1052,74 @@ mod tests {
             allow,
             asked: Mutex::new(vec![]),
         }
+    }
+
+    #[test]
+    fn windows_of_targets() {
+        let w = |app: &str, title: &str| WindowInfo {
+            app: app.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let settings = w("ApplicationFrameHost.exe", "Settings");
+        assert!(is_window_of("ms-settings:sound", &settings));
+        assert!(is_window_of(
+            "shell:downloads",
+            &w("explorer.exe", "Downloads")
+        ));
+        assert!(is_window_of("devmgmt.msc", &w("mmc.exe", "Device Manager")));
+        assert!(is_window_of("chrome", &w("chrome.exe", "New Tab")));
+        assert!(is_window_of("", &w("msedge.exe", "Bing")));
+        assert!(!is_window_of("paint", &settings));
+    }
+
+    #[tokio::test]
+    async fn open_then_type_needs_no_model() {
+        let d = MockDesktop::default();
+        let out = Agent::new(AgentConfig::default())
+            .run(
+                "open notepad then type hello",
+                &script(vec![]),
+                &d,
+                &hooks(true),
+            )
+            .await;
+        assert_eq!(out.status, Status::Done);
+        assert_eq!(d.calls(), ["open notepad", "type hello"]);
+    }
+
+    #[tokio::test]
+    async fn chain_asks_per_step_and_stops_on_no_or_stop() {
+        let goal = "copy then close window then paste";
+        let run = async |h: &Hooks| {
+            let d = MockDesktop::default();
+            let out = Agent::new(AgentConfig::default())
+                .run_with_local(goal, &Script(Default::default()), None, &d, h)
+                .await;
+            (out.status, d.calls())
+        };
+        let yes = hooks(true);
+        assert_eq!(
+            run(&yes).await,
+            (
+                Status::Done,
+                vec![
+                    "press ctrl+c".into(),
+                    "press alt+f4".into(),
+                    "press ctrl+v".into()
+                ]
+            )
+        );
+        assert_eq!(*yes.asked.lock().unwrap(), [Risk::Close]);
+        // "no" keeps the first step and drops the rest
+        let no = hooks(false);
+        assert_eq!(
+            run(&no).await,
+            (Status::Failed, vec!["press ctrl+c".into()])
+        );
+        let stopped = hooks(true);
+        stopped.stop.request();
+        assert_eq!(run(&stopped).await, (Status::Stopped, vec![]));
     }
 
     fn control(id: &str, name: &str) -> Control {

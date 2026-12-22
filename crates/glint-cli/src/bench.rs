@@ -239,7 +239,7 @@ fn suite() -> Vec<Task> {
         ),
         (
             "search",
-            "type cats in the search box and run it",
+            "put cats in the search box and run it",
             vec![
                 click("Search"),
                 ("type_text", json!({ "text": "cats" })),

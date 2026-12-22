@@ -21,7 +21,7 @@ mod winhost;
 use apis::{LiveApi, OverlayApi};
 use eframe::egui::{self, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use glint_core::agent::{Outcome, Status};
-use glint_core::commands::parse;
+use glint_core::commands::{local, parse_chain};
 use glint_core::safety::{UiHooks, is_stop_phrase};
 use glint_core::workflows::parse_workflow_cmd;
 use icons::Icon;
@@ -91,6 +91,26 @@ fn main() -> eframe::Result {
             Ok(Box::new(Pill::new(&cc.egui_ctx, minimized)))
         }),
     )
+}
+
+/// Tried in order when the dictation hotkey belongs to another program.
+const DICTATE_FALLBACKS: [&str; 3] = ["ctrl+alt+d", "ctrl+alt+m", "ctrl+alt+shift+space"];
+
+/// The view after the bar hotkey, and true when the pill must hide.
+fn toggled(view: View) -> (View, bool) {
+    match view {
+        View::Input => (View::Idle, true),
+        View::Idle | View::Reply { .. } => (View::Input, false),
+        other => (other, false),
+    }
+}
+
+/// The view after Esc or the close button. A running task and its question stay.
+fn closed(view: View) -> View {
+    match view {
+        View::Input => View::Idle,
+        other => other,
+    }
 }
 
 enum Cmd {
@@ -353,28 +373,48 @@ impl Pill {
         // free the old keys first, so the two can be swapped
         self.hotkeys.clear();
         let mut taken = Vec::new();
+        let mut fallback = None;
         let keys = [
             (&now.0, (|| Cmd::ToggleBar) as fn() -> Cmd),
             (&now.1, || Cmd::ToggleDictate),
         ];
-        for (text, cmd) in keys {
+        for (i, (text, cmd)) in keys.into_iter().enumerate() {
             match bind_hotkey(text, ctx.clone(), self.cmd_tx.clone(), cmd) {
                 Ok(hk) => self.hotkeys.push(hk),
-                Err(t) => taken.push(t),
+                Err(t) => {
+                    taken.push(t);
+                    // dictation gets a free key, the setting stays as the user wrote it
+                    if i == 1
+                        && let Some((key, hk)) = DICTATE_FALLBACKS.iter().find_map(|key| {
+                            bind_hotkey(key, ctx.clone(), self.cmd_tx.clone(), cmd)
+                                .ok()
+                                .map(|hk| (*key, hk))
+                        })
+                    {
+                        self.hotkeys.push(hk);
+                        fallback = Some(key);
+                    }
+                }
             }
         }
         if !taken.is_empty() && matches!(self.view, View::Idle | View::Reply { .. }) {
             let keys = taken.join(", ");
+            let mut text = format!(
+                "{keys}: {}",
+                glint_core::i18n::t(&lang, "settings.hk_taken")
+            );
+            if let Some(key) = fallback {
+                let label = glint_core::i18n::t(&lang, "settings.dictate_hotkey");
+                text.push_str(&format!("\n{label}: {key}"));
+            }
             self.view = View::Reply {
-                text: format!(
-                    "{keys}: {}",
-                    glint_core::i18n::t(&lang, "settings.hk_taken")
-                ),
+                text,
                 need_settings: true,
                 can_save: false,
             };
         }
         *settings::TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = taken;
+        *settings::FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = fallback;
         ctx.request_repaint_of(settings::viewport_id());
         self.bound = now;
     }
@@ -445,8 +485,10 @@ impl Pill {
         }
         let job = if let Some(wf) = parse_workflow_cmd(&line) {
             Job::Workflow(wf, self.last_outcome.clone())
-        } else if let Some(cmd) = parse(&line) {
-            Job::Local(cmd)
+        } else if let Some(cmd) = local(&line, &glint_win::apps::is_app) {
+            Job::Local(vec![cmd])
+        } else if let Some(cmds) = parse_chain(&line, &glint_win::apps::is_app) {
+            Job::Local(cmds)
         } else {
             Job::Agent(line)
         };
@@ -561,13 +603,11 @@ impl Pill {
         match cmd {
             Cmd::Show => show_pill(false),
             Cmd::ToggleBar => {
-                if matches!(self.view, View::Input) {
-                    self.view = View::Idle;
+                let (view, hide) = toggled(std::mem::replace(&mut self.view, View::Idle));
+                self.view = view;
+                if hide {
                     hide_pill();
                 } else {
-                    if matches!(self.view, View::Idle | View::Reply { .. }) {
-                        self.view = View::Input;
-                    }
                     self.focus_text = true;
                 }
             }
@@ -650,6 +690,11 @@ impl Pill {
                 if let View::Approval(_, tx) = &mut self.view
                     && let Some(tx) = tx.take()
                 {
+                    // the click gave Glint the focus: hand it back before the action runs
+                    let target = self.desktop.target.load(Ordering::Relaxed);
+                    if act == Act::Allow && target != 0 {
+                        glint_win::shell::set_foreground(target);
+                    }
                     let _ = tx.send(act == Act::Allow);
                 }
                 self.view = if self.live.is_some() {
@@ -1163,8 +1208,8 @@ impl eframe::App for Pill {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.dict.is_some() {
                 self.dict = None;
-            } else if matches!(self.view, View::Input) {
-                self.view = View::Idle;
+            } else {
+                self.view = closed(std::mem::replace(&mut self.view, View::Idle));
             }
         }
         if mic_r.clicked() {
@@ -1172,9 +1217,7 @@ impl eframe::App for Pill {
         }
         if close_r.clicked() {
             // a running task goes on; leaving Input makes the next Ctrl+Space open it again
-            if matches!(self.view, View::Input) {
-                self.view = View::Idle;
-            }
+            self.view = closed(std::mem::replace(&mut self.view, View::Idle));
             hide_pill();
         }
         // a click on the resting pill opens the text box
@@ -1214,5 +1257,27 @@ impl eframe::App for Pill {
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_and_reopen_keep_the_right_view() {
+        let (view, hide) = toggled(View::Idle);
+        assert!(matches!(view, View::Input) && !hide);
+        let (view, hide) = toggled(view);
+        assert!(matches!(view, View::Idle) && hide);
+        assert!(matches!(closed(View::Input), View::Idle));
+        // closing never answers or drops a question
+        let (tx, mut rx) = oneshot::channel();
+        let (view, _) = toggled(closed(View::Approval("delete?".into(), Some(tx))));
+        assert!(matches!(view, View::Approval(..)));
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        // Stop replaces the view, and the dropped sender reads as no
+        drop(view);
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
     }
 }

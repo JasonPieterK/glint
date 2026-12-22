@@ -6,7 +6,7 @@ use crate::strings::{s, sf};
 use async_trait::async_trait;
 use eframe::egui;
 use glint_ai::{LazyProvider, Provider, ProviderConfig, ProviderRegistry};
-use glint_core::agent::{Agent, AgentConfig, Outcome, Status};
+use glint_core::agent::{Agent, AgentConfig, Outcome, Status, settle};
 use glint_core::commands::Command;
 use glint_core::config::{AskBefore, Config};
 use glint_core::desktop::Desktop;
@@ -31,7 +31,8 @@ pub enum UiEv {
 
 pub enum Job {
     Agent(String),
-    Local(Command),
+    /// One built-in command, or a chain of them.
+    Local(Vec<Command>),
     Workflow(WorkflowCmd, Option<Outcome>),
 }
 
@@ -181,31 +182,51 @@ async fn run(
     provider: &mut Cached,
     local: &mut Local,
 ) -> UiEv {
-    let lang = cfg.language.as_str();
     match job {
-        Job::Local(cmd) => match run_gated(
-            &cmd,
+        Job::Local(cmds) => done(local_commands(&cmds, cfg, hooks, desktop).await),
+        Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
+        Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
+    }
+}
+
+/// Run built-in commands in order, each with its own approval. The first failure ends the chain.
+async fn local_commands(
+    cmds: &[Command],
+    cfg: &Config,
+    hooks: &Hooks,
+    desktop: &dyn Desktop,
+) -> String {
+    let mut text = String::new();
+    for (i, cmd) in cmds.iter().enumerate() {
+        let before = desktop.foreground().ok();
+        let out = run_gated(
+            cmd,
             desktop,
             hooks,
             ask_level(cfg),
             cfg.display_index,
-            lang,
+            &cfg.language,
             cfg.skip_delete_confirm,
+            cfg.autonomous,
         )
-        .await
-        {
+        .await;
+        text = match out {
             Ok(o) => match o.image {
-                Some(jpeg) => done(match save_shot(&jpeg) {
-                    Ok(path) => sf(lang, "shot", &[("path", &path)]),
-                    Err(e) => e,
-                }),
-                None => done(o.text),
+                Some(jpeg) => match save_shot(&jpeg) {
+                    Ok(path) => sf(&cfg.language, "shot", &[("path", &path)]),
+                    Err(e) => return e,
+                },
+                None => o.text,
             },
-            Err(e) => done(e),
-        },
-        Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
-        Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
+            Err(e) => return e,
+        };
+        if i + 1 < cmds.len()
+            && let Err(e) = settle(cmd, desktop, before, hooks.stop()).await
+        {
+            return e;
+        }
     }
+    text
 }
 
 fn save_shot(jpeg: &[u8]) -> Result<String, String> {
@@ -378,5 +399,31 @@ async fn agent(
         text,
         outcome: Some(out),
         need_settings: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn stop_and_dropped_questions_answer_no() {
+        let (tx, rx) = channel();
+        let hooks = Hooks::new(tx, egui::Context::default());
+        // the pill drops the sender: Stop, Esc twice or a closed pill
+        let ui = std::thread::spawn(move || drop(rx.recv()));
+        assert!(!block(hooks.approve("delete?", Risk::Delete)));
+        ui.join().unwrap();
+        hooks.stop.request();
+        assert!(!block(hooks.approve("delete?", Risk::Delete)));
+        assert_eq!(block(hooks.ask("why?")), None);
     }
 }

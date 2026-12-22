@@ -216,18 +216,23 @@ impl Desktop for AppDesktop {
         )
     }
     fn scroll(&self, dir: Dir, amount: i32) -> DResult<()> {
-        let r = match dir {
-            Dir::Up => input::scroll(120 * amount),
-            Dir::Down => input::scroll(-120 * amount),
-            Dir::Left => input::scroll_h(-120 * amount),
-            Dir::Right => input::scroll_h(120 * amount),
-        }
-        .map_err(e);
+        let (sideways, notches) = match dir {
+            Dir::Up => (false, amount),
+            Dir::Down => (false, -amount),
+            Dir::Left => (true, -amount),
+            Dir::Right => (true, amount),
+        };
+        let r = apps::foreground()
+            .ok_or_else(|| "No front window.".to_string())
+            .and_then(|w| input::scroll_window(w.rect, sideways, notches).map_err(e));
         self.logged(&format!("scroll {} {amount}", dir.as_str()), Risk::Other, r)
     }
     fn open_app(&self, name: &str) -> DResult<()> {
-        let r = apps::launch_app(name).map_err(|_| format!("Could not open {name}."));
+        let r = apps::launch_app(name).map_err(|e| e.message());
         self.logged(&format!("open {name}"), Risk::Other, r)
+    }
+    fn is_app(&self, name: &str) -> bool {
+        apps::is_app(name)
     }
     fn open_url(&self, url: &str) -> DResult<()> {
         // Anything but http(s) could start a program through the shell.

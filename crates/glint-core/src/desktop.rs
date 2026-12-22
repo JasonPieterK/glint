@@ -111,6 +111,10 @@ pub trait Desktop: Send + Sync {
     fn scroll(&self, dir: Dir, amount: i32) -> DResult<()>;
     fn open_app(&self, name: &str) -> DResult<()>;
     fn open_url(&self, url: &str) -> DResult<()>;
+    /// True when `name` is the full name of an installed app.
+    fn is_app(&self, _name: &str) -> bool {
+        false
+    }
     /// True when the user pressed a key in the last `ms` milliseconds. Mouse moves do not count.
     fn user_active_since(&self, ms: u64) -> bool;
     fn show_badges(&self, badges: Vec<Badge>) -> DResult<()>;

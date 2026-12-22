@@ -1,6 +1,7 @@
 //! Approval classifier, stop control and the hooks the UI implements.
 use crate::commands::Command;
 use crate::config::AskBefore;
+use crate::desktop::WindowInfo;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -259,6 +260,21 @@ pub fn classify(cmd: &Command, name: Option<&str>, app: &str) -> Risk {
     }
 }
 
+/// The Win+R box of the shell.
+fn is_run_dialog(w: &WindowInfo) -> bool {
+    w.app.eq_ignore_ascii_case("explorer.exe")
+        && ["run", "jalankan", "실행", "运行", "執行"].contains(&w.title.to_lowercase().as_str())
+}
+
+/// `classify` against the front window. Text in a terminal or the Run box can become a command.
+pub fn classify_in(cmd: &Command, name: Option<&str>, w: &WindowInfo) -> Risk {
+    if matches!(cmd, Command::Type(_)) && (is_terminal(&w.app) || is_run_dialog(w)) {
+        Risk::Run
+    } else {
+        classify(cmd, name, &w.app)
+    }
+}
+
 /// True when the user must say yes before an input command runs.
 pub fn needs_approval(level: AskBefore, risk: Risk) -> bool {
     match level {
@@ -381,6 +397,23 @@ pub trait UiHooks: Send + Sync {
 mod tests {
     use super::*;
     use crate::commands::Target;
+
+    #[test]
+    fn typing_into_a_command_window_asks() {
+        let w = |app: &str, title: &str| WindowInfo {
+            app: app.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let text = Command::Type("dir".into());
+        for front in [w("WindowsTerminal.exe", ""), w("explorer.exe", "Run")] {
+            let risk = classify_in(&text, None, &front);
+            assert!(needs_approval(AskBefore::default(), risk), "{front:?}");
+        }
+        for front in [w("notepad.exe", "Run"), w("explorer.exe", "Downloads")] {
+            assert_eq!(classify_in(&text, None, &front), Risk::Other);
+        }
+    }
 
     #[test]
     fn names() {

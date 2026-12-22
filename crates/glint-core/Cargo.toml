@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+glint-win = { path = "../glint-win" }
 async-trait = "0.1.92"
 futures-util = "0.3.34"
 glint-ai = { path = "../glint-ai" }

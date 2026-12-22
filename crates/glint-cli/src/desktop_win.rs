@@ -137,7 +137,11 @@ impl Desktop for WinDesktop {
         if self.skip(format!("scroll {} {amount}", dir.as_str())) {
             return Ok(());
         }
-        input::scroll(sign * 120 * amount).map_err(e)
+        let w = apps::foreground().ok_or("No front window.")?;
+        input::scroll_window(w.rect, false, sign * amount).map_err(e)
+    }
+    fn is_app(&self, name: &str) -> bool {
+        apps::is_app(name)
     }
     fn open_app(&self, name: &str) -> DResult<()> {
         if self.skip(format!("open {name}")) {

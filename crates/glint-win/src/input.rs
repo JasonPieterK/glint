@@ -1,5 +1,5 @@
 //! Mouse and keyboard through SendInput, plus a user-activity check.
-use crate::{Result, fail};
+use crate::{Rect, Result, fail};
 use std::mem::size_of;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -94,9 +94,38 @@ pub fn click(button: Button, double: bool) -> Result<()> {
     send(&v)
 }
 
-/// Scroll the wheel. One notch is 120; positive scrolls up.
-pub fn scroll(delta: i32) -> Result<()> {
-    send(&[mouse(MOUSEEVENTF_WHEEL, 0, 0, delta)])
+/// Where the pointer goes so that the wheel reaches this window. None when minimized or empty.
+pub fn scroll_anchor(r: Rect) -> Option<(i32, i32)> {
+    (r.right > r.left && r.bottom > r.top && r.left > -32000)
+        .then(|| ((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+/// Wheel deltas for `notches`. A window reads each delta as 16 bits, so a long scroll is split.
+pub fn wheel_deltas(notches: i32) -> Vec<i32> {
+    const MAX: i32 = 250;
+    let mut left = notches;
+    std::iter::from_fn(|| {
+        let n = left.clamp(-MAX, MAX);
+        left -= n;
+        (n != 0).then_some(n * 120)
+    })
+    .collect()
+}
+
+/// Scroll the window at `r`. Positive notches scroll up, or right when `sideways`.
+pub fn scroll_window(r: Rect, sideways: bool, notches: i32) -> Result<()> {
+    let (x, y) = scroll_anchor(r).ok_or_else(|| fail("no window to scroll"))?;
+    move_to(x, y)?;
+    let flags = if sideways {
+        MOUSEEVENTF_HWHEEL
+    } else {
+        MOUSEEVENTF_WHEEL
+    };
+    let v: Vec<INPUT> = wheel_deltas(notches)
+        .into_iter()
+        .map(|d| mouse(flags, 0, 0, d))
+        .collect();
+    send(&v)
 }
 
 fn modifier_vk(m: Modifier) -> u16 {
@@ -214,11 +243,6 @@ pub fn press_chord(chord: &str) -> Result<()> {
     key_press(vk, &mods)
 }
 
-/// Scroll sideways. Positive scrolls right.
-pub fn scroll_h(delta: i32) -> Result<()> {
-    send(&[mouse(MOUSEEVENTF_HWHEEL, 0, 0, delta)])
-}
-
 /// Type unicode text, one UTF-16 unit at a time.
 pub fn type_text(text: &str) -> Result<()> {
     let v: Vec<INPUT> = text
@@ -271,6 +295,21 @@ mod tests {
                 && parse_chord("a+b").is_none()
                 && parse_chord("f13").is_none()
         );
+    }
+
+    #[test]
+    fn scrolls_the_front_window() {
+        let r = |left, right| Rect {
+            left,
+            top: 0,
+            right,
+            bottom: 100,
+        };
+        assert_eq!(scroll_anchor(r(-1920, -920)), Some((-1420, 50)));
+        assert_eq!(scroll_anchor(r(-32000, -31840)), None);
+        assert_eq!(scroll_anchor(r(5, 5)), None);
+        assert_eq!(wheel_deltas(-3), [-360]);
+        assert_eq!(wheel_deltas(501), [30000, 30000, 120]);
     }
 
     #[test]

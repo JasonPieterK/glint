@@ -8,7 +8,9 @@ use glint_core::agent::Observed;
 use glint_core::commands::Command;
 use glint_core::config::AskBefore;
 use glint_core::desktop::Desktop;
-use glint_core::safety::{UiHooks, classify, confirm_destructive, is_stop_phrase, needs_approval};
+use glint_core::safety::{
+    UiHooks, classify_in, confirm_destructive, is_stop_phrase, needs_approval, secret_names,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -542,7 +544,10 @@ async fn tool(
         Err(e) => return (format!("Error: {e}"), None),
     };
     // read first: the lock must not be held across the await
-    let skip = crate::winhost::lock(&inner.cfg).skip_delete_confirm;
+    let (skip, autonomous) = {
+        let c = crate::winhost::lock(&inner.cfg);
+        (c.skip_delete_confirm, c.autonomous)
+    };
     match run_gated(
         &cmd,
         inner.desktop.as_ref(),
@@ -551,6 +556,7 @@ async fn tool(
         display,
         "en",
         skip,
+        autonomous,
     )
     .await
     {
@@ -560,6 +566,7 @@ async fn tool(
 }
 
 /// Typing pause, risk check, approval, then exec. Also used for local commands from the bar.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_gated(
     cmd: &Command,
     d: &dyn Desktop,
@@ -568,6 +575,7 @@ pub async fn run_gated(
     display: usize,
     lang: &str,
     skip_delete_confirm: bool,
+    autonomous: bool,
 ) -> Result<Observed, String> {
     let controls = d.controls().unwrap_or_default();
     if cmd.is_input() {
@@ -579,8 +587,21 @@ pub async fn run_gated(
         let ctl_name = cmd
             .target()
             .and_then(|t| glint_core::agent::target_name(t, d, &controls, display));
-        let app = d.foreground().map(|w| w.app).unwrap_or_default();
-        let risk = classify(cmd, ctl_name.as_deref(), &app);
+        let front = d.foreground().unwrap_or_default();
+        let risk = classify_in(cmd, ctl_name.as_deref(), &front);
+        // same question as the agent asks before a saved secret is typed
+        let secrets = match cmd {
+            Command::Type(t) => secret_names(t),
+            _ => Vec::new(),
+        };
+        if !autonomous && !secrets.is_empty() {
+            let q = crate::strings::s(lang, "secret_q")
+                .replace("{names}", &secrets.join(", "))
+                .replace("{app}", &front.app);
+            if !hooks.approve(&q, risk).await {
+                return Err(glint_core::i18n::t(lang, "error.declined").to_string());
+            }
+        }
         if needs_approval(ask, risk) || confirm_destructive(risk, skip_delete_confirm) {
             let q = format!(
                 "{} {}",
