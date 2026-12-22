@@ -1,0 +1,664 @@
+//! Live voice: mic and screen go to a Realtime, Gemini Live or OpenRouter session; audio replies play on the speakers.
+use crate::apis::LiveApi;
+use crate::winhost::{SharedConfig, lock};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use glint_ai::{LiveConfig, LiveEvent, LiveInput, LiveSession, ProviderId};
+use glint_core::agent::Observed;
+use glint_core::commands::Command;
+use glint_core::config::AskBefore;
+use glint_core::desktop::Desktop;
+use glint_core::safety::{UiHooks, classify, confirm_destructive, is_stop_phrase, needs_approval};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SYSTEM: &str = "You are Glint. You hear the user and see their screen as pictures. \
+Use the tools to click, type and open things. Do one small step, then check the screen. \
+Keep spoken answers short. Never enter passwords or payment details. \
+If the user says stop, call the stop tool.";
+const MAX_BUFFER_SECS: usize = 10;
+/// Opensky's Gemini `frameInterval`: the least time between streamed frames.
+const FRAME_INTERVAL: Duration = Duration::from_millis(1000);
+/// Opensky's local sample period while the user speaks (OpenAI).
+const SPEECH_SAMPLE: Duration = Duration::from_millis(350);
+/// An older last sample is replaced by a fresh capture at speech end.
+const SAMPLE_MAX_AGE: Duration = Duration::from_millis(500);
+
+/// What the pill needs from a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveNote {
+    Started,
+    /// Reply text, one piece at a time.
+    Text(String),
+    TurnDone,
+    Error(String),
+    Ended,
+}
+
+// ---- pure helpers ----
+
+/// Streaming linear resampler, mono.
+pub struct Resampler {
+    step: f64,
+    pos: f64,
+    last: f32,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        Self {
+            step: from as f64 / to as f64,
+            pos: 0.0,
+            last: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        while self.pos < input.len() as f64 {
+            let i = self.pos.floor() as isize;
+            let frac = (self.pos - i as f64) as f32;
+            let a = if i < 0 { self.last } else { input[i as usize] };
+            let b = input[(i + 1).clamp(0, input.len() as isize - 1) as usize];
+            out.push(a + (b - a) * frac);
+            self.pos += self.step;
+        }
+        self.pos -= input.len() as f64;
+        self.last = input[input.len() - 1];
+    }
+}
+
+pub fn to_pcm16(s: &[f32]) -> Vec<u8> {
+    s.iter()
+        .flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+        .collect()
+}
+
+pub fn from_pcm16(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect()
+}
+
+/// FNV-1a of a whole JPEG. Equal pictures encode to equal bytes.
+pub fn frame_hash(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf29ce484222325, |h, v| {
+        (h ^ *v as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// What to do with a captured frame of the continuous stream.
+#[derive(Debug, PartialEq)]
+pub enum Gate {
+    Skip,
+    /// Too soon after the last send. Capture again at this time.
+    Wait(Instant),
+    Send,
+}
+
+/// Gemini Live stream pacing, as in Opensky's `ScreenStream`.
+#[derive(Default)]
+pub struct Pacer {
+    previous: Option<u64>,
+    last_sent: Option<Instant>,
+}
+
+impl Pacer {
+    pub fn offer(&mut self, now: Instant, frame: &[u8]) -> Gate {
+        let h = frame_hash(frame);
+        if self.previous == Some(h) {
+            return Gate::Skip;
+        }
+        if let Some(due) = self.last_sent.map(|t| t + FRAME_INTERVAL)
+            && due > now
+        {
+            return Gate::Wait(due);
+        }
+        self.previous = Some(h);
+        self.last_sent = Some(now);
+        Gate::Send
+    }
+
+    /// A frame that went inside a tool reply. It does not move the send clock.
+    pub fn inline(&mut self, frame: &[u8]) {
+        self.previous = Some(frame_hash(frame));
+    }
+}
+
+/// OpenAI frames for one spoken turn: the opening view, then at most the final one.
+#[derive(Default)]
+pub struct Utterance {
+    latest: Option<(Vec<u8>, Instant)>,
+    uploaded: Option<u64>,
+}
+
+/// What to upload when the turn ends.
+#[derive(Debug, PartialEq)]
+pub enum Ending {
+    Nothing,
+    Send(Vec<u8>),
+    /// No recent sample. Capture now.
+    Capture,
+}
+
+impl Utterance {
+    /// Keep the sample. Returns it when it is the opening frame to upload.
+    pub fn sample(&mut self, now: Instant, frame: Vec<u8>) -> Option<Vec<u8>> {
+        let opening = self.uploaded.is_none().then(|| frame.clone());
+        if opening.is_some() {
+            self.uploaded = Some(frame_hash(&frame));
+        }
+        self.latest = Some((frame, now));
+        opening
+    }
+
+    pub fn finish(self, now: Instant) -> Ending {
+        match self.latest {
+            Some((f, at)) if now.duration_since(at) < SAMPLE_MAX_AGE => {
+                if self.uploaded == Some(frame_hash(&f)) {
+                    Ending::Nothing
+                } else {
+                    Ending::Send(f)
+                }
+            }
+            _ => Ending::Capture,
+        }
+    }
+}
+
+// ---- public handle ----
+
+struct Inner {
+    cfg: SharedConfig,
+    desktop: Arc<dyn Desktop>,
+    hooks: Arc<dyn UiHooks>,
+    notes: Sender<LiveNote>,
+    active: AtomicBool,
+    kill: Mutex<Arc<AtomicBool>>,
+}
+
+pub struct LiveVoice {
+    inner: Arc<Inner>,
+}
+
+impl LiveVoice {
+    pub fn new(
+        cfg: SharedConfig,
+        desktop: Arc<dyn Desktop>,
+        hooks: Arc<dyn UiHooks>,
+        notes: Sender<LiveNote>,
+    ) -> Self {
+        let kill = Mutex::new(Arc::new(AtomicBool::new(false)));
+        Self {
+            inner: Arc::new(Inner {
+                cfg,
+                desktop,
+                hooks,
+                notes,
+                active: AtomicBool::new(false),
+                kill,
+            }),
+        }
+    }
+
+    /// Feed a spoken or typed line. "stop" ends the session.
+    pub fn hear(&self, text: &str) {
+        if is_stop_phrase(text) {
+            self.stop();
+        }
+    }
+}
+
+impl LiveApi for LiveVoice {
+    fn start(&self) -> Result<(), String> {
+        let i = &self.inner;
+        if i.active.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (provider, ask, display, extra) = {
+            let c = lock(&i.cfg);
+            let ask = if c.autonomous {
+                AskBefore::Nothing
+            } else {
+                c.ask_before
+            };
+            (
+                c.provider.clone(),
+                ask,
+                c.display_index,
+                c.instructions.clone(),
+            )
+        };
+        let id = match provider.as_str() {
+            "openai" => ProviderId::Openai,
+            "gemini" => ProviderId::Gemini,
+            "openrouter" => ProviderId::Openrouter,
+            _ => {
+                i.active.store(false, Ordering::SeqCst);
+                return Err("Live voice needs the OpenAI, Gemini or OpenRouter provider.".into());
+            }
+        };
+        let key = match glint_ai::resolve_key(id, None) {
+            Ok(Some(k)) => k,
+            _ => {
+                i.active.store(false, Ordering::SeqCst);
+                return Err("Add an API key for this provider in Settings.".into());
+            }
+        };
+        let kill = Arc::new(AtomicBool::new(false));
+        *i.kill.lock().unwrap_or_else(|e| e.into_inner()) = kill.clone();
+        let inner = i.clone();
+        let spawned = std::thread::Builder::new()
+            .name("glint-live".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let res = match rt {
+                    Ok(rt) => rt.block_on(run(&inner, id, key, ask, display, extra, kill)),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Err(e) = res {
+                    let _ = inner.notes.send(LiveNote::Error(e));
+                }
+                inner.active.store(false, Ordering::SeqCst);
+                let _ = inner.notes.send(LiveNote::Ended);
+            });
+        if let Err(e) = spawned {
+            i.active.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.inner
+            .kill
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn is_active(&self) -> bool {
+        self.inner.active.load(Ordering::SeqCst)
+    }
+}
+
+// ---- session ----
+
+type Ring = Arc<Mutex<VecDeque<f32>>>;
+
+struct Speaker {
+    _stream: cpal::Stream,
+    ring: Ring,
+    rate: u32,
+}
+
+fn open_speaker() -> Result<Speaker, String> {
+    let dev = cpal::default_host()
+        .default_output_device()
+        .ok_or("no speaker")?;
+    let conf = dev.default_output_config().map_err(|e| e.to_string())?;
+    let (channels, rate) = (conf.channels() as usize, conf.sample_rate());
+    let ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
+    let r = ring.clone();
+    let err = |e| eprintln!("speaker error: {e}");
+    let pull = move |n: usize| -> Vec<f32> {
+        let mut q = r.lock().unwrap_or_else(|e| e.into_inner());
+        (0..n / channels)
+            .flat_map(|_| {
+                let s = q.pop_front().unwrap_or(0.0);
+                std::iter::repeat_n(s, channels)
+            })
+            .collect()
+    };
+    let stream = match conf.sample_format() {
+        cpal::SampleFormat::F32 => dev.build_output_stream(
+            conf.into(),
+            move |d: &mut [f32], _| {
+                let data = pull(d.len());
+                d.copy_from_slice(&data);
+            },
+            err,
+            None,
+        ),
+        cpal::SampleFormat::I16 => dev.build_output_stream(
+            conf.into(),
+            move |d: &mut [i16], _| {
+                let data = pull(d.len());
+                for (o, s) in d.iter_mut().zip(data) {
+                    *o = (s * 32767.0) as i16;
+                }
+            },
+            err,
+            None,
+        ),
+        f => return Err(format!("unsupported speaker format {f:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(Speaker {
+        _stream: stream,
+        ring,
+        rate,
+    })
+}
+
+async fn connect(
+    id: ProviderId,
+    key: &str,
+    extra: &str,
+    audio_out: bool,
+) -> Result<LiveSession, String> {
+    let mut tools = glint_core::tools::tool_list();
+    tools.push(glint_ai::Tool {
+        name: "stop".into(),
+        description: "Call this when the user says stop or cancel.".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    });
+    let cfg = LiveConfig {
+        api_key: key.to_string(),
+        instructions: format!("{SYSTEM} {extra}"),
+        tools,
+        audio_out,
+        ..Default::default()
+    };
+    let r = match id {
+        ProviderId::Gemini => glint_ai::connect_gemini_live(&cfg).await,
+        ProviderId::Openrouter => glint_ai::connect_router_live(&cfg).await,
+        _ => glint_ai::connect_openai_realtime(&cfg).await,
+    };
+    r.map_err(|e| e.to_string())
+}
+
+type ToolDone = (String, String, String, Option<Vec<u8>>);
+
+async fn run(
+    inner: &Inner,
+    id: ProviderId,
+    key: String,
+    ask: AskBefore,
+    display: usize,
+    extra: String,
+    kill: Arc<AtomicBool>,
+) -> Result<(), String> {
+    // Mic stays on this thread; a helper thread moves its chunks into the async loop.
+    let (_mic, mic_rx) = glint_audio::mic::start().map_err(|e| format!("Microphone: {e}"))?;
+    let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
+    std::thread::spawn(move || {
+        while let Ok(c) = mic_rx.recv() {
+            if mtx.send(c).is_err() {
+                break;
+            }
+        }
+    });
+    let speaker = open_speaker().ok();
+    let mut retried = false;
+    'session: loop {
+        let mut s = connect(id, &key, &extra, speaker.is_some()).await?;
+        let _ = inner.notes.send(LiveNote::Started);
+        let started = std::time::Instant::now();
+        let mut up = Resampler::new(16_000, s.input_rate);
+        let mut down = speaker
+            .as_ref()
+            .map(|k| Resampler::new(s.output_rate, k.rate));
+        // Gemini models (direct or OpenRouter) get a continuous screen stream.
+        let streams = id != ProviderId::Openai;
+        let mut pacer = Pacer::default();
+        let mut utterance: Option<Utterance> = None;
+        // Next local capture. A stream starts it with the first audio, OpenAI with speech.
+        let mut capture_at: Option<Instant> = None;
+        let mut streaming = false;
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        let mut tools: FuturesUnordered<
+            std::pin::Pin<Box<dyn std::future::Future<Output = ToolDone> + '_>>,
+        > = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                Some(chunk) = mrx.recv() => {
+                    let mut out = Vec::new();
+                    up.process(&chunk, &mut out);
+                    if s.input.send(LiveInput::Audio(to_pcm16(&out))).await.is_err() { break; }
+                    if streams && !streaming {
+                        streaming = true;
+                        capture_at = Some(Instant::now());
+                    }
+                }
+                ev = s.events.recv() => match ev {
+                    Some(LiveEvent::AudioDelta(b)) => {
+                        if let (Some(k), Some(d)) = (&speaker, &mut down) {
+                            let mut out = Vec::new();
+                            d.process(&from_pcm16(&b), &mut out);
+                            let mut q = k.ring.lock().unwrap_or_else(|e| e.into_inner());
+                            if q.len() < k.rate as usize * MAX_BUFFER_SECS { q.extend(out); }
+                        }
+                    }
+                    Some(LiveEvent::TextDelta(t)) => { let _ = inner.notes.send(LiveNote::Text(t)); }
+                    Some(LiveEvent::TurnDone) => { let _ = inner.notes.send(LiveNote::TurnDone); }
+                    Some(LiveEvent::Interrupted) => {
+                        if let Some(k) = &speaker { k.ring.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
+                    }
+                    Some(LiveEvent::ToolCall(c)) => {
+                        if c.name == "stop" {
+                            inner.hooks.stop().request();
+                        } else {
+                            let (idc, name) = (c.id.clone(), c.name.clone());
+                            tools.push(Box::pin(async move {
+                                let (text, img) = tool(inner, &name, &c.arguments, ask, display).await;
+                                (idc, name, text, img)
+                            }));
+                        }
+                    }
+                    Some(LiveEvent::SpeechStarted) => {
+                        utterance = Some(Utterance::default());
+                        capture_at = Some(Instant::now());
+                    }
+                    Some(LiveEvent::SpeechStopped) => {
+                        capture_at = None;
+                        let frame = match utterance.take().unwrap_or_default().finish(Instant::now()) {
+                            Ending::Nothing => None,
+                            Ending::Send(f) => Some(f),
+                            Ending::Capture => inner.desktop.screenshot(display).ok(),
+                        };
+                        if let Some(f) = frame { let _ = s.input.send(LiveInput::Frame(f)).await; }
+                        let _ = s.input.send(LiveInput::Respond).await;
+                    }
+                    Some(LiveEvent::Error(_)) | None => break,
+                },
+                Some((id, name, output, img)) = tools.next(), if !tools.is_empty() => {
+                    if let Some(j) = img { let _ = s.input.send(LiveInput::Frame(j)).await; }
+                    // The last reply of a batch carries the screen after the action.
+                    let last = tools.is_empty() && utterance.is_none();
+                    let frame = if last { inner.desktop.screenshot(display).ok() } else { None };
+                    if streams && let Some(f) = &frame {
+                        pacer.inline(f);
+                        capture_at = streaming.then(|| Instant::now() + FRAME_INTERVAL);
+                    }
+                    let _ = s.input.send(LiveInput::ToolReply { id, name, output, frame, last }).await;
+                }
+                _ = tokio::time::sleep_until(capture_at.unwrap_or_else(Instant::now).into()), if capture_at.is_some() => {
+                    let shot = inner.desktop.screenshot(display).ok();
+                    let now = Instant::now();
+                    let (send, next) = if let Some(u) = &mut utterance {
+                        (shot.and_then(|f| u.sample(now, f)), now + SPEECH_SAMPLE)
+                    } else {
+                        match shot.map(|f| (pacer.offer(now, &f), f)) {
+                            Some((Gate::Send, f)) => (Some(f), now + FRAME_INTERVAL),
+                            Some((Gate::Wait(due), _)) => (None, due),
+                            _ => (None, now + FRAME_INTERVAL),
+                        }
+                    };
+                    capture_at = Some(next);
+                    if let Some(f) = send { let _ = s.input.send(LiveInput::Frame(f)).await; }
+                }
+                _ = poll.tick() => {
+                    if kill.load(Ordering::SeqCst) || inner.hooks.stop().is_set() {
+                        if let Some(k) = &speaker { k.ring.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // The connection dropped. One clean retry, then a plain error.
+        if started.elapsed() > Duration::from_secs(60) {
+            retried = false;
+        }
+        if retried || kill.load(Ordering::SeqCst) {
+            return Err("The live connection ended. Start it again.".into());
+        }
+        retried = true;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        continue 'session;
+    }
+}
+
+/// Run one tool call like the text agent does: typing pause, risk check, approval, then exec.
+async fn tool(
+    inner: &Inner,
+    name: &str,
+    args: &serde_json::Value,
+    ask: AskBefore,
+    display: usize,
+) -> (String, Option<Vec<u8>>) {
+    match name {
+        "done" => return ("Noted.".into(), None),
+        "ask_user" => {
+            return (
+                "Ask the user out loud and wait for the answer.".into(),
+                None,
+            );
+        }
+        _ => {}
+    }
+    let cmd: Command = match glint_core::tools::parse_call(name, args) {
+        Ok(c) => c,
+        Err(e) => return (format!("Error: {e}"), None),
+    };
+    // read first: the lock must not be held across the await
+    let skip = crate::winhost::lock(&inner.cfg).skip_delete_confirm;
+    match run_gated(
+        &cmd,
+        inner.desktop.as_ref(),
+        inner.hooks.as_ref(),
+        ask,
+        display,
+        "en",
+        skip,
+    )
+    .await
+    {
+        Ok(o) => (o.text, o.image),
+        Err(e) => (format!("Error: {e}"), None),
+    }
+}
+
+/// Typing pause, risk check, approval, then exec. Also used for local commands from the bar.
+pub async fn run_gated(
+    cmd: &Command,
+    d: &dyn Desktop,
+    hooks: &dyn UiHooks,
+    ask: AskBefore,
+    display: usize,
+    lang: &str,
+    skip_delete_confirm: bool,
+) -> Result<Observed, String> {
+    let controls = d.controls().unwrap_or_default();
+    if cmd.is_input() {
+        let mut waited = 0;
+        while d.user_active_since(1500) && waited < 60_000 && !hooks.stop().is_set() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            waited += 250;
+        }
+        let ctl_name = cmd
+            .target()
+            .and_then(|t| glint_core::agent::target_name(t, d, &controls, display));
+        let app = d.foreground().map(|w| w.app).unwrap_or_default();
+        let risk = classify(cmd, ctl_name.as_deref(), &app);
+        if needs_approval(ask, risk) || confirm_destructive(risk, skip_delete_confirm) {
+            let q = format!(
+                "{} {}",
+                glint_core::i18n::t(lang, risk.key()),
+                cmd.to_line().unwrap_or_default()
+            );
+            if !hooks.approve(q.trim(), risk).await {
+                return Err(glint_core::i18n::t(lang, "error.declined").to_string());
+            }
+        }
+    }
+    if hooks.stop().is_set() {
+        return Err(glint_core::i18n::t(lang, "pill.stopped").to_string());
+    }
+    glint_core::agent::exec(cmd, d, &controls, display).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_16k_to_24k_grows_by_half() {
+        let mut r = Resampler::new(16_000, 24_000);
+        let mut out = Vec::new();
+        r.process(&vec![0.25; 1600], &mut out);
+        assert_eq!(out.len(), 2400);
+        assert!(out.iter().skip(1).all(|s| (s - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn resample_same_rate_is_identity_length() {
+        let mut r = Resampler::new(16_000, 16_000);
+        let mut out = Vec::new();
+        r.process(&[0.1, 0.2, 0.3], &mut out);
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn pcm_round_trip() {
+        let b = to_pcm16(&[0.0, 1.0, -1.0, 2.0]);
+        let f = from_pcm16(&b);
+        assert_eq!(f.len(), 4);
+        assert!(
+            (f[1] - 1.0).abs() < 1e-3 && (f[2] + 1.0).abs() < 1e-3 && (f[3] - 1.0).abs() < 1e-3
+        );
+    }
+
+    #[test]
+    fn pacer_skips_repeats_and_keeps_spacing() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut p = Pacer::default();
+        assert_eq!(p.offer(t, b"a"), Gate::Send);
+        assert_eq!(p.offer(t + ms(2000), b"a"), Gate::Skip);
+        assert_eq!(p.offer(t + ms(400), b"b"), Gate::Wait(t + FRAME_INTERVAL));
+        assert_eq!(p.offer(t + FRAME_INTERVAL, b"b"), Gate::Send);
+        p.inline(b"c");
+        assert_eq!(p.offer(t + ms(5000), b"c"), Gate::Skip);
+    }
+
+    #[test]
+    fn utterance_uploads_opening_and_changed_final_only() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut u = Utterance::default();
+        assert_eq!(u.sample(t, b"a".to_vec()), Some(b"a".to_vec()));
+        assert_eq!(u.sample(t + ms(350), b"b".to_vec()), None);
+        assert_eq!(u.sample(t + ms(700), b"c".to_vec()), None);
+        assert_eq!(u.finish(t + ms(800)), Ending::Send(b"c".to_vec()));
+
+        let mut same = Utterance::default();
+        same.sample(t, b"a".to_vec());
+        assert_eq!(same.finish(t + ms(100)), Ending::Nothing);
+
+        let mut old = Utterance::default();
+        old.sample(t, b"a".to_vec());
+        assert_eq!(old.finish(t + SAMPLE_MAX_AGE), Ending::Capture);
+        assert_eq!(Utterance::default().finish(t), Ending::Capture);
+    }
+}

@@ -1,0 +1,1 @@
+mock-hybrid: 7/7 passed, 5 model calls, 13200 est. input tokens, 1116469 request bytes, 29.5 ms per step

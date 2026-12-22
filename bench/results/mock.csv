@@ -1,0 +1,8 @@
+task,pass,cause,model_calls,est_input_tokens,request_bytes,ms_per_step
+click,true,,2,4316,230810,14.1
+search,true,,4,9608,678367,20.6
+settings,true,,4,7808,246998,7.0
+scroll,true,,3,7874,670244,26.4
+named,true,,0,0,0,0.1
+local,true,,0,0,0,0.0
+long,true,,11,20532,311940,2.8

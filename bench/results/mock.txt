@@ -1,0 +1,1 @@
+mock: 7/7 passed, 24 model calls, 50138 est. input tokens, 2138359 request bytes, 10.4 ms per step

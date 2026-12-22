@@ -1,0 +1,1218 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod actionlog;
+mod apis;
+mod config;
+mod desktop;
+mod dict;
+mod icons;
+mod live;
+mod overlay;
+mod paint;
+mod record;
+mod runner;
+mod settings;
+mod strings;
+mod sys;
+mod theme;
+mod vault;
+mod winhost;
+
+use apis::{LiveApi, OverlayApi};
+use eframe::egui::{self, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use glint_core::agent::{Outcome, Status};
+use glint_core::commands::parse;
+use glint_core::safety::{UiHooks, is_stop_phrase};
+use glint_core::workflows::parse_workflow_cmd;
+use icons::Icon;
+use runner::{Hooks, Job, Runner, UiEv};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use strings::{s, sf};
+use theme::{Kind, Palette};
+use tokio::sync::oneshot;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winhost::{SharedConfig, lock};
+
+const TOP_MARGIN: f32 = 8.0;
+const PAD: f32 = 30.0;
+const MIN_W: f32 = 200.0;
+const BASE_H: f32 = 52.0;
+const EDGE: f32 = 12.0;
+/// Logo, gaps, mic and close around the header label.
+const CHROME: f32 = EDGE + 24.0 + 10.0 + 12.0 + 32.0 + 4.0 + 32.0 + 10.0;
+const BODY_MAX_H: f32 = 262.0;
+const OMEGA: f32 = 18.0;
+
+/// The window sits 1 px above the screen: Windows draws a 1 px line on its top row.
+fn win_size(pill: Vec2) -> Vec2 {
+    Vec2::new(pill.x + 2.0 * PAD, TOP_MARGIN + pill.y + PAD)
+}
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--version") {
+        glint_win::shell::attach_console();
+        println!("glint {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if has("--purge-credentials") {
+        for id in glint_ai::ProviderId::ALL {
+            let _ = glint_ai::delete_key(id);
+        }
+        vault::purge();
+        return Ok(());
+    }
+    if !glint_win::shell::single_instance("Local\\GlintApp") {
+        return Ok(());
+    }
+    let minimized = has("--minimized");
+    let viewport = egui::ViewportBuilder::default()
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false)
+        .with_inner_size(win_size(Vec2::new(MIN_W, BASE_H)))
+        .with_position([0.0, -1.0])
+        .with_icon(paint::window_icon());
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Glint",
+        options,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(Pill::new(&cc.egui_ctx, minimized)))
+        }),
+    )
+}
+
+enum Cmd {
+    ToggleBar,
+    Show,
+    ToggleDictate,
+    Settings,
+    Voice,
+    Autonomous,
+    KeepAutonomous,
+    Quit,
+    /// A newer release exists. Glint only says so.
+    Update(String),
+}
+
+fn pill_window() -> Option<isize> {
+    glint_win::shell::find_window("Glint")
+}
+
+fn show_pill(focus: bool) {
+    if let Some(h) = pill_window() {
+        if focus {
+            glint_win::shell::activate(h);
+        } else {
+            glint_win::shell::show(h, true);
+        }
+    }
+}
+
+fn hide_pill() {
+    if let Some(h) = pill_window() {
+        glint_win::shell::show(h, false);
+    }
+}
+
+/// Send `cmd` to the app on every press of a global hotkey. Err is the text if another app owns it.
+fn bind_hotkey(
+    text: &str,
+    ctx: egui::Context,
+    tx: Sender<Cmd>,
+    cmd: fn() -> Cmd,
+) -> Result<glint_win::hotkey::Hotkey, String> {
+    let mut hk = glint_win::hotkey::register(text).map_err(|_| text.to_string())?;
+    let events = hk.events.take();
+    std::thread::spawn(move || {
+        while events.as_ref().is_some_and(|e| e.recv().is_ok()) {
+            // the key press gives this process the right to take focus, so do it here
+            if matches!(cmd(), Cmd::ToggleBar) {
+                show_pill(true);
+            }
+            let _ = tx.send(cmd());
+            ctx.request_repaint();
+        }
+    });
+    Ok(hk)
+}
+
+struct Tray {
+    icon: TrayIcon,
+    auto: CheckMenuItem,
+    keep: CheckMenuItem,
+}
+
+/// Tray icon and menu. The handlers only send a command.
+fn make_tray(ctx: &egui::Context, tx: Sender<Cmd>, lang: &str) -> Option<Tray> {
+    let show = MenuItem::new("Show Glint", true, None);
+    let dictate = MenuItem::new("Dictate", true, None);
+    let voice = MenuItem::new(s(lang, "voice"), true, None);
+    let auto = CheckMenuItem::new(s(lang, "tray_auto"), true, false, None);
+    let keep = CheckMenuItem::new(s(lang, "tray_keep"), true, false, None);
+    let settings = MenuItem::new(s(lang, "open_settings"), true, None);
+    let quit = MenuItem::new("Quit", true, None);
+    let menu = Menu::new();
+    menu.append_items(&[&show, &dictate, &voice, &auto, &keep, &settings, &quit])
+        .ok()?;
+    let ids: [(_, fn() -> Cmd); 7] = [
+        (show.id().clone(), || Cmd::Show),
+        (dictate.id().clone(), || Cmd::ToggleDictate),
+        (voice.id().clone(), || Cmd::Voice),
+        (auto.id().clone(), || Cmd::Autonomous),
+        (keep.id().clone(), || Cmd::KeepAutonomous),
+        (settings.id().clone(), || Cmd::Settings),
+        (quit.id().clone(), || Cmd::Quit),
+    ];
+    let (c, t) = (ctx.clone(), tx.clone());
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+        if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == e.id) {
+            let _ = t.send(cmd());
+            c.request_repaint();
+        }
+    })));
+    let c = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = e
+        {
+            let _ = tx.send(Cmd::Show);
+            c.request_repaint();
+        }
+    }));
+    let icon = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Glint")
+        .with_icon(paint::tray_icon_image())
+        .build()
+        .ok()?;
+    Some(Tray { icon, auto, keep })
+}
+
+enum View {
+    Idle,
+    /// The text box is open.
+    Input,
+    Busy(String),
+    Reply {
+        text: String,
+        need_settings: bool,
+        can_save: bool,
+    },
+    Approval(String, Option<oneshot::Sender<bool>>),
+    Ask(String, Option<oneshot::Sender<String>>),
+    Voice(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Send,
+    Stop,
+    Allow,
+    Deny,
+    Skip,
+    Dismiss,
+    NewTask,
+    Settings,
+    SaveWorkflow,
+}
+
+struct SettingsViewport {
+    app: Arc<Mutex<settings::App>>,
+    closed: Arc<AtomicBool>,
+}
+
+struct Pill {
+    cfg: SharedConfig,
+    view: View,
+    text: String,
+    focus_text: bool,
+    size: Vec2,
+    vel: Vec2,
+    update: Option<String>,
+    working: bool,
+    level: f32,
+    reduce: bool,
+    last_sys: f64,
+    anchored: bool,
+    dict: Option<dict::Dict>,
+    cmds: Receiver<Cmd>,
+    cmd_tx: Sender<Cmd>,
+    hotkeys: Vec<glint_win::hotkey::Hotkey>,
+    /// The hotkey texts last registered, to see a change from Settings.
+    bound: (String, String),
+    events_tx: Sender<UiEv>,
+    events: Receiver<UiEv>,
+    live_tx: Sender<live::LiveNote>,
+    live_rx: Receiver<live::LiveNote>,
+    live: Option<(live::LiveVoice, glint_core::safety::StopFlag)>,
+    runner: Runner,
+    desktop: Arc<desktop::AppDesktop>,
+    /// The running job. None when idle.
+    job: Option<Hooks>,
+    last_outcome: Option<Outcome>,
+    note: Option<(String, f64)>,
+    settings: Option<SettingsViewport>,
+    /// Window size and position last sent, to send only changes.
+    sent: (Vec2, Option<Pos2>),
+    frames: u32,
+    minimized: bool,
+    tray: Option<Tray>,
+}
+
+impl Pill {
+    fn new(ctx: &egui::Context, minimized: bool) -> Self {
+        let cfg: SharedConfig = Arc::new(Mutex::new(config::load()));
+        let c = lock(&cfg).clone();
+        // Load the speech model now, so the first dictation does not wait for it.
+        let speech = config::whisper(&c);
+        std::thread::spawn(move || {
+            let _ = glint_audio::whisper::shared(&speech);
+        });
+        let (tx, cmds) = channel();
+        let (update_tx, update_ctx, check) = (tx.clone(), ctx.clone(), c.update_check);
+        std::thread::spawn(move || {
+            if let Ok(Some(rel)) = glint_update::check_if_due(check) {
+                let _ = update_tx.send(Cmd::Update(rel.version.to_string()));
+                update_ctx.request_repaint();
+            }
+        });
+        let (events_tx, events) = channel();
+        let (live_tx, live_rx) = channel();
+        glint_win::keyboard::start();
+        let overlay = Arc::new(overlay::Overlay::new(ctx, c.mouse_speed));
+        let desktop = Arc::new(desktop::AppDesktop::new(cfg.clone(), overlay));
+        let mut pill = Self {
+            view: View::Idle,
+            text: String::new(),
+            focus_text: false,
+            size: Vec2::new(MIN_W, BASE_H),
+            vel: Vec2::ZERO,
+            level: 0.0,
+            update: None,
+            working: false,
+            reduce: false,
+            last_sys: f64::NEG_INFINITY,
+            anchored: true,
+            dict: None,
+            cmds,
+            cmd_tx: tx.clone(),
+            hotkeys: Vec::new(),
+            bound: Default::default(),
+            events_tx,
+            events,
+            live_tx,
+            live_rx,
+            live: None,
+            runner: Runner::start(desktop.clone()),
+            desktop,
+            job: None,
+            last_outcome: None,
+            note: None,
+            settings: None,
+            sent: (Vec2::ZERO, None),
+            frames: 0,
+            minimized,
+            tray: make_tray(ctx, tx, &c.language),
+            cfg,
+        };
+        pill.bind_hotkeys(ctx);
+        if !c.setup_done && !minimized {
+            pill.open_settings(ctx, true);
+        }
+        pill
+    }
+
+    /// Register the hotkeys again when their text changed. A taken one is shown to the user.
+    fn bind_hotkeys(&mut self, ctx: &egui::Context) {
+        let (now, lang) = {
+            let c = lock(&self.cfg);
+            (
+                (c.hotkey.clone(), c.dictate_hotkey.clone()),
+                c.language.clone(),
+            )
+        };
+        if now == self.bound {
+            return;
+        }
+        // free the old keys first, so the two can be swapped
+        self.hotkeys.clear();
+        let mut taken = Vec::new();
+        let keys = [
+            (&now.0, (|| Cmd::ToggleBar) as fn() -> Cmd),
+            (&now.1, || Cmd::ToggleDictate),
+        ];
+        for (text, cmd) in keys {
+            match bind_hotkey(text, ctx.clone(), self.cmd_tx.clone(), cmd) {
+                Ok(hk) => self.hotkeys.push(hk),
+                Err(t) => taken.push(t),
+            }
+        }
+        if !taken.is_empty() && matches!(self.view, View::Idle | View::Reply { .. }) {
+            let keys = taken.join(", ");
+            self.view = View::Reply {
+                text: format!(
+                    "{keys}: {}",
+                    glint_core::i18n::t(&lang, "settings.hk_taken")
+                ),
+                need_settings: true,
+                can_save: false,
+            };
+        }
+        *settings::TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = taken;
+        ctx.request_repaint_of(settings::viewport_id());
+        self.bound = now;
+    }
+
+    fn lang(&self) -> String {
+        lock(&self.cfg).language.clone()
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context, setup: bool) {
+        if self.settings.is_some() {
+            ctx.send_viewport_cmd_to(settings::viewport_id(), egui::ViewportCommand::Focus);
+            return;
+        }
+        let app = settings::App::new(self.cfg.clone(), setup, ctx.clone());
+        self.settings = Some(SettingsViewport {
+            app: Arc::new(Mutex::new(app)),
+            closed: Arc::default(),
+        });
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|v| v.closed.load(Ordering::SeqCst))
+        {
+            self.settings = None;
+        }
+        let Some(v) = &self.settings else { return };
+        let (app, closed) = (v.app.clone(), v.closed.clone());
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("Glint Settings")
+            .with_inner_size([860.0, 620.0])
+            .with_min_inner_size([640.0, 460.0])
+            .with_icon(paint::window_icon());
+        ctx.show_viewport_deferred(settings::viewport_id(), viewport, move |ui, _| {
+            app.lock().unwrap_or_else(|e| e.into_inner()).draw(ui);
+            if ui.ctx().input(|i| i.viewport().close_requested()) {
+                closed.store(true, Ordering::SeqCst);
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+    }
+
+    fn submit(&mut self, ctx: &egui::Context) {
+        let line = std::mem::take(&mut self.text).trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        if is_stop_phrase(&line) {
+            if let Some((voice, _)) = &self.live {
+                voice.hear(&line);
+            }
+            self.stop();
+            return;
+        }
+        if matches!(
+            line.to_lowercase().as_str(),
+            "settings" | "glint settings" | "open glint settings"
+        ) {
+            self.view = View::Idle;
+            self.open_settings(ctx, false);
+            return;
+        }
+        if matches!(line.to_lowercase().as_str(), "voice mode" | "start voice") {
+            self.start_voice(ctx);
+            return;
+        }
+        let job = if let Some(wf) = parse_workflow_cmd(&line) {
+            Job::Workflow(wf, self.last_outcome.clone())
+        } else if let Some(cmd) = parse(&line) {
+            Job::Local(cmd)
+        } else {
+            Job::Agent(line)
+        };
+        self.run(ctx, job);
+    }
+
+    fn run(&mut self, ctx: &egui::Context, job: Job) {
+        if self.job.is_some() {
+            self.view = View::Busy(s(&self.lang(), "busy"));
+            return;
+        }
+        // give the keyboard back to the app the user came from
+        let target = self.desktop.target.load(Ordering::Relaxed);
+        if target != 0 {
+            glint_win::shell::set_foreground(target);
+        }
+        let cfg = lock(&self.cfg).clone();
+        let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
+        self.view = View::Busy(s(&cfg.language, "pill.thinking"));
+        self.job = Some(hooks.clone());
+        self.runner.run(job, cfg, hooks);
+    }
+
+    /// Stop button, "stop", Esc twice: end the job, voice, dictation and overlay.
+    fn stop(&mut self) {
+        if let Some(h) = &self.job {
+            h.stop.request();
+        }
+        if let Some((voice, flag)) = &self.live {
+            flag.request();
+            voice.stop();
+        }
+        self.dict = None;
+        self.desktop.overlay.clear();
+        // dropping a waiting sender answers "no"
+        self.view = if self.job.is_some() {
+            View::Busy(s(&self.lang(), "pill.stopped"))
+        } else {
+            View::Idle
+        };
+    }
+
+    fn start_voice(&mut self, ctx: &egui::Context) {
+        if self.live.as_ref().is_some_and(|(v, _)| v.is_active()) {
+            self.stop();
+            return;
+        }
+        let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
+        let flag = hooks.stop().clone();
+        let voice = live::LiveVoice::new(
+            self.cfg.clone(),
+            self.desktop.clone(),
+            Arc::new(hooks),
+            self.live_tx.clone(),
+        );
+        show_pill(false);
+        match voice.start() {
+            Ok(()) => {
+                self.view = View::Voice(String::new());
+                self.live = Some((voice, flag));
+            }
+            Err(e) => {
+                self.view = View::Reply {
+                    text: format!("{}: {e}", s(&self.lang(), "voice_na")),
+                    need_settings: true,
+                    can_save: false,
+                }
+            }
+        }
+    }
+
+    fn toggle_autonomous(&mut self, ctx: &egui::Context) {
+        let (on, lang) = {
+            let c = lock(&self.cfg);
+            (c.autonomous, c.language.clone())
+        };
+        if on {
+            self.set_autonomous(false);
+        } else if self.job.is_none() {
+            // turning it on needs a yes on the pill
+            let (tx, rx) = oneshot::channel();
+            let (cfg, ctx) = (self.cfg.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                if rx.blocking_recv() == Ok(true) {
+                    let mut c = lock(&cfg);
+                    c.autonomous = true;
+                    config::save(&c);
+                    ctx.request_repaint();
+                }
+            });
+            self.view = View::Approval(s(&lang, "auto_q"), Some(tx));
+            show_pill(false);
+        }
+    }
+
+    fn set_autonomous(&mut self, on: bool) {
+        let mut c = lock(&self.cfg);
+        c.autonomous = on;
+        c.keep_autonomous &= on;
+        config::save(&c);
+    }
+
+    fn cleanup(&mut self) {
+        self.stop();
+        self.view = View::Idle;
+        self.runner.quit();
+        self.desktop.overlay.stop_recording();
+        self.tray = None;
+    }
+
+    fn handle(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        match cmd {
+            Cmd::Show => show_pill(false),
+            Cmd::ToggleBar => {
+                if matches!(self.view, View::Input) {
+                    self.view = View::Idle;
+                    hide_pill();
+                } else {
+                    if matches!(self.view, View::Idle | View::Reply { .. }) {
+                        self.view = View::Input;
+                    }
+                    self.focus_text = true;
+                }
+            }
+            Cmd::ToggleDictate => {
+                show_pill(false);
+                self.note = None;
+                self.dict = match self.dict {
+                    Some(_) => None,
+                    None => Some(dict::Dict::start(config::whisper(&lock(&self.cfg)))),
+                };
+            }
+            Cmd::Settings => self.open_settings(ctx, false),
+            Cmd::Voice => self.start_voice(ctx),
+            Cmd::Autonomous => self.toggle_autonomous(ctx),
+            Cmd::KeepAutonomous => {
+                let mut c = lock(&self.cfg);
+                c.keep_autonomous = c.autonomous && !c.keep_autonomous;
+                config::save(&c);
+            }
+            Cmd::Update(version) => self.update = Some(version),
+            Cmd::Quit => {
+                self.cleanup();
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn event(&mut self, ev: UiEv) {
+        match ev {
+            UiEv::Status(text) => {
+                if matches!(self.view, View::Busy(_) | View::Idle) && self.job.is_some() {
+                    self.view = View::Busy(text);
+                }
+            }
+            UiEv::Approve(q, tx) => {
+                self.view = View::Approval(q, Some(tx));
+                show_pill(false);
+            }
+            UiEv::Ask(q, tx) => {
+                self.view = View::Ask(q, Some(tx));
+                self.text.clear();
+                self.focus_text = true;
+                show_pill(false);
+            }
+            UiEv::Done {
+                text,
+                outcome,
+                need_settings,
+            } => {
+                self.job = None;
+                let can_save = outcome
+                    .as_ref()
+                    .is_some_and(|o| o.status == Status::Done && !o.steps.is_empty());
+                if outcome.is_some() {
+                    self.last_outcome = outcome;
+                }
+                self.view = View::Reply {
+                    text,
+                    need_settings,
+                    can_save,
+                };
+            }
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, act: Act) {
+        match act {
+            Act::Send => {
+                if let View::Ask(_, tx) = &mut self.view {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(std::mem::take(&mut self.text));
+                    }
+                    self.view = View::Busy(s(&self.lang(), "pill.thinking"));
+                } else {
+                    self.submit(ctx);
+                }
+            }
+            Act::Stop => self.stop(),
+            Act::Allow | Act::Deny => {
+                if let View::Approval(_, tx) = &mut self.view
+                    && let Some(tx) = tx.take()
+                {
+                    let _ = tx.send(act == Act::Allow);
+                }
+                self.view = if self.live.is_some() {
+                    View::Voice(String::new())
+                } else if self.job.is_some() {
+                    View::Busy(s(&self.lang(), "pill.thinking"))
+                } else {
+                    View::Idle
+                };
+            }
+            Act::Skip => {
+                self.view = View::Busy(s(&self.lang(), "pill.thinking"));
+            }
+            Act::Dismiss => self.view = View::Idle,
+            Act::NewTask => {
+                self.view = View::Input;
+                self.focus_text = true;
+                show_pill(true);
+            }
+            Act::Settings => self.open_settings(ctx, false),
+            Act::SaveWorkflow => {
+                // name from the clock: the user can say "run workflow <name>"
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let name = format!("task-{}", secs % 100_000);
+                self.run(
+                    ctx,
+                    Job::Workflow(
+                        glint_core::workflows::WorkflowCmd::Save(name),
+                        self.last_outcome.clone(),
+                    ),
+                );
+            }
+        }
+    }
+
+    fn poll_system(&mut self) {
+        self.reduce = !sys::animations_on();
+        self.desktop.overlay.set_speed(lock(&self.cfg).mouse_speed);
+    }
+
+    /// Critically damped spring. It keeps its velocity when the target moves, so it never jumps.
+    fn advance_size(&mut self, dt: f32, target: Vec2) -> bool {
+        if self.reduce {
+            self.size = target;
+            self.vel = Vec2::ZERO;
+            return false;
+        }
+        let h = dt / 4.0;
+        for _ in 0..4 {
+            let acc = -2.0 * OMEGA * self.vel - OMEGA * OMEGA * (self.size - target);
+            self.vel += acc * h;
+            self.size += self.vel * h;
+        }
+        if (self.size - target).abs().max_elem() < 0.3 && self.vel.abs().max_elem() < 3.0 {
+            self.size = target;
+            self.vel = Vec2::ZERO;
+            return false;
+        }
+        true
+    }
+
+    /// Header label, body text, text box and buttons of the current view.
+    fn content(&self, lang: &str) -> Content {
+        let mut c = Content::default();
+        if let Some(d) = &self.dict {
+            let text = d.text();
+            c.label = if d.starting() {
+                "Starting dictation"
+            } else {
+                "Dictating"
+            }
+            .into();
+            c.body = (!text.is_empty()).then_some(text);
+            return c;
+        }
+        match &self.view {
+            View::Idle => c.label = s(lang, "pill.idle"),
+            View::Input => {
+                c.label = s(lang, "pill.idle");
+                c.input = true;
+            }
+            View::Busy(step) => {
+                c.label = step.clone();
+                c.buttons.push((s(lang, "pill.stop"), Act::Stop));
+            }
+            View::Voice(text) => {
+                c.label = s(lang, "pill.listening");
+                c.body = (!text.is_empty()).then(|| text.clone());
+                c.buttons.push((s(lang, "pill.stop"), Act::Stop));
+            }
+            View::Reply {
+                text,
+                need_settings,
+                can_save,
+            } => {
+                c.label = "Glint".into();
+                c.body = Some(text.clone());
+                c.buttons.push((s(lang, "new_task"), Act::NewTask));
+                if *need_settings {
+                    c.buttons.push((s(lang, "open_settings"), Act::Settings));
+                }
+                if *can_save {
+                    c.buttons.push((s(lang, "save_wf"), Act::SaveWorkflow));
+                }
+                c.buttons.push((s(lang, "dismiss"), Act::Dismiss));
+            }
+            View::Approval(q, _) => {
+                c.label = s(lang, "needs_ok");
+                c.body = Some(q.clone());
+                c.buttons.push((s(lang, "approve.allow"), Act::Allow));
+                c.buttons.push((s(lang, "approve.deny"), Act::Deny));
+                c.buttons.push((s(lang, "pill.stop"), Act::Stop));
+            }
+            View::Ask(q, _) => {
+                c.label = s(lang, "asks");
+                c.body = Some(q.clone());
+                c.input = true;
+                c.buttons.push((s(lang, "skip"), Act::Skip));
+                c.buttons.push((s(lang, "pill.stop"), Act::Stop));
+            }
+        }
+        // a note takes over the header only, so it never hides buttons; a question keeps its title
+        if let Some((n, _)) = self
+            .note
+            .as_ref()
+            .filter(|_| !matches!(self.view, View::Approval(..) | View::Ask(..)))
+        {
+            c.label = n.clone();
+        }
+        c
+    }
+}
+
+#[derive(Default)]
+struct Content {
+    label: String,
+    body: Option<String>,
+    input: bool,
+    buttons: Vec<(String, Act)>,
+}
+
+impl eframe::App for Pill {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.cleanup();
+    }
+
+    /// Runs even while the pill is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        if self.note.as_ref().is_some_and(|(_, until)| now > *until) {
+            self.note = None;
+        }
+        // remember where the user was, so actions go there and not to Glint
+        if let Some(w) = glint_win::apps::foreground().filter(|w| w.pid != std::process::id()) {
+            self.desktop.target.store(w.hwnd, Ordering::Relaxed);
+        }
+        self.bind_hotkeys(ctx);
+        while let Ok(cmd) = self.cmds.try_recv() {
+            self.handle(ctx, cmd);
+        }
+        while let Ok(ev) = self.events.try_recv() {
+            self.event(ev);
+        }
+        while let Ok(n) = self.live_rx.try_recv() {
+            match n {
+                live::LiveNote::Started => {}
+                live::LiveNote::Text(t) => {
+                    if let View::Voice(text) = &mut self.view {
+                        text.push_str(&t);
+                    }
+                }
+                live::LiveNote::TurnDone => {
+                    if let View::Voice(text) = &mut self.view {
+                        text.push('\n');
+                    }
+                }
+                live::LiveNote::Error(e) => self.note = Some((e, now + 6.0)),
+                live::LiveNote::Ended => {
+                    self.live = None;
+                    if matches!(self.view, View::Voice(_)) {
+                        self.view = View::Idle;
+                    }
+                }
+            }
+        }
+        if let Some(d) = &mut self.dict
+            && let dict::Poll::Stopped(why) = d.poll()
+        {
+            self.dict = None;
+            self.note = why.map(|w| (w, now + 6.0));
+        }
+        if glint_win::keyboard::take_double_esc() {
+            self.stop();
+            hide_pill();
+        }
+        if matches!(self.view, View::Idle)
+            && self.note.is_none()
+            && let Some(v) = self.update.take()
+        {
+            self.note = Some((sf(&self.lang(), "update", &[("version", &v)]), now + 8.0));
+        }
+        let working = self.job.is_some() || self.live.is_some();
+        if working != self.working {
+            self.working = working;
+            if let Some(t) = &self.tray {
+                let tip = if working {
+                    s(&self.lang(), "working")
+                } else {
+                    "Glint".into()
+                };
+                let _ = t.icon.set_tooltip(Some(tip));
+            }
+        }
+        if let Some(t) = &self.tray {
+            let c = lock(&self.cfg);
+            t.auto.set_checked(c.autonomous);
+            t.keep.set_checked(c.keep_autonomous);
+            t.keep.set_enabled(c.autonomous);
+        }
+        self.desktop.overlay.frame(ctx);
+        // hotkeys and Esc are polled here, also while nothing moves
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let (now, dt) = ctx.input(|i| (i.time, i.unstable_dt.clamp(0.001, 0.05)));
+        if now - self.last_sys > 1.0 {
+            self.poll_system();
+            self.last_sys = now;
+        }
+        self.show_settings(&ctx);
+
+        // fake mic level until the engines report a real one
+        let fake = 0.5 + 0.5 * (now as f32 * 2.3).sin() * (now as f32 * 0.9 + 1.0).sin();
+        self.level += (fake - self.level) * 0.2;
+
+        let (lang, auto) = {
+            let c = lock(&self.cfg);
+            (c.language.clone(), c.autonomous)
+        };
+        let content = self.content(&lang);
+        let dict_on = self.dict.is_some();
+        let listening = dict_on || matches!(self.view, View::Voice(_));
+        let thinking = !dict_on && matches!(self.view, View::Busy(_)) && self.job.is_some();
+
+        // measure
+        let pal = Palette::of(&ctx);
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let max_w = monitor.map_or(1200.0, |m| m.x - 24.0 - 2.0 * PAD);
+        let approval = matches!(self.view, View::Approval(..)) && !dict_on;
+        let icon_w = if listening {
+            30.0
+        } else if thinking || approval {
+            26.0
+        } else {
+            0.0
+        };
+        let chrome = CHROME + icon_w;
+        let painter = ui.painter().clone();
+        let header_label = if auto {
+            format!("{} · {}", content.label, s(&lang, "auto"))
+        } else {
+            content.label.clone()
+        };
+        let header = painter.layout(
+            header_label,
+            theme::semibold(14.0),
+            pal.text,
+            (max_w - chrome).max(40.0),
+        );
+        let header_h = (header.size().y + 24.0).max(BASE_H);
+        let button_w: Vec<f32> = content
+            .buttons
+            .iter()
+            .map(|(n, _)| theme::button_width(ui, n))
+            .collect();
+        let row_w = button_w.iter().map(|w| w + 8.0).sum::<f32>() - 8.0 + 2.0 * EDGE;
+        let body_w = if content.input {
+            420.0
+        } else if content.body.is_some() {
+            380.0
+        } else {
+            0.0
+        };
+        let w = (header.size().x + chrome)
+            .max(MIN_W)
+            .max(body_w)
+            .max(if content.buttons.is_empty() {
+                0.0
+            } else {
+                row_w
+            })
+            .min(max_w);
+        let body = content
+            .body
+            .clone()
+            .map(|t| painter.layout(t, FontId::proportional(14.0), pal.text, w - 2.0 * EDGE));
+        // the parts below the header, each followed by an 8 px gap, and the last gap grows to 12 px
+        let body_h = body.as_ref().map_or(0.0, |b| b.size().y.min(BODY_MAX_H));
+        let extra: f32 = [
+            body_h,
+            if content.input { 36.0 } else { 0.0 },
+            if content.buttons.is_empty() {
+                0.0
+            } else {
+                36.0
+            },
+        ]
+        .into_iter()
+        .filter(|h| *h > 0.0)
+        .map(|h| h + 8.0)
+        .sum();
+        let target = Vec2::new(
+            w,
+            header_h + if extra > 0.0 { extra + EDGE - 8.0 } else { 0.0 },
+        );
+
+        let animating = self.advance_size(dt, target);
+        let size = self.size;
+        if let Some(mon) = monitor {
+            let inner = win_size(size);
+            if self.sent.0 != inner {
+                self.sent.0 = inner;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner));
+            }
+            let pos = self
+                .anchored
+                .then(|| Pos2::new((mon.x - size.x) / 2.0 - PAD, -1.0));
+            if self.sent.1 != pos {
+                self.sent.1 = pos;
+                if let Some(pos) = pos {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                }
+            }
+        }
+
+        let o = Pos2::new(PAD, TOP_MARGIN);
+        let rect = Rect::from_min_size(o, size);
+        let radius = if size.y <= BASE_H + 16.0 {
+            size.y / 2.0
+        } else {
+            10.0
+        };
+        paint::draw_pill(&painter, rect, radius, &pal);
+        // autonomous mode is always marked in yellow
+        if auto {
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(2.0, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // the whole surface drags the pill; a click on the resting pill opens the text box
+        let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::click_and_drag());
+        if bg.drag_started() {
+            self.anchored = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        // parts that do not fit yet stay hidden while the pill grows
+        ui.shrink_clip_rect(rect);
+        let painter = ui.painter().clone();
+        let cy = header_h / 2.0;
+        let logo = Rect::from_center_size(o + Vec2::new(EDGE + 12.0, cy), Vec2::splat(24.0));
+        icons::image(&ctx, Icon::Logo, 24.0, egui::Color32::WHITE).paint_at(ui, logo);
+
+        let close =
+            Rect::from_center_size(o + Vec2::new(size.x - 10.0 - 16.0, cy), Vec2::splat(32.0));
+        let mic = close.translate(Vec2::new(-36.0, 0.0));
+        let mic_r = theme::icon_button_at(
+            ui,
+            mic,
+            ui.scope_id().with("mic"),
+            Icon::Mic,
+            "Dictate",
+            dict_on,
+        );
+        let close_r = theme::icon_button_at(
+            ui,
+            close,
+            ui.scope_id().with("close"),
+            Icon::Cancel,
+            &s(&lang, "hide"),
+            false,
+        );
+
+        // state icon (bars, spinner or warning) then label
+        let ix = EDGE + 24.0 + 10.0;
+        if listening {
+            for i in 0..5 {
+                let wave = if self.reduce {
+                    0.6
+                } else {
+                    0.55 + 0.45 * ((now * 7.0) as f32 + i as f32 * 1.3).sin()
+                };
+                let h = 4.0 + 14.0 * self.level * wave;
+                let x = ix + 3.0 + i as f32 * 5.0;
+                painter.rect_filled(
+                    Rect::from_center_size(o + Vec2::new(x, cy), Vec2::new(3.0, h)),
+                    1.5,
+                    pal.accent_text,
+                );
+            }
+        } else if thinking {
+            let c = o + Vec2::new(ix + 8.0, cy);
+            let a0 = if self.reduce { 0.0 } else { now as f32 * 6.0 };
+            let pts: Vec<Pos2> = (0..=12)
+                .map(|i| c + Vec2::angled(a0 + i as f32 * 0.35) * 7.0)
+                .collect();
+            painter.add(Shape::line(pts, Stroke::new(2.0, pal.accent_text)));
+        } else if approval {
+            icons::image(&ctx, Icon::Alert, 18.0, pal.accent_text).paint_at(
+                ui,
+                Rect::from_center_size(o + Vec2::new(ix + 9.0, cy), Vec2::splat(18.0)),
+            );
+        }
+        painter.galley(
+            o + Vec2::new(ix + icon_w, cy - header.size().y / 2.0),
+            header,
+            pal.text,
+        );
+
+        let mut y = header_h;
+        if body.is_some() {
+            let r = Rect::from_min_size(
+                o + Vec2::new(EDGE, y),
+                Vec2::new(size.x - 2.0 * EDGE, body_h),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.intersect(rect)));
+            child.set_clip_rect(r.intersect(rect));
+            egui::ScrollArea::vertical()
+                .max_height(body_h)
+                .show(&mut child, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(content.body.clone().unwrap_or_default())
+                                .color(pal.text),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+            y += body_h + 8.0;
+        }
+        let mut act = None;
+        if content.input {
+            let r = Rect::from_min_size(
+                o + Vec2::new(EDGE, y),
+                Vec2::new((size.x - 2.0 * EDGE - 44.0).max(10.0), 36.0),
+            );
+            let edit = theme::input(&mut self.text)
+                .hint_text(s(&lang, "pill.placeholder"))
+                .desired_width(r.width());
+            let res = ui.put(r, edit);
+            if std::mem::take(&mut self.focus_text) {
+                res.request_focus();
+            }
+            if res.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                act = Some(Act::Send);
+            }
+            let send = Rect::from_min_size(Pos2::new(r.right() + 8.0, r.top()), Vec2::splat(36.0));
+            if theme::icon_button_at(
+                ui,
+                send,
+                ui.scope_id().with("send"),
+                Icon::Send,
+                &s(&lang, "send"),
+                true,
+            )
+            .clicked()
+            {
+                act = Some(Act::Send);
+            }
+            y += 44.0;
+        }
+        let mut bx = EDGE;
+        for (i, ((name, a), w)) in content.buttons.iter().zip(&button_w).enumerate() {
+            let br = Rect::from_min_size(o + Vec2::new(bx, y), Vec2::new(*w, 36.0));
+            bx += w + 8.0;
+            let icon = match a {
+                Act::Send => Icon::Send,
+                Act::Stop => Icon::Stop,
+                Act::Allow => Icon::Check,
+                Act::Deny => Icon::Cancel,
+                Act::Skip => Icon::ArrowRight,
+                Act::Dismiss => Icon::Check,
+                Act::NewTask => Icon::Plus,
+                Act::Settings => Icon::Settings,
+                Act::SaveWorkflow => Icon::Download,
+            };
+            // with a text box the Send button is the primary one
+            let kind = if i == 0 && !content.input {
+                Kind::Primary
+            } else {
+                Kind::Secondary
+            };
+            if theme::button_at(ui, br, ui.scope_id().with(("btn", i)), icon, name, kind).clicked()
+            {
+                act = Some(*a);
+            }
+        }
+
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.dict.is_some() {
+                self.dict = None;
+            } else if matches!(self.view, View::Input) {
+                self.view = View::Idle;
+            }
+        }
+        if mic_r.clicked() {
+            self.handle(&ctx, Cmd::ToggleDictate);
+        }
+        if close_r.clicked() {
+            // a running task goes on; leaving Input makes the next Ctrl+Space open it again
+            if matches!(self.view, View::Input) {
+                self.view = View::Idle;
+            }
+            hide_pill();
+        }
+        // a click on the resting pill opens the text box
+        if bg.clicked() && matches!(self.view, View::Idle) && self.dict.is_none() {
+            self.view = View::Input;
+            self.focus_text = true;
+        }
+        if let Some(a) = act {
+            self.act(&ctx, a);
+        }
+
+        self.frames = self.frames.saturating_add(1);
+        if self.frames == 2
+            && let Some(h) = pill_window()
+        {
+            glint_win::shell::remove_dwm_frame(h);
+        }
+        // eframe shows the window after its first frames, so hide after that
+        if self.frames == 4 && self.minimized {
+            hide_pill();
+        }
+        // let clicks fall through the shadow padding; polled because a passthrough window gets no pointer events
+        let over = pill_window()
+            .and_then(glint_win::shell::cursor_in_window)
+            .is_none_or(|(x, y)| {
+                rect.expand(3.0)
+                    .contains(Pos2::new(x as f32, y as f32) / ctx.pixels_per_point())
+            });
+        // set directly: a winit passthrough command rewrites the whole style and brings the
+        // title bar back. Writes only on a change.
+        if let Some(h) = pill_window() {
+            glint_win::window::set_click_through(h, !over);
+        }
+
+        if (animating || listening || thinking || self.frames < 6) && !self.reduce {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+}

@@ -1,0 +1,21 @@
+task,pass,cause,model_calls,est_input_tokens,request_bytes,ms_per_step
+click-1,true,,1,2532,140427,20510.1
+click-2,true,,1,2455,139868,13495.8
+click-3,false,target not found,1,2532,140332,34602.8
+click-4,true,,1,2454,140008,17419.9
+click-5,true,,1,2455,140215,13940.6
+launch,false,wrong tool,1,2456,143544,42144.1
+key,true,,1,2449,153403,12255.1
+scroll,true,,1,2449,155181,12738.1
+type,false,wrong tool,1,2451,153730,12777.1
+url,false,wrong tool,1,2452,155410,20721.9
+pick-1,true,,1,491,2186,1734.7
+pick-2,true,,1,491,2186,1288.2
+pick-3,true,,1,491,2185,1202.2
+pick-4,true,,1,490,2182,1156.7
+pick-5,true,,1,491,2185,1211.7
+pick-hard-1,false,false pick,1,490,2182,1224.5
+pick-hard-2,true,,1,490,2182,1268.5
+pick-hard-3,false,false pick,1,491,2186,1382.3
+pick-hard-4,false,false pick,1,491,2183,1296.6
+pick-hard-5,false,false pick,1,491,2186,1305.3

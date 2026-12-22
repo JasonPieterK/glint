@@ -1,0 +1,382 @@
+//! Worker thread: runs local commands, workflows and the agent, so the pill never blocks.
+use crate::config;
+use crate::desktop::AppDesktop;
+use crate::live::run_gated;
+use crate::strings::{s, sf};
+use async_trait::async_trait;
+use eframe::egui;
+use glint_ai::{LazyProvider, Provider, ProviderConfig, ProviderRegistry};
+use glint_core::agent::{Agent, AgentConfig, Outcome, Status};
+use glint_core::commands::Command;
+use glint_core::config::{AskBefore, Config};
+use glint_core::desktop::Desktop;
+use glint_core::safety::{Risk, StopFlag, UiHooks};
+use glint_core::workflows::{Store, Workflow, WorkflowCmd, replay};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+/// What the pill receives.
+pub enum UiEv {
+    Status(String),
+    Approve(String, oneshot::Sender<bool>),
+    Ask(String, oneshot::Sender<String>),
+    Done {
+        text: String,
+        outcome: Option<Outcome>,
+        need_settings: bool,
+    },
+}
+
+pub enum Job {
+    Agent(String),
+    Local(Command),
+    Workflow(WorkflowCmd, Option<Outcome>),
+}
+
+#[derive(Clone)]
+pub struct Hooks {
+    pub stop: StopFlag,
+    tx: Sender<UiEv>,
+    ctx: egui::Context,
+}
+
+impl Hooks {
+    pub fn new(tx: Sender<UiEv>, ctx: egui::Context) -> Self {
+        Self {
+            stop: StopFlag::default(),
+            tx,
+            ctx,
+        }
+    }
+
+    fn send(&self, ev: UiEv) {
+        let _ = self.tx.send(ev);
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+#[async_trait]
+impl UiHooks for Hooks {
+    fn stop(&self) -> &StopFlag {
+        &self.stop
+    }
+    fn status(&self, text: &str) {
+        self.send(UiEv::Status(text.to_string()));
+    }
+    // The pill drops the sender on Stop, which answers no.
+    async fn approve(&self, question: &str, _: Risk) -> bool {
+        if self.stop.is_set() {
+            return false;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(UiEv::Approve(question.to_string(), tx));
+        rx.await.unwrap_or(false) && !self.stop.is_set()
+    }
+    async fn ask(&self, question: &str) -> Option<String> {
+        if self.stop.is_set() {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(UiEv::Ask(question.to_string(), tx));
+        rx.await.ok().filter(|a| !a.is_empty())
+    }
+}
+
+enum Msg {
+    Run(Job, Box<Config>, Hooks),
+    Quit,
+}
+
+pub struct Runner {
+    tx: Sender<Msg>,
+    done: Mutex<Receiver<()>>,
+}
+
+impl Runner {
+    pub fn start(desktop: Arc<AppDesktop>) -> Self {
+        let (tx, rx) = channel();
+        let (done_tx, done) = channel();
+        std::thread::spawn(move || {
+            work(rx, desktop);
+            let _ = done_tx.send(());
+        });
+        Self {
+            tx,
+            done: Mutex::new(done),
+        }
+    }
+
+    pub fn run(&self, job: Job, cfg: Config, hooks: Hooks) {
+        let _ = self.tx.send(Msg::Run(job, Box::new(cfg), hooks));
+    }
+
+    /// Drop the provider (which stops llama-server). Set the stop flag of a running job first.
+    pub fn quit(&self) {
+        let _ = self.tx.send(Msg::Quit);
+        let _ = self
+            .done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(Duration::from_secs(5));
+    }
+}
+
+type Cached = Option<(String, Box<dyn Provider>)>;
+/// The small model of the hybrid router, kept loaded between jobs.
+type Local = Option<(String, LazyProvider)>;
+
+fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    // Kept between jobs: a local llama-server stays loaded until quit or a settings change.
+    let mut provider: Cached = None;
+    let mut local: Local = None;
+    while let Ok(Msg::Run(job, cfg, hooks)) = rx.recv() {
+        let done = rt.block_on(async {
+            tokio::select! {
+                d = run(job, &cfg, &hooks, &desktop, &mut provider, &mut local) => d,
+                _ = stopped(&hooks.stop) => done(s(&cfg.language, "pill.stopped")),
+            }
+        });
+        hooks.send(done);
+    }
+    // the provider owns child processes; drop it inside the runtime
+    let _guard = rt.enter();
+    drop((provider, local));
+}
+
+async fn stopped(stop: &StopFlag) {
+    while !stop.is_set() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn done(text: impl Into<String>) -> UiEv {
+    UiEv::Done {
+        text: text.into(),
+        outcome: None,
+        need_settings: false,
+    }
+}
+
+fn ask_level(cfg: &Config) -> AskBefore {
+    if cfg.autonomous {
+        AskBefore::Nothing
+    } else {
+        cfg.ask_before
+    }
+}
+
+async fn run(
+    job: Job,
+    cfg: &Config,
+    hooks: &Hooks,
+    desktop: &AppDesktop,
+    provider: &mut Cached,
+    local: &mut Local,
+) -> UiEv {
+    let lang = cfg.language.as_str();
+    match job {
+        Job::Local(cmd) => match run_gated(
+            &cmd,
+            desktop,
+            hooks,
+            ask_level(cfg),
+            cfg.display_index,
+            lang,
+            cfg.skip_delete_confirm,
+        )
+        .await
+        {
+            Ok(o) => match o.image {
+                Some(jpeg) => done(match save_shot(&jpeg) {
+                    Ok(path) => sf(lang, "shot", &[("path", &path)]),
+                    Err(e) => e,
+                }),
+                None => done(o.text),
+            },
+            Err(e) => done(e),
+        },
+        Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
+        Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
+    }
+}
+
+fn save_shot(jpeg: &[u8]) -> Result<String, String> {
+    let dir = config::data_dir().join("screenshots");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let path = dir.join(format!("glint-{secs}.jpg"));
+    std::fs::write(&path, jpeg).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+async fn workflow(
+    cmd: WorkflowCmd,
+    last: Option<Outcome>,
+    cfg: &Config,
+    hooks: &Hooks,
+    desktop: &dyn Desktop,
+) -> String {
+    let lang = cfg.language.as_str();
+    let store = Store::new(&config::data_dir().join("workflows"));
+    match cmd {
+        WorkflowCmd::Save(name) => match last.and_then(|o| Workflow::from_outcome(&name, &o)) {
+            Some(w) => store.save(&w).map_or_else(
+                |e| e.to_string(),
+                |_| sf(lang, "saved_wf", &[("name", &w.name)]),
+            ),
+            None => s(lang, "wf_none"),
+        },
+        WorkflowCmd::List => {
+            let names = store.list();
+            if names.is_empty() {
+                s(lang, "wf_empty")
+            } else {
+                sf(lang, "wf_list", &[("names", &names.join(", "))])
+            }
+        }
+        WorkflowCmd::Delete(name) => sf(
+            lang,
+            if store.delete(&name) {
+                "wf_deleted"
+            } else {
+                "wf_missing"
+            },
+            &[("name", &name)],
+        ),
+        WorkflowCmd::Run(name) => {
+            let Some(w) = store.load(&name) else {
+                return sf(lang, "wf_missing", &[("name", &name)]);
+            };
+            // replay skips the per-step approvals, so ask once
+            let q = sf(
+                lang,
+                "wf_q",
+                &[("name", &w.name), ("n", &w.steps.len().to_string())],
+            );
+            if !cfg.autonomous && !hooks.approve(&q, Risk::Run).await {
+                return s(lang, "error.declined");
+            }
+            match replay(
+                &w,
+                desktop,
+                cfg.display_index,
+                hooks,
+                cfg.skip_delete_confirm,
+                lang,
+            )
+            .await
+            {
+                Ok(()) => s(lang, "wf_done"),
+                Err(e) => e,
+            }
+        }
+    }
+}
+
+fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
+    let id = crate::settings::provider_id(&cfg.provider).ok_or("Pick a provider in Settings.")?;
+    let opt = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
+    let local = if id == glint_ai::ProviderId::Local {
+        Some(serde_json::from_value(config::local_json(cfg)?).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    Ok(ProviderConfig {
+        id,
+        model: opt(&cfg.model),
+        // The address belongs to the custom provider. No other key may go there.
+        base_url: opt(&cfg.base_url).filter(|_| id == glint_ai::ProviderId::Custom),
+        api_version: None,
+        auth_header: None,
+        extra_headers: vec![],
+        extra_body: None,
+        local,
+        codex_path: None,
+        speed: opt(&cfg.speed),
+    })
+}
+
+async fn agent(
+    goal: String,
+    cfg: &Config,
+    hooks: &Hooks,
+    desktop: &AppDesktop,
+    provider: &mut Cached,
+    local: &mut Local,
+) -> UiEv {
+    let lang = cfg.language.as_str();
+    let failed = |text: String| UiEv::Done {
+        text,
+        outcome: None,
+        need_settings: true,
+    };
+    let pcfg = match provider_config(cfg) {
+        Ok(p) => p,
+        Err(e) => return failed(e),
+    };
+    let key = serde_json::to_string(&pcfg).unwrap_or_default();
+    if provider.as_ref().is_none_or(|(k, _)| *k != key) {
+        *provider = None;
+        hooks.status(&s(lang, "pill.thinking"));
+        match ProviderRegistry::build(&pcfg).await {
+            Ok(p) => *provider = Some((key, p)),
+            Err(glint_ai::Error::MissingKey(_)) => return failed(s(lang, "add_key")),
+            Err(e) => return failed(e.to_string()),
+        }
+    }
+    let Some((_, p)) = provider.as_ref() else {
+        return failed(s(lang, "error.generic"));
+    };
+    let hybrid = cfg.hybrid_on();
+    let lcfg = config::local_json(cfg)
+        .ok()
+        .filter(|_| hybrid && pcfg.id != glint_ai::ProviderId::Local)
+        .and_then(|m| {
+            serde_json::from_value::<ProviderConfig>(
+                serde_json::json!({ "id": "local", "local": m }),
+            )
+            .ok()
+        });
+    let lkey = serde_json::to_string(&lcfg).unwrap_or_default();
+    if local.as_ref().is_none_or(|(k, _)| *k != lkey) {
+        *local = lcfg.map(|c| (lkey, LazyProvider::new(c)));
+    }
+    let agent = Agent::new(AgentConfig {
+        ask_before: ask_level(cfg),
+        display: cfg.display_index,
+        language: cfg.language.clone(),
+        autonomous: cfg.autonomous,
+        secret_names: crate::vault::list(),
+        secret_question: s(lang, "secret_q"),
+        instructions: cfg.instructions.clone(),
+        hybrid,
+        local_loop: cfg.local_loop,
+        skip_delete_confirm: cfg.skip_delete_confirm,
+        ..Default::default()
+    });
+    let small = local.as_ref().map(|(_, l)| l as &dyn Provider);
+    let out = agent
+        .run_with_local(&goal, p.as_ref(), small, desktop, hooks)
+        .await;
+    desktop.log_tokens(out.tokens, &out.tiers);
+    let text = out.text.clone();
+    if out.status == Status::Failed {
+        // a broken connection or dead local server: build the provider again next time
+        *provider = None;
+    }
+    UiEv::Done {
+        text,
+        outcome: Some(out),
+        need_settings: false,
+    }
+}

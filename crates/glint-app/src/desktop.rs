@@ -1,0 +1,264 @@
+//! The app's `Desktop`: glint-win plus the overlay, password masking, saved secrets and the action log.
+use crate::actionlog::ActionLog;
+use crate::apis::OverlayApi;
+use crate::overlay::Overlay;
+use crate::winhost::{SharedConfig, lock};
+use glint_core::commands::Command;
+use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Rect, WindowInfo};
+use glint_core::safety::{Risk, classify, classify_name};
+use glint_win::{apps, capture, input, keyboard, uia::Uia};
+use std::cell::RefCell;
+use std::sync::atomic::AtomicIsize;
+use std::sync::{Arc, Mutex};
+
+thread_local! {
+    // Uia is not Send; each worker thread gets its own.
+    static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
+}
+
+pub struct AppDesktop {
+    pub overlay: Arc<Overlay>,
+    cfg: SharedConfig,
+    log: ActionLog,
+    /// Last front window that is not Glint. Actions go there.
+    pub target: AtomicIsize,
+    /// Controls of the last snapshot, so `invoke` can name one without a new walk.
+    seen: Mutex<Vec<Control>>,
+}
+
+fn e(err: glint_win::Error) -> String {
+    err.message()
+}
+
+fn rect(r: glint_win::Rect) -> Rect {
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn win_rect(r: Rect) -> glint_win::Rect {
+    glint_win::Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+fn with_uia<T>(f: impl FnOnce(&mut Uia) -> glint_win::Result<T>) -> DResult<T> {
+    UIA.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Uia::new().map_err(e)?);
+        }
+        f(slot.as_mut().expect("set above")).map_err(e)
+    })
+}
+
+/// A screen grab with every password field blacked out. All app captures go through here.
+pub fn grab_masked(area: glint_win::Rect) -> DResult<image::RgbaImage> {
+    with_uia(|u| glint_win::uia::grab_masked(u, area))
+        .map_err(|err| format!("Cannot check for password fields: {err}"))
+}
+
+impl AppDesktop {
+    pub fn new(cfg: SharedConfig, overlay: Arc<Overlay>) -> Self {
+        Self {
+            overlay,
+            cfg,
+            log: ActionLog::new(),
+            target: AtomicIsize::new(0),
+            seen: Mutex::default(),
+        }
+    }
+
+    fn shot(&self, area: glint_win::Rect, max_side: u32, quality: u8) -> DResult<Vec<u8>> {
+        let img = grab_masked(area)?;
+        capture::encode_jpeg(&img, max_side, quality).map_err(e)
+    }
+
+    /// One log line per task with the model tokens it used.
+    pub fn log_tokens(&self, t: glint_core::agent::Tokens, tiers: &[&str]) {
+        let kind = if t.estimated { "estimated" } else { "reported" };
+        self.log.action(
+            &format!(
+                "tokens in={} out={} {kind} tiers={}",
+                t.input,
+                t.output,
+                tiers.join(",")
+            ),
+            "",
+            "Other",
+            "",
+            "ok",
+        );
+    }
+
+    /// Log one action. `what` holds secrets as placeholders only.
+    fn logged(&self, what: &str, risk: Risk, result: DResult<()>) -> DResult<()> {
+        let window = apps::foreground()
+            .map(|w| w.process_name)
+            .unwrap_or_default();
+        let mode = if lock(&self.cfg).autonomous {
+            "auto"
+        } else {
+            "ask"
+        };
+        let outcome = result.as_ref().err().map_or("ok", String::as_str);
+        self.log
+            .action(what, &window, &format!("{risk:?}"), mode, outcome);
+        result
+    }
+}
+
+impl Desktop for AppDesktop {
+    fn screen_rect(&self, monitor: usize) -> DResult<Rect> {
+        capture::monitors()
+            .get(monitor)
+            .copied()
+            .map(rect)
+            .ok_or_else(|| "No such monitor.".to_string())
+    }
+    fn screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
+        let area = *capture::monitors().get(monitor).ok_or("No such monitor.")?;
+        self.shot(area, capture::MAX_SIDE, capture::QUALITY)
+    }
+    fn agent_screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
+        let area = *capture::monitors().get(monitor).ok_or("No such monitor.")?;
+        self.shot(area, capture::AGENT_MAX_SIDE, capture::AGENT_QUALITY)
+    }
+    fn crop(&self, r: Rect) -> DResult<Vec<u8>> {
+        self.overlay.circle(r);
+        self.shot(win_rect(r), capture::MAX_SIDE, capture::CLOSE_UP_QUALITY)
+    }
+    fn foreground(&self) -> DResult<WindowInfo> {
+        let w = apps::foreground().ok_or("No front window.")?;
+        Ok(WindowInfo {
+            title: w.title,
+            app: w.process_name,
+            rect: rect(w.rect),
+        })
+    }
+    fn controls(&self) -> DResult<Vec<Control>> {
+        let hwnd = apps::foreground().ok_or("No front window.")?.hwnd;
+        let nodes = with_uia(|u| u.snapshot(hwnd))?;
+        let found: Vec<Control> = nodes
+            .into_iter()
+            .filter(|n| n.is_control)
+            .map(|n| Control {
+                id: n.id.to_string(),
+                name: n.name,
+                role: n.role.into(),
+                rect: rect(n.rect),
+                selected: n.selected,
+            })
+            .collect();
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
+        Ok(found)
+    }
+    fn invoke(&self, id: &str) -> DResult<()> {
+        let n: usize = id.parse().map_err(|_| "Bad control id.".to_string())?;
+        // A new snapshot here would cost a full walk and renumber the ids.
+        let node = self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|c| c.id == id)
+            .cloned();
+        let (name, area) = node.map(|c| (c.name, Some(c.rect))).unwrap_or_default();
+        if let Some(r) = area {
+            self.overlay.highlight(r);
+        }
+        let r = with_uia(|u| u.invoke(n));
+        self.logged(&format!("click {name}"), classify_name(&name), r)
+    }
+    fn click(&self, x: i32, y: i32, button: Button, double: bool) -> DResult<()> {
+        self.overlay.cursor_to(x, y);
+        let b = if button == Button::Left {
+            input::Button::Left
+        } else {
+            input::Button::Right
+        };
+        let r = input::move_to(x, y)
+            .and_then(|_| input::click(b, double))
+            .map_err(e);
+        self.logged(
+            &format!("click {x},{y} {button:?} double={double}"),
+            Risk::Other,
+            r,
+        )
+    }
+    fn type_text(&self, text: &str) -> DResult<()> {
+        // The value of a secret exists only between this line and SendInput.
+        let r = crate::vault::substitute(text).and_then(|full| input::type_text(&full).map_err(e));
+        let app = apps::foreground()
+            .map(|w| w.process_name)
+            .unwrap_or_default();
+        self.logged(
+            &format!("type {text}"),
+            classify(&Command::Type(text.into()), None, &app),
+            r,
+        )
+    }
+    fn press_key(&self, chord: &str) -> DResult<()> {
+        let app = apps::foreground()
+            .map(|w| w.process_name)
+            .unwrap_or_default();
+        let r = input::press_chord(chord).map_err(|_| format!("Unknown key: {chord}"));
+        self.logged(
+            &format!("press {chord}"),
+            classify(&Command::Press(chord.into()), None, &app),
+            r,
+        )
+    }
+    fn scroll(&self, dir: Dir, amount: i32) -> DResult<()> {
+        let r = match dir {
+            Dir::Up => input::scroll(120 * amount),
+            Dir::Down => input::scroll(-120 * amount),
+            Dir::Left => input::scroll_h(-120 * amount),
+            Dir::Right => input::scroll_h(120 * amount),
+        }
+        .map_err(e);
+        self.logged(&format!("scroll {} {amount}", dir.as_str()), Risk::Other, r)
+    }
+    fn open_app(&self, name: &str) -> DResult<()> {
+        let r = apps::launch_app(name).map_err(|_| format!("Could not open {name}."));
+        self.logged(&format!("open {name}"), Risk::Other, r)
+    }
+    fn open_url(&self, url: &str) -> DResult<()> {
+        // Anything but http(s) could start a program through the shell.
+        let r = if url.starts_with("https://") || url.starts_with("http://") {
+            apps::launch_app(url).map_err(e)
+        } else {
+            Err("Only http and https addresses can be opened.".into())
+        };
+        self.logged(&format!("open {url}"), Risk::Other, r)
+    }
+    fn user_active_since(&self, ms: u64) -> bool {
+        // real key presses only; our own SendInput does not count
+        keyboard::last_key_tick().is_some_and(|t| u64::from(keyboard::now().wrapping_sub(t)) < ms)
+    }
+    fn show_badges(&self, badges: Vec<Badge>) -> DResult<()> {
+        self.overlay.show_badges(badges);
+        Ok(())
+    }
+    fn hide_badges(&self) {
+        self.overlay.hide_badges();
+    }
+    fn point_at(&self, x: i32, y: i32, label: &str) -> DResult<()> {
+        self.overlay.point_at(x, y, label);
+        Ok(())
+    }
+    fn record_screen(&self, start: bool) -> DResult<()> {
+        let r = self.overlay.record_screen(start);
+        self.logged(
+            if start { "record start" } else { "record stop" },
+            Risk::Record,
+            r,
+        )
+    }
+}

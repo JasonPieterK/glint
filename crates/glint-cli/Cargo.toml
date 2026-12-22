@@ -1,0 +1,23 @@
+[package]
+name = "glint-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+image = "0.25.10"
+glint-ai = { path = "../glint-ai" }
+glint-audio = { path = "../glint-audio" }
+glint-core.workspace = true
+glint-update = { path = "../glint-update" }
+glint-win = { path = "../glint-win" }
+rpassword = "7"
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt", "signal", "time"] }
+
+[[bin]]
+name = "glint-cli"
+path = "src/main.rs"
