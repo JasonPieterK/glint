@@ -597,6 +597,7 @@ impl Pill {
             self.ask_routine(ctx, tool.clone(), question);
             return;
         }
+        let said = crate::actionlog::heard(&line);
         let job = if let Some(mut tool) = tool {
             let saved = {
                 let mut c = lock(&self.cfg);
@@ -627,6 +628,17 @@ impl Pill {
         } else {
             Job::Agent(line)
         };
+        let chosen = match &job {
+            Job::Agent(_) => "ai".to_string(),
+            Job::Local(cmds) => cmds
+                .iter()
+                .map(crate::actionlog::kind)
+                .collect::<Vec<_>>()
+                .join("+"),
+            Job::Tool(tool) => crate::actionlog::kind(tool),
+            Job::Workflow(..) => "routine".to_string(),
+        };
+        crate::actionlog::note(&format!("heard: {said}"), &chosen);
         self.run(ctx, job);
     }
 

@@ -211,7 +211,7 @@ async fn run(
     provider: &mut Cached,
     local: &mut Local,
 ) -> UiEv {
-    match job {
+    let ended_with = match job {
         Job::Local(cmds) => match local_commands(&cmds, cfg, hooks, desktop).await {
             Ok(text) => done(text),
             Err(e) => ended(e, true),
@@ -222,7 +222,12 @@ async fn run(
         },
         Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
         Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
+    };
+    if let UiEv::Done { failed, text, .. } = &ended_with {
+        // a good reply can hold clipboard or file text, so only an error is written out
+        crate::actionlog::note("ended", if *failed { text } else { "ok" });
     }
+    ended_with
 }
 
 /// Run built-in commands in order, each with its own approval. The first failure ends the chain.
