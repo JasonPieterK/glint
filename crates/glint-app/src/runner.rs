@@ -26,6 +26,8 @@ pub enum UiEv {
         text: String,
         outcome: Option<Outcome>,
         need_settings: bool,
+        /// The job stopped or an error ended it.
+        failed: bool,
     },
 }
 
@@ -142,7 +144,7 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
         let done = rt.block_on(async {
             tokio::select! {
                 d = run(job, &cfg, &hooks, &desktop, &mut provider, &mut local) => d,
-                _ = stopped(&hooks.stop) => done(s(&cfg.language, "pill.stopped")),
+                _ = stopped(&hooks.stop) => ended(s(&cfg.language, "pill.stopped"), true),
             }
         });
         hooks.send(done);
@@ -159,7 +161,12 @@ async fn stopped(stop: &StopFlag) {
 }
 
 fn done(text: impl Into<String>) -> UiEv {
+    ended(text, false)
+}
+
+fn ended(text: impl Into<String>, failed: bool) -> UiEv {
     UiEv::Done {
+        failed,
         text: text.into(),
         outcome: None,
         need_settings: false,
@@ -183,7 +190,10 @@ async fn run(
     local: &mut Local,
 ) -> UiEv {
     match job {
-        Job::Local(cmds) => done(local_commands(&cmds, cfg, hooks, desktop).await),
+        Job::Local(cmds) => match local_commands(&cmds, cfg, hooks, desktop).await {
+            Ok(text) => done(text),
+            Err(e) => ended(e, true),
+        },
         Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
         Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
     }
@@ -195,7 +205,7 @@ async fn local_commands(
     cfg: &Config,
     hooks: &Hooks,
     desktop: &dyn Desktop,
-) -> String {
+) -> Result<String, String> {
     let mut text = String::new();
     for (i, cmd) in cmds.iter().enumerate() {
         let before = desktop.foreground().ok();
@@ -214,19 +224,19 @@ async fn local_commands(
             Ok(o) => match o.image {
                 Some(jpeg) => match save_shot(&jpeg) {
                     Ok(path) => sf(&cfg.language, "shot", &[("path", &path)]),
-                    Err(e) => return e,
+                    Err(e) => return Err(e),
                 },
                 None => o.text,
             },
-            Err(e) => return e,
+            Err(e) => return Err(e),
         };
         if i + 1 < cmds.len()
             && let Err(e) = settle(cmd, desktop, before, hooks.stop()).await
         {
-            return e;
+            return Err(e);
         }
     }
-    text
+    Ok(text)
 }
 
 fn save_shot(jpeg: &[u8]) -> Result<String, String> {
@@ -340,6 +350,7 @@ async fn agent(
         text,
         outcome: None,
         need_settings: true,
+        failed: true,
     };
     let pcfg = match provider_config(cfg) {
         Ok(p) => p,
@@ -397,6 +408,7 @@ async fn agent(
     }
     UiEv::Done {
         text,
+        failed: out.status != Status::Done,
         outcome: Some(out),
         need_settings: false,
     }

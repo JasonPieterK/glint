@@ -242,6 +242,7 @@ mod tests {
                 description: "d".into(),
                 parameters: json!({}),
             }],
+            schema: None,
         };
         let b = build_body(&req, &json!({}));
         assert_eq!(b["systemInstruction"]["parts"][0]["text"], "s");

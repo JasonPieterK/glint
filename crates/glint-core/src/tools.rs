@@ -13,11 +13,12 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 }
 
 fn aim() -> Value {
+    // The system prompt explains these once: four tools share this schema.
     json!({
-        "target": { "type": "string", "description": "Name of a control from the list." },
-        "number": { "type": "integer", "minimum": 1, "description": "Number of a control from the list." },
-        "x": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Position on a 0 to 1000 grid. Use only if no control fits." },
-        "y": { "type": "integer", "minimum": 0, "maximum": 1000 }
+        "target": { "type": "string" },
+        "number": { "type": "integer" },
+        "x": { "type": "integer" },
+        "y": { "type": "integer" }
     })
 }
 
@@ -26,12 +27,12 @@ pub fn tool_list() -> Vec<Tool> {
         tool("screenshot", "Look at the screen again.", json!({}), &[]),
         tool(
             "zoom",
-            "Look closely at part of the screen. Positions use a 0 to 1000 grid.",
+            "Look closely at part of the screen, on a 0 to 1000 grid.",
             json!({
-                "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
-                "y": { "type": "integer", "minimum": 0, "maximum": 1000 },
-                "w": { "type": "integer", "minimum": 1, "maximum": 1000 },
-                "h": { "type": "integer", "minimum": 1, "maximum": 1000 }
+                "x": { "type": "integer" },
+                "y": { "type": "integer" },
+                "w": { "type": "integer" },
+                "h": { "type": "integer" }
             }),
             &["x", "y", "w", "h"],
         ),
@@ -47,7 +48,7 @@ pub fn tool_list() -> Vec<Tool> {
         tool(
             "type_text",
             "Type text into the focused field.",
-            json!({ "text": { "type": "string", "maxLength": 5000 } }),
+            json!({ "text": { "type": "string" } }),
             &["text"],
         ),
         tool(
@@ -61,7 +62,7 @@ pub fn tool_list() -> Vec<Tool> {
             "Scroll the front window.",
             json!({
                 "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                "amount": { "type": "integer", "minimum": 1, "maximum": 50 }
+                "amount": { "type": "integer" }
             }),
             &["direction"],
         ),
@@ -80,7 +81,7 @@ pub fn tool_list() -> Vec<Tool> {
         tool(
             "wait",
             "Wait for the screen to change.",
-            json!({ "ms": { "type": "integer", "minimum": 100, "maximum": 10000 } }),
+            json!({ "ms": { "type": "integer" } }),
             &["ms"],
         ),
         tool(

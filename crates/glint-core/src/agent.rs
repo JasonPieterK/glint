@@ -1,12 +1,13 @@
 //! The agent loop: look at the screen, ask the model, run its tool calls, repeat.
 use crate::commands::{self, Command, Target};
 use crate::config::AskBefore;
-use crate::desktop::{Badge, Button, Control, Desktop, Rect, WindowInfo};
+use crate::desktop::{Badge, Button, Control, Desktop, NOT_CLICKED, Rect, WindowInfo};
 use crate::i18n::t;
 use crate::router;
 use crate::safety::{
     Risk, StopFlag, UiHooks, classify, classify_in, confirm_destructive, needs_approval,
 };
+use crate::small;
 use crate::tools;
 use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Role, ToolCall, estimate_tokens};
@@ -15,13 +16,17 @@ use std::time::Duration;
 const SYSTEM: &str = "You control a Windows computer for the user. \
 Each turn you get a numbered list of controls, usually with a screenshot. Use the tools. \
 When there is no screenshot and the list is not enough, call screenshot. \
-Click a control by its name or number. To press something use click, not point. Use x and y (0 to 1000) only if no control fits. \
-Do one small step at a time and check the new screen. \
+Click a control by target (its name) or number. To press something use click, not point. Use x and y (0 to 1000 grid) only if no control fits. \
+To search the web or a site, call open_url with the search address, for example \
+https://www.google.com/search?q=cats or https://www.youtube.com/results?search_query=cats. \
+Do not click and type into a search box for that. \
 Call ask_user if you need information. Call done with a short summary when the goal is complete. \
 Never enter passwords or payment details. Do not guess. \nTo type a saved secret write {{secret:NAME}}. Never ask the user to read a secret aloud.";
 
-const BATCH: &str = " You may call several tools in one reply when you are sure of each step, for example click, type_text, press_key.";
-const SKIPPED: &str = "Not run: an earlier step did not work as expected.";
+const BATCH: &str = " Return every step you are sure of in one reply, in order, for example click, type_text, press_key. \
+Each step is checked before it runs, and the rest are skipped if one does not work.";
+const ONE_STEP: &str = " Do one small step at a time and check the new screen.";
+const SKIPPED: &str = "Not run: the screen is not what you saw, or an earlier step did not work.";
 const MAX_LISTED: usize = 60;
 const MAX_NAME: usize = 40;
 /// With this many named controls a screen can go to the model without a picture.
@@ -139,12 +144,19 @@ fn resolve(
     match t {
         Target::Name(n) => {
             let n = n.to_lowercase();
-            controls
+            if let Some(c) = controls.iter().find(|c| c.name.to_lowercase() == n) {
+                return Ok(at(c));
+            }
+            let mut part = controls
                 .iter()
-                .find(|c| c.name.to_lowercase() == n)
-                .or_else(|| controls.iter().find(|c| c.name.to_lowercase().contains(&n)))
-                .map(at)
-                .ok_or_else(|| format!("No control named \"{n}\". Use a number or x and y."))
+                .filter(|c| c.name.to_lowercase().contains(&n));
+            let first = part
+                .next()
+                .ok_or_else(|| format!("No control named \"{n}\". Use a number or x and y."))?;
+            if part.any(|c| c.name != first.name) {
+                return Err(format!("Several controls match \"{n}\". Use a number."));
+            }
+            Ok(at(first))
         }
         Target::Number(n) => controls
             .get((*n as usize).wrapping_sub(1))
@@ -165,6 +177,15 @@ fn resolve(
             })
         }
     }
+}
+
+/// The point to click: checked by the desktop when the target is a listed control.
+fn aim(t: &Target, hit: &Hit, d: &dyn Desktop) -> Result<(i32, i32), String> {
+    let checked = match &hit.control {
+        Some(c) if !matches!(t, Target::Pos(..)) => d.point_of(&c.id)?,
+        _ => None,
+    };
+    Ok(checked.unwrap_or((hit.x, hit.y)))
 }
 
 /// Name of the control a target lands on, so approval sees what will really be clicked.
@@ -238,23 +259,31 @@ pub async fn exec(
         }
         Command::Click(t) => {
             let hit = resolve(t, d, controls, display)?;
-            // Invoke first: it needs no mouse move. Fall back to a real click.
+            // Invoke first: it needs no mouse move. Fall back to a real click. A point the model
+            // chose is clicked where it is.
             if let Some(c) = &hit.control
-                && d.invoke(&c.id).is_ok()
+                && !matches!(t, Target::Pos(..))
             {
-                return obs(format!("Clicked {}.", c.name));
+                match d.invoke(&c.id) {
+                    Ok(()) => return obs(format!("Clicked {}.", c.name)),
+                    Err(e) if e == NOT_CLICKED => return Err(e),
+                    Err(_) => {}
+                }
             }
-            d.click(hit.x, hit.y, Button::Left, false)?;
+            let (x, y) = aim(t, &hit, d)?;
+            d.click(x, y, Button::Left, false)?;
             obs("Clicked.")
         }
         Command::DoubleClick(t) => {
             let hit = resolve(t, d, controls, display)?;
-            d.click(hit.x, hit.y, Button::Left, true)?;
+            let (x, y) = aim(t, &hit, d)?;
+            d.click(x, y, Button::Left, true)?;
             obs("Double-clicked.")
         }
         Command::RightClick(t) => {
             let hit = resolve(t, d, controls, display)?;
-            d.click(hit.x, hit.y, Button::Right, false)?;
+            let (x, y) = aim(t, &hit, d)?;
+            d.click(x, y, Button::Right, false)?;
             obs("Right-clicked.")
         }
         Command::Type(s) => {
@@ -361,7 +390,7 @@ pub async fn settle(
         Command::Open(n) => n.as_str(),
         Command::OpenUrl(_) => "",
         _ => {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            hold_still(d, 1000).await;
             return Ok(());
         }
     };
@@ -378,12 +407,25 @@ pub async fn settle(
         let changed = key.is_some() && key != before && key == last;
         // already in front: nothing changes, so go on after 3 seconds
         if changed || tick >= 15 && now.as_ref().is_some_and(|w| is_window_of(name, w)) {
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            hold_still(d, 1500).await;
             return Ok(());
         }
         last = key;
     }
     Err("The window did not come to the front. I stopped there.".into())
+}
+
+/// Return once two looks in a row are equal, or after `max_ms`.
+async fn hold_still(d: &dyn Desktop, max_ms: u64) {
+    let mut last = router::screen(d);
+    for _ in 0..max_ms / 200 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = router::screen(d);
+        if now == last {
+            return;
+        }
+        last = now;
+    }
 }
 
 /// Run a local command: read the controls first, then `exec`.
@@ -394,9 +436,34 @@ pub async fn run_local(cmd: &Command, d: &dyn Desktop, display: usize) -> Result
 
 /// Number, short name and role of each named, visible control. Numbers match `controls`.
 pub fn describe(controls: &[Control]) -> (String, usize) {
+    describe_for("", controls)
+}
+
+/// `describe`, where a long list keeps the controls that share a word with the goal.
+fn describe_for(goal: &str, controls: &[Control]) -> (String, usize) {
+    let want: Vec<String> = small::words(goal)
+        .into_iter()
+        .filter(|w| w.len() > 3)
+        .collect();
+    let mut shown: Vec<usize> = (0..controls.len())
+        .filter(|&i| {
+            let c = &controls[i];
+            !c.name.trim().is_empty() && c.rect.width() > 0 && c.rect.height() > 0
+        })
+        .collect();
+    if shown.len() > MAX_LISTED {
+        // stable: the rest keep their order and fill what is left
+        shown.sort_by_key(|&i| {
+            !small::words(&controls[i].name)
+                .iter()
+                .any(|w| want.contains(w))
+        });
+        shown.truncate(MAX_LISTED);
+        shown.sort_unstable();
+    }
     let mut s = String::from("Controls:");
-    let mut listed = 0;
-    for (i, c) in controls.iter().enumerate() {
+    for &i in &shown {
+        let c = &controls[i];
         let name: String = c
             .name
             .split_whitespace()
@@ -405,19 +472,22 @@ pub fn describe(controls: &[Control]) -> (String, usize) {
             .chars()
             .take(MAX_NAME)
             .collect();
-        if name.is_empty() || c.rect.width() <= 0 || c.rect.height() <= 0 {
-            continue;
-        }
-        s.push_str(&format!("\n{}. {} [{}]", i + 1, name.trim_end(), c.role));
-        listed += 1;
-        if listed == MAX_LISTED {
-            break;
+        s.push_str(&format!("\n{}. {}", i + 1, name.trim_end()));
+        // most controls are buttons, so only another role is worth its tokens
+        if !c.role.eq_ignore_ascii_case("button") {
+            s.push_str(&format!(" [{}]", c.role));
         }
     }
-    (s, listed)
+    (s, shown.len())
 }
 
-fn fail(text: impl Into<String>, steps: Vec<String>) -> Outcome {
+pub(crate) const MOVED: &str = "The front window changed. Nothing was sent. Look again.";
+
+pub(crate) fn front_app(d: &dyn Desktop) -> String {
+    d.foreground().map(|w| w.app).unwrap_or_default()
+}
+
+pub(crate) fn fail(text: impl Into<String>, steps: Vec<String>) -> Outcome {
     Outcome {
         status: Status::Failed,
         text: text.into(),
@@ -432,7 +502,7 @@ impl Agent {
         Self { cfg }
     }
 
-    fn out(&self, status: Status, key: &str, steps: Vec<String>) -> Outcome {
+    pub(crate) fn out(&self, status: Status, key: &str, steps: Vec<String>) -> Outcome {
         Outcome {
             status,
             text: t(&self.cfg.language, key).to_string(),
@@ -458,7 +528,7 @@ impl Agent {
 
     /// Check, approve and run one command. None means the run was stopped.
     #[allow(clippy::too_many_arguments)]
-    async fn act(
+    pub(crate) async fn act(
         &self,
         cmd: Command,
         d: &dyn Desktop,
@@ -471,6 +541,8 @@ impl Agent {
         ask_all: bool,
     ) -> Option<Result<Observed, String>> {
         let display = self.cfg.display;
+        let keys = matches!(cmd, Command::Type(_) | Command::Press(_));
+        let aimed_at = keys.then(|| front_app(d));
         if cmd.is_input() {
             if !self.wait_for_typing(d, hooks).await {
                 return None;
@@ -513,6 +585,10 @@ impl Agent {
                 }
             }
         }
+        // the user can switch windows while typing or while a question is open
+        if aimed_at.is_some_and(|app| app != front_app(d)) {
+            return Some(Err(MOVED.to_string()));
+        }
         let result = exec(&cmd, d, controls, display).await;
         if result.is_ok()
             && let Some(line) = cmd.to_line()
@@ -545,17 +621,16 @@ impl Agent {
         let mut tokens = Tokens::default();
         let mut tiers = Vec::new();
         let is_local = provider.is_local();
-        // Without the opt-in, a local provider only gets the single pick of the cheap tier.
-        let pick_only = is_local && !self.cfg.local_loop;
-        let small = if pick_only {
-            Some(provider)
-        } else {
-            local.filter(|_| self.cfg.hybrid && !is_local)
-        };
+        // Without the opt-in, a local provider gets the narrow loop of `small.rs`.
+        let narrow = is_local && !self.cfg.local_loop;
+        let small = local.filter(|_| self.cfg.hybrid && !is_local);
         let cheap = self.cheap(goal, small, is_local, desktop, hooks, &mut tiers);
         let mut out = match cheap.await {
             Some(out) => out,
-            None if pick_only => self.out(Status::Stopped, "error.need_cloud", Vec::new()),
+            None if narrow => {
+                self.small_loop(goal, provider, desktop, hooks, &mut tokens, &mut tiers)
+                    .await
+            }
             None => {
                 self.turns(goal, provider, desktop, hooks, &mut tokens, &mut tiers)
                     .await
@@ -711,16 +786,16 @@ impl Agent {
                 self.cfg.secret_names.join(", ")
             ));
         }
-        if self.cfg.hybrid {
-            system.push_str(BATCH);
-        }
+        let is_local = provider.is_local();
+        // A cloud model sends several steps per reply. Each one is checked before it runs.
+        let batch = !is_local || self.cfg.hybrid;
+        system.push_str(if batch { BATCH } else { ONE_STEP });
         let mut msgs = vec![Message::system(system)];
         let tool_defs = tools::tool_list();
         let mut extra_images: Vec<Vec<u8>> = Vec::new();
         let mut last_list = String::new();
         // True when the last turn only clicked listed controls and every click worked.
         let mut list_may_do = false;
-        let is_local = provider.is_local();
         // The last action and how often in a row the model asked for it.
         let (mut last_action, mut repeats) = (String::new(), 0);
 
@@ -730,7 +805,7 @@ impl Agent {
             }
             hooks.status(t(&self.cfg.language, "pill.looking"));
             let controls = desktop.controls().unwrap_or_default();
-            let (list, listed) = describe(&controls);
+            let (list, listed) = describe_for(goal, &controls);
             // No picture when the clicks visibly changed a control list that is rich enough.
             let text_only =
                 turn > 0 && list_may_do && listed >= ENOUGH_CONTROLS && list != last_list;
@@ -769,11 +844,14 @@ impl Agent {
             }
             msgs.push(user);
             last_list = list;
+            // Keys and text go to the app the model saw, or the one its own steps led to.
+            let mut target_app = front_app(desktop);
 
             hooks.status(t(&self.cfg.language, "pill.thinking"));
             let req = ChatRequest {
                 messages: msgs.clone(),
                 tools: tool_defs.clone(),
+                schema: None,
             };
             let estimate = estimate_tokens(&req);
             let mut stream = match provider.chat(req).await {
@@ -785,7 +863,6 @@ impl Agent {
             list_may_do = true;
             // Set once a batched step misses. The rest of the reply is then skipped.
             let mut off_track = false;
-            let app_before = desktop.foreground().map(|w| w.app).unwrap_or_default();
             // Each call runs as soon as it is complete, while the rest of the reply still streams.
             while let Some(ev) = stream.next().await {
                 match ev {
@@ -848,12 +925,8 @@ impl Agent {
                                         cmd,
                                         Command::Click(Target::Name(_) | Target::Number(_))
                                     );
-                                    // Later calls of one reply were planned on an older screen: check first.
-                                    let checked = if self.cfg.hybrid && !calls.is_empty() {
-                                        recheck(cmd, desktop, &controls, &app_before).await
-                                    } else {
-                                        Some((cmd, None))
-                                    };
+                                    let later = !calls.is_empty();
+                                    let checked = recheck(cmd, desktop, &controls, later).await;
                                     let Some((cmd, fresh)) = checked else {
                                         off_track = true;
                                         list_may_do = false;
@@ -879,10 +952,29 @@ impl Agent {
                                         }
                                     }
                                     tiers.push(if is_local { "local-model" } else { "cloud" });
-                                    let act = self.act(
-                                        cmd, desktop, hooks, now, &mut steps, is_local, is_local,
+                                    let keys = matches!(
+                                        cmd,
+                                        Command::Type(_)
+                                            | Command::Press(_)
+                                            | Command::Scroll { .. }
                                     );
-                                    match act.await {
+                                    let before = (desktop.foreground().ok(), now.to_vec());
+                                    let done_cmd = cmd.clone();
+                                    let result = if keys && front_app(desktop) != target_app {
+                                        Some(Err(MOVED.to_string()))
+                                    } else if let Command::Wait(ms) = cmd {
+                                        // over as soon as the screen changes
+                                        router::wait_change(desktop, &before, ms).await;
+                                        steps.extend(done_cmd.to_line());
+                                        Some(obs("Waited."))
+                                    } else {
+                                        self.act(
+                                            cmd, desktop, hooks, now, &mut steps, is_local,
+                                            is_local,
+                                        )
+                                        .await
+                                    };
+                                    match result {
                                         None => {
                                             return self.out(
                                                 Status::Stopped,
@@ -892,11 +984,46 @@ impl Agent {
                                         }
                                         Some(Ok(o)) => {
                                             extra_images.extend(o.image);
-                                            o.text
+                                            let mut reply = o.text;
+                                            match &done_cmd {
+                                                Command::Click(t)
+                                                | Command::DoubleClick(t)
+                                                | Command::RightClick(t)
+                                                    if expects_change(t, desktop, &before.1) =>
+                                                {
+                                                    if !router::wait_change(desktop, &before, 1500)
+                                                        .await
+                                                    {
+                                                        reply.push_str(NO_CHANGE);
+                                                        list_may_do = false;
+                                                        off_track = batch;
+                                                    }
+                                                }
+                                                Command::Open(_) | Command::OpenUrl(_) => {
+                                                    let from = before.0.clone();
+                                                    if let Err(e) = settle(
+                                                        &done_cmd,
+                                                        desktop,
+                                                        from,
+                                                        hooks.stop(),
+                                                    )
+                                                    .await
+                                                    {
+                                                        reply = format!("Error: {e}");
+                                                        off_track = batch;
+                                                    }
+                                                }
+                                                Command::Press(_) => {
+                                                    hold_still(desktop, 1000).await
+                                                }
+                                                _ => {}
+                                            }
+                                            target_app = front_app(desktop);
+                                            reply
                                         }
                                         Some(Err(e)) => {
                                             list_may_do = false;
-                                            off_track = self.cfg.hybrid;
+                                            off_track = batch;
                                             format!("Error: {e}")
                                         }
                                     }
@@ -936,26 +1063,60 @@ impl Agent {
     }
 }
 
-/// A batched step against the screen as it is now. None when the screen is not what the model saw.
+const NO_CHANGE: &str = " Nothing on the screen changed. The click may have missed.";
+
+/// A text field takes a click without a change in the control list.
+pub(crate) fn expects_change(t: &Target, d: &dyn Desktop, controls: &[Control]) -> bool {
+    let role = hit_control(t, d, controls, 0)
+        .and_then(|id| controls.iter().find(|c| c.id == id))
+        .map(|c| c.role.as_str());
+    !matches!(t, Target::Pos(..))
+        && role.is_some_and(|r| !matches!(r, "Edit" | "ComboBox" | "Document"))
+}
+
+/// A step against the screen as it is now: controls are listed again, so ids and rectangles are
+/// fresh. `later` is a step that was planned before the earlier ones of the same reply ran.
+/// None when the screen is not what the model saw.
 async fn recheck(
     cmd: Command,
     d: &dyn Desktop,
     seen: &[Control],
-    app: &str,
+    later: bool,
 ) -> Option<(Command, Option<Vec<Control>>)> {
-    let name = match cmd.target() {
-        Some(Target::Name(n)) => n.clone(),
-        // Numbers belong to the old list, so follow the control by its name.
-        Some(Target::Number(n)) => seen.get((*n as usize).checked_sub(1)?)?.name.clone(),
-        Some(Target::Pos(..)) => return (d.controls().ok()? == seen).then_some((cmd, None)),
-        None => {
-            let typing = matches!(cmd, Command::Type(_) | Command::Press(_));
-            return (!typing || d.foreground().map(|w| w.app).unwrap_or_default() == app)
-                .then_some((cmd, None));
+    let target = match cmd.target() {
+        Some(Target::Pos(..)) | None => {
+            let pos = cmd.target().is_some();
+            return (!later || !pos || d.controls().ok()? == seen).then_some((cmd, None));
         }
+        Some(t) => t.clone(),
     };
-    let fresh = router::wait_for(d, &name).await?;
-    let target = Target::Name(name);
+    let old = hit_control(&target, d, seen, 0).and_then(|id| seen.iter().position(|c| c.id == id));
+    let name = match (&target, old) {
+        (_, Some(i)) => seen[i].name.clone(),
+        (Target::Name(n), None) => n.clone(),
+        // exec reports the bad number or ambiguous name
+        _ => return Some((cmd, None)),
+    };
+    // a step planned earlier may wait for its control to show up
+    let fresh = if later {
+        router::wait_for(d, &name).await?
+    } else {
+        d.controls().ok()?
+    };
+    let target = match old {
+        Some(i) => {
+            let n = router::twin(seen, &fresh, i)?;
+            // keep a name that still means the same control: saved workflows replay it
+            let same = matches!(target, Target::Name(_))
+                && hit_control(&target, d, &fresh, 0).as_ref() == Some(&fresh[n].id);
+            if same {
+                target
+            } else {
+                Target::Number(n as u32 + 1)
+            }
+        }
+        None => target,
+    };
     let cmd = match cmd {
         Command::Click(_) => Command::Click(target),
         Command::DoubleClick(_) => Command::DoubleClick(target),
@@ -966,7 +1127,7 @@ async fn recheck(
 }
 
 /// Add one reply to the run total. Falls back to estimates when the provider sent no count.
-fn count(
+pub(crate) fn count(
     total: &mut Tokens,
     usage: Option<(u64, u64)>,
     estimate: u64,
@@ -1141,6 +1302,18 @@ mod tests {
         Script(Mutex::new(turns.into()))
     }
 
+    #[test]
+    fn a_long_list_keeps_what_the_goal_names() {
+        let mut list: Vec<Control> = (0..70)
+            .map(|i| control("c", &format!("Item {i}")))
+            .collect();
+        list[65].name = "Billing".into();
+        let (text, n) = describe_for("open billing", &list);
+        assert_eq!(n, MAX_LISTED);
+        assert!(text.contains("\n66. Billing"));
+        assert!(!describe(&list).0.contains("Billing"));
+    }
+
     #[tokio::test]
     async fn two_step_run() {
         let provider = script(vec![
@@ -1222,10 +1395,7 @@ mod tests {
         let (s, n) = describe(&c);
         assert_eq!(
             (s, n),
-            (
-                format!("Controls:\n2. {} [button]", "x".repeat(MAX_NAME)),
-                1
-            )
+            (format!("Controls:\n2. {}", "x".repeat(MAX_NAME)), 1)
         );
     }
 
@@ -1621,29 +1791,59 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn lan_provider_gets_one_pick_and_no_loop() {
-        let model = OnLan(small(clicks(5, json!({ "number": 1 }))));
-        let out = Agent::new(AgentConfig::default())
-            .run("tidy up", &model, &one("Go"), &hooks(true))
-            .await;
-        assert_eq!(out.text, t("en", "error.need_cloud"));
-        assert_eq!(model.0.0.1.lock().unwrap().len(), 1);
+    /// One JSON reply of a small model.
+    fn says(action: &str, number: u32, text: &str) -> Vec<ChatEvent> {
+        let reply = json!({ "action": action, "number": number, "text": text });
+        vec![ChatEvent::TextDelta(reply.to_string()), ChatEvent::Done]
     }
 
     #[tokio::test]
-    async fn local_provider_gets_one_safe_pick_and_no_loop() {
-        // A safe pick that the screen did not react to, and a risky pick.
-        for (name, calls) in [("Go", vec!["invoke c1"]), ("Close Tab", vec![])] {
-            let model = small(clicks(5, json!({ "number": 1 })));
+    async fn lan_provider_gets_the_narrow_loop() {
+        // A click that nothing reacts to is dropped, and the model is asked again.
+        let model = OnLan(small(vec![says("click", 1, ""), says("click", 1, "")]));
+        let desktop = MockDesktop {
+            controls: vec![control("c1", "Go"), control("c2", "Next")],
+            ..Default::default()
+        };
+        let out = Agent::new(AgentConfig::default())
+            .run("tidy up", &model, &desktop, &hooks(true))
+            .await;
+        assert_eq!(out.text, t("en", "error.need_cloud"));
+        assert_eq!(desktop.calls(), ["invoke c1", "invoke c2"]);
+        let reqs = model.0.0.1.lock().unwrap();
+        assert!(reqs[0].schema.is_some() && reqs[0].tools.is_empty());
+        assert!(!reqs[1].messages[1].text.contains("1. Go"));
+    }
+
+    #[tokio::test]
+    async fn narrow_loop_never_offers_a_risky_control() {
+        for name in ["Close Tab", "Delete", "Send", "Uninstall"] {
+            let model = small(vec![says("click", 1, "")]);
             let desktop = one(name);
             let out = Agent::new(AgentConfig::default())
                 .run("tidy up", &model, &desktop, &hooks(true))
                 .await;
             assert_eq!(out.status, Status::Stopped);
-            assert_eq!(out.text, t("en", "error.need_cloud"));
-            assert_eq!(model.0.1.lock().unwrap().len(), 1);
-            assert_eq!(desktop.calls(), calls);
+            assert!(desktop.calls().is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn narrow_loop_asks_for_typing_even_when_autonomous() {
+        let cfg = AgentConfig {
+            autonomous: true,
+            ask_before: AskBefore::Nothing,
+            ..Default::default()
+        };
+        for reply in [says("type", 0, "hi"), says("enter", 0, "")] {
+            let desktop = one("Go");
+            let h = hooks(false);
+            let out = Agent::new(cfg.clone())
+                .run("tidy up", &small(vec![reply]), &desktop, &h)
+                .await;
+            assert_eq!(out.text, t("en", "error.declined"));
+            assert_eq!(h.asked.lock().unwrap().len(), 1);
+            assert!(desktop.calls().is_empty());
         }
     }
 

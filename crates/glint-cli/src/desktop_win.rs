@@ -103,6 +103,13 @@ impl Desktop for WinDesktop {
         let id: usize = id.parse().map_err(|_| "Bad control id.".to_string())?;
         with_uia(|u| u.invoke(id))
     }
+    fn point_of(&self, id: &str) -> DResult<Option<(i32, i32)>> {
+        if self.dry {
+            return Ok(None);
+        }
+        let id: usize = id.parse().map_err(|_| "Bad control id.".to_string())?;
+        with_uia(|u| u.point_of(id)).map(Some)
+    }
     fn click(&self, x: i32, y: i32, button: Button, double: bool) -> DResult<()> {
         if self.skip(format!("click {x},{y} {button:?} double={double}")) {
             return Ok(());

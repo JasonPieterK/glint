@@ -228,13 +228,13 @@ type Capture = (Arc<WhisperServer>, mic::Mic, Receiver<Vec<f32>>);
 fn setup_whisper(cfg: &WhisperCfg) -> std::result::Result<Capture, String> {
     if !cfg.exe.is_file() {
         return Err(format!(
-            "Whisper server not found at {}. Set whisper_exe in %APPDATA%\\Glint\\config.json.",
+            "Whisper server not found at {}. Set it in Settings, Voice.",
             cfg.exe.display()
         ));
     }
     if !cfg.model.is_file() {
         return Err(format!(
-            "Whisper model not found at {}. Set whisper_model in %APPDATA%\\Glint\\config.json.",
+            "Whisper model not found at {}. Set it in Settings, Voice.",
             cfg.model.display()
         ));
     }

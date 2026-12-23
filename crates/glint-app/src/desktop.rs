@@ -11,6 +11,9 @@ use std::cell::RefCell;
 use std::sync::atomic::AtomicIsize;
 use std::sync::{Arc, Mutex};
 
+/// How long a click waits for the pointer and ring. Keep under 150 ms.
+const AIM_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+
 thread_local! {
     // Uia is not Send; each worker thread gets its own.
     static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
@@ -24,6 +27,7 @@ pub struct AppDesktop {
     pub target: AtomicIsize,
     /// Controls of the last snapshot, so `invoke` can name one without a new walk.
     seen: Mutex<Vec<Control>>,
+    aimed: Mutex<Option<std::time::Instant>>,
 }
 
 fn e(err: glint_win::Error) -> String {
@@ -58,6 +62,15 @@ fn with_uia<T>(f: impl FnOnce(&mut Uia) -> glint_win::Result<T>) -> DResult<T> {
     })
 }
 
+/// Monitor `i`, or the primary one when it was unplugged.
+fn monitor(i: usize) -> DResult<glint_win::Rect> {
+    let all = capture::monitors();
+    all.get(i)
+        .or(all.first())
+        .copied()
+        .ok_or_else(|| "No monitor.".to_string())
+}
+
 /// A screen grab with every password field blacked out. All app captures go through here.
 pub fn grab_masked(area: glint_win::Rect) -> DResult<image::RgbaImage> {
     with_uia(|u| glint_win::uia::grab_masked(u, area))
@@ -72,12 +85,25 @@ impl AppDesktop {
             log: ActionLog::new(),
             target: AtomicIsize::new(0),
             seen: Mutex::default(),
+            aimed: Mutex::default(),
         }
     }
 
     fn shot(&self, area: glint_win::Rect, max_side: u32, quality: u8) -> DResult<Vec<u8>> {
         let img = grab_masked(area)?;
         capture::encode_jpeg(&img, max_side, quality).map_err(e)
+    }
+
+    /// Send the pointer and a ring to the target, then give them a moment to be seen.
+    fn aim(&self, x: i32, y: i32) {
+        self.overlay.cursor_to(x, y);
+        self.overlay.tap(x, y);
+        // a refused invoke falls back to a click: that click must not wait a second time
+        let mut last = self.aimed.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed().as_millis() > 500) {
+            std::thread::sleep(AIM_DELAY);
+        }
+        *last = Some(std::time::Instant::now());
     }
 
     /// One log line per task with the model tokens it used.
@@ -116,18 +142,14 @@ impl AppDesktop {
 
 impl Desktop for AppDesktop {
     fn screen_rect(&self, monitor: usize) -> DResult<Rect> {
-        capture::monitors()
-            .get(monitor)
-            .copied()
-            .map(rect)
-            .ok_or_else(|| "No such monitor.".to_string())
+        self::monitor(monitor).map(rect)
     }
     fn screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
-        let area = *capture::monitors().get(monitor).ok_or("No such monitor.")?;
+        let area = self::monitor(monitor)?;
         self.shot(area, capture::MAX_SIDE, capture::QUALITY)
     }
     fn agent_screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
-        let area = *capture::monitors().get(monitor).ok_or("No such monitor.")?;
+        let area = self::monitor(monitor)?;
         self.shot(area, capture::AGENT_MAX_SIDE, capture::AGENT_QUALITY)
     }
     fn crop(&self, r: Rect) -> DResult<Vec<u8>> {
@@ -159,6 +181,10 @@ impl Desktop for AppDesktop {
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
         Ok(found)
     }
+    fn point_of(&self, id: &str) -> DResult<Option<(i32, i32)>> {
+        let n: usize = id.parse().map_err(|_| "Bad control id.".to_string())?;
+        with_uia(|u| u.point_of(n)).map(Some)
+    }
     fn invoke(&self, id: &str) -> DResult<()> {
         let n: usize = id.parse().map_err(|_| "Bad control id.".to_string())?;
         // A new snapshot here would cost a full walk and renumber the ids.
@@ -172,12 +198,13 @@ impl Desktop for AppDesktop {
         let (name, area) = node.map(|c| (c.name, Some(c.rect))).unwrap_or_default();
         if let Some(r) = area {
             self.overlay.highlight(r);
+            self.aim((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         }
         let r = with_uia(|u| u.invoke(n));
         self.logged(&format!("click {name}"), classify_name(&name), r)
     }
     fn click(&self, x: i32, y: i32, button: Button, double: bool) -> DResult<()> {
-        self.overlay.cursor_to(x, y);
+        self.aim(x, y);
         let b = if button == Button::Left {
             input::Button::Left
         } else {

@@ -19,7 +19,7 @@ mod vault;
 mod winhost;
 
 use apis::{LiveApi, OverlayApi};
-use eframe::egui::{self, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glint_core::agent::{Outcome, Status};
 use glint_core::commands::{local, parse_chain};
 use glint_core::safety::{UiHooks, is_stop_phrase};
@@ -29,6 +29,7 @@ use runner::{Hooks, Job, Runner, UiEv};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use strings::{s, sf};
 use theme::{Kind, Palette};
 use tokio::sync::oneshot;
@@ -36,6 +37,9 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winhost::{SharedConfig, lock};
 
+const SHOW_EVENT: &str = "Local\\GlintShow";
+/// A wait longer than this gets a line that says what is slow.
+const SLOW_SECS: u64 = 10;
 const TOP_MARGIN: f32 = 8.0;
 const PAD: f32 = 30.0;
 const MIN_W: f32 = 200.0;
@@ -67,6 +71,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if !glint_win::shell::single_instance("Local\\GlintApp") {
+        // the running one may be hidden: ask it to show the pill
+        glint_win::shell::signal(SHOW_EVENT);
         return Ok(());
     }
     let minimized = has("--minimized");
@@ -116,6 +122,8 @@ fn closed(view: View) -> View {
 enum Cmd {
     ToggleBar,
     Show,
+    /// Glint was started again: show the pill back at its home position.
+    Reopen,
     ToggleDictate,
     Settings,
     Voice,
@@ -137,6 +145,7 @@ fn show_pill(focus: bool) {
         } else {
             glint_win::shell::show(h, true);
         }
+        glint_win::shell::topmost(h);
     }
 }
 
@@ -285,11 +294,29 @@ struct Pill {
     desktop: Arc<desktop::AppDesktop>,
     /// The running job. None when idle.
     job: Option<Hooks>,
+    /// Progress of the running job: start time, action count, last action in words.
+    started: Instant,
+    steps: u32,
+    history: Vec<String>,
+    /// The number of steps, only when it is known before the job runs.
+    total: Option<u32>,
+    /// The last status is an action that runs now.
+    acting: bool,
+    /// Time of the last status, to say when something is slow.
+    status_at: Instant,
+    /// Set when the speech model has loaded or failed to load.
+    warm: Arc<AtomicBool>,
+    launched: Instant,
+    dict_at: Instant,
+    voice_at: Instant,
+    voice_ready: bool,
     last_outcome: Option<Outcome>,
     note: Option<(String, f64)>,
+    /// egui time of this pass, for note expiry.
+    now: f64,
     settings: Option<SettingsViewport>,
-    /// Window size and position last sent, to send only changes.
-    sent: (Vec2, Option<Pos2>),
+    /// Window size last sent, to send only changes.
+    sent: Vec2,
     frames: u32,
     minimized: bool,
     tray: Option<Tray>,
@@ -301,8 +328,12 @@ impl Pill {
         let c = lock(&cfg).clone();
         // Load the speech model now, so the first dictation does not wait for it.
         let speech = config::whisper(&c);
+        let warm = Arc::new(AtomicBool::new(false));
+        let (warmed, warm_ctx) = (warm.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = glint_audio::whisper::shared(&speech);
+            warmed.store(true, Ordering::SeqCst);
+            warm_ctx.request_repaint();
         });
         let (tx, cmds) = channel();
         let (update_tx, update_ctx, check) = (tx.clone(), ctx.clone(), c.update_check);
@@ -342,16 +373,34 @@ impl Pill {
             runner: Runner::start(desktop.clone()),
             desktop,
             job: None,
+            started: Instant::now(),
+            steps: 0,
+            history: Vec::new(),
+            total: None,
+            acting: false,
+            status_at: Instant::now(),
+            warm,
+            launched: Instant::now(),
+            dict_at: Instant::now(),
+            voice_at: Instant::now(),
+            voice_ready: false,
             last_outcome: None,
             note: None,
+            now: 0.0,
             settings: None,
-            sent: (Vec2::ZERO, None),
+            sent: Vec2::ZERO,
             frames: 0,
             minimized,
             tray: make_tray(ctx, tx, &c.language),
             cfg,
         };
         pill.bind_hotkeys(ctx);
+        let (tx, c2) = (pill.cmd_tx.clone(), ctx.clone());
+        glint_win::shell::on_signal(SHOW_EVENT, move || {
+            show_pill(true);
+            let _ = tx.send(Cmd::Reopen);
+            c2.request_repaint();
+        });
         if !c.setup_done && !minimized {
             pill.open_settings(ctx, true);
         }
@@ -424,6 +473,8 @@ impl Pill {
     }
 
     fn open_settings(&mut self, ctx: &egui::Context, setup: bool) {
+        // a hidden pill runs no UI pass, and the settings window is made in that pass
+        show_pill(false);
         if self.settings.is_some() {
             ctx.send_viewport_cmd_to(settings::viewport_id(), egui::ViewportCommand::Focus);
             return;
@@ -509,6 +560,15 @@ impl Pill {
         let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
         self.view = View::Busy(s(&cfg.language, "pill.thinking"));
         self.job = Some(hooks.clone());
+        self.started = Instant::now();
+        self.steps = 0;
+        self.history.clear();
+        self.acting = false;
+        self.status_at = self.started;
+        self.total = match &job {
+            Job::Local(cmds) if cmds.len() > 1 => u32::try_from(cmds.len()).ok(),
+            _ => None,
+        };
         self.runner.run(job, cfg, hooks);
     }
 
@@ -548,6 +608,8 @@ impl Pill {
         match voice.start() {
             Ok(()) => {
                 self.view = View::Voice(String::new());
+                self.voice_at = Instant::now();
+                self.voice_ready = false;
                 self.live = Some((voice, flag));
             }
             Err(e) => {
@@ -601,7 +663,14 @@ impl Pill {
 
     fn handle(&mut self, ctx: &egui::Context, cmd: Cmd) {
         match cmd {
-            Cmd::Show => show_pill(false),
+            Cmd::Show | Cmd::Reopen => {
+                // bring it home: it may sit on a monitor that is gone
+                self.anchored = true;
+                self.minimized = false;
+                // send the size again: a sleep or monitor change can leave the window stale
+                self.sent = Vec2::ZERO;
+                show_pill(matches!(cmd, Cmd::Reopen));
+            }
             Cmd::ToggleBar => {
                 let (view, hide) = toggled(std::mem::replace(&mut self.view, View::Idle));
                 self.view = view;
@@ -616,7 +685,10 @@ impl Pill {
                 self.note = None;
                 self.dict = match self.dict {
                     Some(_) => None,
-                    None => Some(dict::Dict::start(config::whisper(&lock(&self.cfg)))),
+                    None => {
+                        self.dict_at = Instant::now();
+                        Some(dict::Dict::start(config::whisper(&lock(&self.cfg))))
+                    }
                 };
             }
             Cmd::Settings => self.open_settings(ctx, false),
@@ -638,6 +710,25 @@ impl Pill {
     fn event(&mut self, ev: UiEv) {
         match ev {
             UiEv::Status(text) => {
+                let action = strings::step_words(&text);
+                self.acting = action.is_some();
+                self.status_at = Instant::now();
+                let text = match action {
+                    Some(words) => {
+                        self.steps += 1;
+                        self.history.push(words.clone());
+                        if self.lang().starts_with("en") {
+                            words
+                        } else {
+                            text
+                        }
+                    }
+                    None => text,
+                };
+                // voice has no Busy view: the step takes the header for a moment
+                if matches!(self.view, View::Voice(_)) {
+                    self.note = Some((text.clone(), self.now + 3.0));
+                }
                 if matches!(self.view, View::Busy(_) | View::Idle) && self.job.is_some() {
                     self.view = View::Busy(text);
                 }
@@ -656,7 +747,14 @@ impl Pill {
                 text,
                 outcome,
                 need_settings,
+                failed,
             } => {
+                let text = if self.job.is_some() && self.steps > 0 {
+                    let secs = self.started.elapsed().as_secs();
+                    format!("{text}\n\n{}", after_summary(&self.history, secs, failed))
+                } else {
+                    text
+                };
                 self.job = None;
                 let can_save = outcome
                     .as_ref()
@@ -734,6 +832,13 @@ impl Pill {
 
     fn poll_system(&mut self) {
         self.reduce = !sys::animations_on();
+        // another topmost window, a sleep or a monitor change can bury the pill
+        if let Some(h) = pill_window() {
+            glint_win::shell::topmost(h);
+            if !glint_win::shell::on_screen(h) {
+                self.anchored = true;
+            }
+        }
         self.desktop.overlay.set_speed(lock(&self.cfg).mouse_speed);
     }
 
@@ -770,9 +875,25 @@ impl Pill {
             }
             .into();
             c.body = (!text.is_empty()).then_some(text);
+            if d.starting() {
+                c.progress = Some(None);
+                if self.dict_at.elapsed().as_secs() >= SLOW_SECS {
+                    c.body = Some("The speech model is slow to load. Esc cancels.".into());
+                }
+            }
+            if self.job.is_some() {
+                c.buttons.push((s(lang, "pill.stop"), Act::Stop));
+            }
             return c;
         }
         match &self.view {
+            View::Idle if !self.warm.load(Ordering::SeqCst) => {
+                c.label = "Loading speech model".into();
+                c.progress = Some(None);
+                if self.launched.elapsed().as_secs() >= SLOW_SECS {
+                    c.body = Some("The speech model is slow to load. Typing works now.".into());
+                }
+            }
             View::Idle => c.label = s(lang, "pill.idle"),
             View::Input => {
                 c.label = s(lang, "pill.idle");
@@ -780,11 +901,32 @@ impl Pill {
             }
             View::Busy(step) => {
                 c.label = step.clone();
+                if self.job.is_some() {
+                    let secs = self.started.elapsed().as_secs();
+                    let mut body = live_summary(&self.history, self.total, secs, self.acting);
+                    if self.status_at.elapsed().as_secs() >= SLOW_SECS {
+                        body.push('\n');
+                        body.push_str(slow_line(self.steps, self.acting));
+                    }
+                    c.body = Some(body);
+                    // the running step is not done yet
+                    c.progress = Some(
+                        self.total
+                            .map(|t| self.steps.saturating_sub(1) as f32 / t as f32),
+                    );
+                }
                 c.buttons.push((s(lang, "pill.stop"), Act::Stop));
             }
             View::Voice(text) => {
                 c.label = s(lang, "pill.listening");
                 c.body = (!text.is_empty()).then(|| text.clone());
+                if !self.voice_ready {
+                    c.label = "Connecting voice".into();
+                    c.progress = Some(None);
+                    if self.voice_at.elapsed().as_secs() >= SLOW_SECS {
+                        c.body = Some("The voice service is slow to answer. Stop cancels.".into());
+                    }
+                }
                 c.buttons.push((s(lang, "pill.stop"), Act::Stop));
             }
             View::Reply {
@@ -830,12 +972,64 @@ impl Pill {
     }
 }
 
+/// The last three steps in words. The newest is "Now" while it runs.
+fn step_lines(history: &[String], newest: &str) -> String {
+    let skip = history.len().saturating_sub(3);
+    history[skip..]
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let mark = if skip + i + 1 == history.len() {
+                newest
+            } else {
+                "Done"
+            };
+            format!("\n{mark}: {step}")
+        })
+        .collect()
+}
+
+/// The text under the progress bar while a job runs.
+fn live_summary(history: &[String], total: Option<u32>, secs: u64, acting: bool) -> String {
+    let n = history.len();
+    let head = match total {
+        _ if n == 0 => format!("{secs} s"),
+        Some(t) => format!("Step {n} of {t} · {secs} s"),
+        None => format!("Step {n} · {secs} s"),
+    };
+    head + &step_lines(history, if acting { "Now" } else { "Done" })
+}
+
+/// The text after a job: steps, seconds and the step that failed.
+fn after_summary(history: &[String], secs: u64, failed: bool) -> String {
+    let n = history.len();
+    let (head, newest) = if failed {
+        ("Did not finish", "Failed at")
+    } else {
+        ("Finished", "Done")
+    };
+    let steps = if n == 1 { "step" } else { "steps" };
+    format!("{head}: {n} {steps}, {secs} s") + &step_lines(history, newest)
+}
+
+fn slow_line(steps: u32, acting: bool) -> &'static str {
+    if steps == 0 {
+        "The AI model is still loading or answering. Stop cancels."
+    } else if acting {
+        "This action is slow. Stop cancels."
+    } else {
+        "The AI model or the screen read is slow. Stop cancels."
+    }
+}
+
 #[derive(Default)]
 struct Content {
     label: String,
     body: Option<String>,
     input: bool,
     buttons: Vec<(String, Act)>,
+    /// A bar under the header. The inner value is the done share, when known.
+    progress: Option<Option<f32>>,
 }
 
 impl eframe::App for Pill {
@@ -850,6 +1044,7 @@ impl eframe::App for Pill {
     /// Runs even while the pill is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let now = ctx.input(|i| i.time);
+        self.now = now;
         if self.note.as_ref().is_some_and(|(_, until)| now > *until) {
             self.note = None;
         }
@@ -866,7 +1061,7 @@ impl eframe::App for Pill {
         }
         while let Ok(n) = self.live_rx.try_recv() {
             match n {
-                live::LiveNote::Started => {}
+                live::LiveNote::Started => self.voice_ready = true,
                 live::LiveNote::Text(t) => {
                     if let View::Voice(text) = &mut self.view {
                         text.push_str(&t);
@@ -894,6 +1089,8 @@ impl eframe::App for Pill {
         }
         if glint_win::keyboard::take_double_esc() {
             self.stop();
+            // the panic key also ends a screen recording
+            self.desktop.overlay.stop_recording();
             hide_pill();
         }
         if matches!(self.view, View::Idle)
@@ -1002,6 +1199,7 @@ impl eframe::App for Pill {
         // the parts below the header, each followed by an 8 px gap, and the last gap grows to 12 px
         let body_h = body.as_ref().map_or(0.0, |b| b.size().y.min(BODY_MAX_H));
         let extra: f32 = [
+            if content.progress.is_some() { 4.0 } else { 0.0 },
             body_h,
             if content.input { 36.0 } else { 0.0 },
             if content.buttons.is_empty() {
@@ -1021,21 +1219,16 @@ impl eframe::App for Pill {
 
         let animating = self.advance_size(dt, target);
         let size = self.size;
-        if let Some(mon) = monitor {
-            let inner = win_size(size);
-            if self.sent.0 != inner {
-                self.sent.0 = inner;
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner));
-            }
-            let pos = self
-                .anchored
-                .then(|| Pos2::new((mon.x - size.x) / 2.0 - PAD, -1.0));
-            if self.sent.1 != pos {
-                self.sent.1 = pos;
-                if let Some(pos) = pos {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-                }
-            }
+        let inner = win_size(size);
+        if self.sent != inner {
+            self.sent = inner;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner));
+        }
+        // checked every frame: Windows moves windows after sleep and monitor changes
+        if self.anchored
+            && let Some(h) = pill_window()
+        {
+            glint_win::shell::anchor_top(h);
         }
 
         let o = Pos2::new(PAD, TOP_MARGIN);
@@ -1107,12 +1300,15 @@ impl eframe::App for Pill {
                 );
             }
         } else if thinking {
-            let c = o + Vec2::new(ix + 8.0, cy);
-            let a0 = if self.reduce { 0.0 } else { now as f32 * 6.0 };
-            let pts: Vec<Pos2> = (0..=12)
-                .map(|i| c + Vec2::angled(a0 + i as f32 * 0.35) * 7.0)
-                .collect();
-            painter.add(Shape::line(pts, Stroke::new(2.0, pal.accent_text)));
+            // opacity only, so it also runs with reduced motion
+            for i in 0..3 {
+                let a = 0.3 + 0.7 * (now as f32 * 5.0 - i as f32 * 0.9).sin().max(0.0);
+                painter.circle_filled(
+                    o + Vec2::new(ix + 2.0 + i as f32 * 6.0, cy),
+                    2.5,
+                    pal.accent_text.gamma_multiply(a),
+                );
+            }
         } else if approval {
             icons::image(&ctx, Icon::Alert, 18.0, pal.accent_text).paint_at(
                 ui,
@@ -1126,6 +1322,12 @@ impl eframe::App for Pill {
         );
 
         let mut y = header_h;
+        if let Some(done) = content.progress {
+            let r =
+                Rect::from_min_size(o + Vec2::new(EDGE, y), Vec2::new(size.x - 2.0 * EDGE, 4.0));
+            theme::progress_bar(&painter, r, done, now, &pal);
+            y += 12.0;
+        }
         if body.is_some() {
             let r = Rect::from_min_size(
                 o + Vec2::new(EDGE, y),
@@ -1252,7 +1454,9 @@ impl eframe::App for Pill {
             glint_win::window::set_click_through(h, !over);
         }
 
-        if (animating || listening || thinking || self.frames < 6) && !self.reduce {
+        if (animating || listening || thinking || content.progress.is_some() || self.frames < 6)
+            && !self.reduce
+        {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1263,6 +1467,30 @@ impl eframe::App for Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_and_paste_feature() {
+        let h: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+        assert_eq!(live_summary(&[], None, 2, false), "2 s");
+        assert_eq!(
+            live_summary(&h, Some(5), 9, true),
+            "Step 4 of 5 · 9 s\nDone: b\nDone: c\nNow: d"
+        );
+        assert_eq!(
+            live_summary(&h[..1], None, 3, false),
+            "Step 1 · 3 s\nDone: a"
+        );
+        assert_eq!(
+            after_summary(&h[..2], 7, true),
+            "Did not finish: 2 steps, 7 s\nDone: a\nFailed at: b"
+        );
+        // without this feature Ctrl+V does nothing in every text box
+        assert!(
+            include_str!("../Cargo.toml").lines().any(|l| {
+                l.starts_with("egui-winit") && l.contains(r#"features = ["clipboard"]"#)
+            })
+        );
+    }
 
     #[test]
     fn close_and_reopen_keep_the_right_view() {

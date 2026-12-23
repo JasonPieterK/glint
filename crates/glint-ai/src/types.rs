@@ -142,6 +142,8 @@ pub enum ChatEvent {
 pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<Tool>,
+    /// JSON schema the reply text must follow. Only OpenAI-compatible servers get it.
+    pub schema: Option<Value>,
 }
 
 /// A chat backend. The stream ends after `Done` or `Error`.

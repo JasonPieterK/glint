@@ -292,6 +292,10 @@ Function un.PurgePage
   Pop $0
   ${NSD_CreateCheckbox} 0 20u 100% 12u "$(PURGE_TEXT)"
   Pop $PurgeCheck
+  ; /PURGE on the command line shows as already ticked
+  ${If} $Purge == 1
+    ${NSD_Check} $PurgeCheck
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
@@ -299,6 +303,8 @@ Function un.PurgeLeave
   ${NSD_GetState} $PurgeCheck $0
   ${If} $0 == ${BST_CHECKED}
     StrCpy $Purge 1
+  ${Else}
+    StrCpy $Purge 0
   ${EndIf}
 FunctionEnd
 

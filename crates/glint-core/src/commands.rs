@@ -220,7 +220,13 @@ fn parse_open(text: &str) -> Option<Command> {
         .iter()
         .any(|v| name.starts_with(v));
     let sentence = sentence || name.contains([',', ';']);
-    (words > 0 && (words <= 3 || vendor && words <= 5) && !sentence)
+    // "open the pricing page" is a place in the front window. `local` still finds an app
+    // that has such a name.
+    let place = words > 1
+        && [" page", " section", " tab", " menu", " panel"]
+            .iter()
+            .any(|w| name.ends_with(w));
+    (words > 0 && (words <= 3 || vendor && words <= 5) && !sentence && !place)
         .then(|| Command::Open(name.to_string()))
 }
 
@@ -573,6 +579,8 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
     let words = chain_words(input);
     let at = |s: &str| s.as_ptr() as usize - input.as_ptr() as usize;
     let is_type = |w: &str| w.eq_ignore_ascii_case("type") || w.eq_ignore_ascii_case("ketik");
+    // "open chrome, search for x": a comma ends a command too
+    let ends = |w: &str| w.ends_with([',', ';']);
     // A long text is a task for the AI. Typed text does not count.
     if words.iter().position(|w| is_type(w)).unwrap_or(words.len()) > 40 {
         return None;
@@ -594,11 +602,12 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
         } else {
             // a part never reaches into the text of a later "type"
             let limit = (start + 1..words.len())
-                .find(|&i| is_type(words[i]) && is_join(words[i - 1]))
+                .find(|&i| is_type(words[i]) && (is_join(words[i - 1]) || ends(words[i - 1])))
                 .unwrap_or(words.len());
             let (end, cmd) = (start + 1..=limit).rev().find_map(|end| {
                 // "open paint and" is not a name: the join belongs to the gap.
-                if end < words.len() && !is_join(words[end]) || is_join(words[end - 1]) {
+                let cut = end == words.len() || is_join(words[end]) || ends(words[end - 1]);
+                if !cut || is_join(words[end - 1]) {
                     return None;
                 }
                 let part = words[start..end].join(" ");
@@ -713,6 +722,7 @@ mod tests {
 
     #[test]
     fn open_rules() {
+        assert_eq!(parse("open the pricing page"), None);
         assert_eq!(
             parse("open the calculator app"),
             Some(Command::Open("calculator".into()))
@@ -822,6 +832,9 @@ mod tests {
             Some(vec![open("chrome"), search])
         );
         assert_eq!(chain("open paint, then scroll down").unwrap().len(), 2);
+        assert_eq!(chain("open paint, scroll down; copy").unwrap().len(), 3);
+        assert_eq!(chain("open paint, type a, b").unwrap().len(), 2);
+        assert_eq!(chain("open paint, then dance for me"), None);
         assert_eq!(
             chain("open defragment and optimize drives and then scroll down").unwrap()[0],
             open("defragment and optimize drives")

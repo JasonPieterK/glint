@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 pub type DResult<T> = Result<T, String>;
 
+/// `invoke` and `point_of` fail with this when a mouse click would land on something else.
+pub use glint_win::uia::NOT_CLICKED;
+
 /// Rectangle in physical screen pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
@@ -104,6 +107,10 @@ pub trait Desktop: Send + Sync {
     fn controls(&self) -> DResult<Vec<Control>>;
     /// Invoke a control without moving the mouse. Err means "use a mouse click instead".
     fn invoke(&self, id: &str) -> DResult<()>;
+    /// A checked point for a mouse click on this control. None means: use the listed rectangle.
+    fn point_of(&self, _id: &str) -> DResult<Option<(i32, i32)>> {
+        Ok(None)
+    }
     fn click(&self, x: i32, y: i32, button: Button, double: bool) -> DResult<()>;
     fn type_text(&self, text: &str) -> DResult<()>;
     /// A chord such as `ctrl+l` or `enter`.

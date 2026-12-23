@@ -29,6 +29,13 @@ pub fn is_visible(h: isize) -> bool {
     unsafe { IsWindowVisible(hwnd(h)).as_bool() }
 }
 
+/// False when the window lies on no monitor, for example after one is unplugged.
+pub fn on_screen(h: isize) -> bool {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
+    // SAFETY: read-only query on a window handle.
+    !unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
 /// Show without taking focus, or hide. Works while egui is not repainting.
 pub fn show(h: isize, visible: bool) {
     // SAFETY: plain call on a window handle.
@@ -146,11 +153,109 @@ pub fn single_instance(name: &str) -> bool {
     }
 }
 
+fn event(name: &str) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::CreateEventW;
+    // SAFETY: opens or creates a named auto-reset event.
+    unsafe { CreateEventW(None, false, false, &HSTRING::from(name)).ok() }
+}
+
+/// Call `f` on a new thread each time another process calls `signal` with this name.
+pub fn on_signal(name: &str, mut f: impl FnMut() + Send + 'static) {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    let Some(h) = event(name) else { return };
+    let h = h.0 as isize;
+    std::thread::spawn(move || {
+        // SAFETY: the handle is never closed, so it stays valid for the process.
+        while unsafe { WaitForSingleObject(HANDLE(h as *mut _), INFINITE) } == WAIT_OBJECT_0 {
+            f();
+        }
+    });
+}
+
+/// Wake the `on_signal` of the running instance and let it take the foreground.
+pub fn signal(name: &str) {
+    use windows::Win32::System::Threading::SetEvent;
+    let Some(h) = event(name) else { return };
+    // SAFETY: plain calls; a failure only means the other process is not woken or focused.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetEvent(h);
+    }
+}
+
+/// Put the window back on top of the other topmost windows. Does not show or focus it.
+pub fn topmost(h: isize) {
+    // SAFETY: plain call on a window handle.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd(h),
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Left edge that centers a window on the primary monitor, whose origin is always 0,0.
+fn centered_x(screen_w: i32, window_w: i32) -> i32 {
+    (screen_w - window_w) / 2
+}
+
+/// Keep the window at the top center of the primary monitor. Moves only when it is elsewhere.
+pub fn anchor_top(h: isize) {
+    let mut r = RECT::default();
+    // SAFETY: r is a valid out pointer; the other calls read a metric and move the window.
+    unsafe {
+        if GetWindowRect(hwnd(h), &mut r).is_err() {
+            return;
+        }
+        let x = centered_x(GetSystemMetrics(SM_CXSCREEN), r.right - r.left);
+        // 1 px above the screen: Windows draws a 1 px line on the top row.
+        if (r.left, r.top) != (x, -1) {
+            let _ = SetWindowPos(
+                hwnd(h),
+                None,
+                x,
+                -1,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Let a windows-subsystem build print to the console that started it.
 pub fn attach_console() {
     use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // SAFETY: plain call; it fails harmlessly when there is no parent console.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centers_on_the_primary_monitor() {
+        assert_eq!(centered_x(1920, 260), 830);
+        assert_eq!(centered_x(2560, 440), 1060);
+    }
+
+    #[test]
+    fn signal_wakes_the_listener() {
+        let name = format!("Local\\GlintTest{}", std::process::id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        on_signal(&name, move || {
+            let _ = tx.send(());
+        });
+        signal(&name);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
     }
 }

@@ -49,7 +49,7 @@ Glint does not shut down, restart, sign out, empty the recycle bin or uninstall 
 
 ## Joined commands
 
-Join 2 to 4 commands with `and`, `then`, `and then`, `lalu`, `terus`, `kemudian` or `dan`. Example: `open chrome and search for apple.com`.
+Join 2 to 4 commands with `and`, `then`, `and then`, `lalu`, `terus`, `kemudian`, `dan` or a comma. Example: `open chrome and search for apple.com`.
 
 - Each part must be a command from this page. If one part is not, the whole line goes to the AI model.
 - Glint waits until the opened window is in front. It stops at the first failure.

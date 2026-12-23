@@ -1,5 +1,5 @@
 //! Cheap tiers in front of the cloud model, and the checks between batched steps.
-use crate::desktop::{Control, Desktop};
+use crate::desktop::{Control, Desktop, WindowInfo};
 use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Tool};
 use serde_json::json;
@@ -73,6 +73,7 @@ pub async fn local_pick(
             Message::user(format!("Goal: {goal}\n{list}")),
         ],
         tools,
+        schema: None,
     };
     let mut stream = local.chat(req).await.ok()?;
     let mut calls = Vec::new();
@@ -113,6 +114,48 @@ pub async fn wait_for(d: &dyn Desktop, name: &str) -> Option<Vec<Control>> {
         tokio::time::sleep(SETTLE).await;
     }
     None
+}
+
+/// What a click can change: the front window and its controls.
+pub type Screen = (Option<WindowInfo>, Vec<Control>);
+
+pub fn screen(d: &dyn Desktop) -> Screen {
+    (d.foreground().ok(), d.controls().unwrap_or_default())
+}
+
+const POLL: Duration = Duration::from_millis(100);
+
+/// Poll until the screen differs from `before`, then until it holds still. False when nothing
+/// changed in `max_ms`.
+pub async fn wait_change(d: &dyn Desktop, before: &Screen, max_ms: u64) -> bool {
+    let mut last: Option<Screen> = None;
+    for _ in 0..max_ms / 100 {
+        tokio::time::sleep(POLL).await;
+        let now = screen(d);
+        if let Some(l) = &last {
+            if *l == now {
+                return true;
+            }
+            last = Some(now);
+        } else if now != *before {
+            last = Some(now);
+        }
+    }
+    last.is_some()
+}
+
+/// Index in `fresh` of the control that was at `i` in `seen`. Same name, role and order among
+/// its namesakes, so the second "More" stays the second "More".
+pub fn twin(seen: &[Control], fresh: &[Control], i: usize) -> Option<usize> {
+    let c = seen.get(i)?;
+    let same = |o: &&Control| o.name == c.name && o.role == c.role;
+    let nth = seen[..i].iter().filter(same).count();
+    fresh
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| same(o))
+        .nth(nth)
+        .map(|(i, _)| i)
 }
 
 #[cfg(test)]

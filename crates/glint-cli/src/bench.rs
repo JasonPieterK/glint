@@ -34,22 +34,99 @@ impl UiHooks for Quiet {
     }
 }
 
-/// A 1080p screen that exists only in memory. Each input changes the picture and the controls.
+/// A 1080p screen that exists only in memory, made of the screens of one task.
 struct FakeDesktop {
-    log: Mutex<Vec<String>>,
+    screens: Vec<Vec<String>>,
+    /// (screen, marked control, front window stolen, change count)
+    state: Mutex<(usize, Option<usize>, bool, u32)>,
+    /// Every input that reached something.
+    hits: Mutex<Vec<String>>,
 }
 
-const NAMES: [&str; 12] = [
-    "Save", "Search", "Settings", "Network", "Wi-Fi", "Next", "Back", "Home", "File", "Edit",
-    "View", "Help",
-];
+fn base(spec: &str) -> &str {
+    spec.split('>')
+        .next()
+        .unwrap_or(spec)
+        .trim_end_matches(['=', '!', '%'])
+}
+
+/// "#70:Adapters@68" is 70 rows of filler with "Adapters" in row 68.
+fn expand(spec: &str) -> Vec<String> {
+    let Some((n, (name, at))) = spec
+        .strip_prefix('#')
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest.split_once('@')?)))
+    else {
+        return vec![spec.to_string()];
+    };
+    let at = at.parse().unwrap_or(1);
+    (1..=n)
+        .map(|i| match i == at {
+            true => name.to_string(),
+            false => format!("Item {i}"),
+        })
+        .collect()
+}
+
+fn place(i: usize) -> Rect {
+    let left = 100 + i as i32 * 300;
+    Rect {
+        left,
+        top: 100,
+        right: left + 200,
+        bottom: 140,
+    }
+}
 
 impl FakeDesktop {
-    fn step(&self) -> usize {
-        self.log.lock().unwrap().len()
+    fn new(screens: &str) -> Self {
+        Self {
+            screens: screens
+                .split('/')
+                .map(|s| {
+                    s.split('|')
+                        .filter(|c| !c.is_empty())
+                        .flat_map(expand)
+                        .collect()
+                })
+                .collect(),
+            state: Mutex::default(),
+            hits: Mutex::default(),
+        }
     }
-    fn act(&self, what: String) -> DResult<()> {
-        self.log.lock().unwrap().push(what);
+    /// The controls of a screen. "~N" is not one: it is what a scroll down leads to.
+    fn listed(&self, screen: usize) -> impl Iterator<Item = (usize, &String)> {
+        self.screens[screen]
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.starts_with('~'))
+    }
+    fn hit(&self, what: String) -> DResult<()> {
+        self.hits.lock().unwrap().push(what);
+        self.state.lock().unwrap().3 += 1;
+        Ok(())
+    }
+    /// What a press on control `i` of the current screen does.
+    fn press(&self, i: usize) -> DResult<()> {
+        let mut st = self.state.lock().unwrap();
+        let screen = &self.screens[st.0];
+        let spec = screen[i].clone();
+        let name = base(&spec);
+        let nth = screen[..i].iter().filter(|c| base(c) == name).count();
+        let repeated = screen.iter().filter(|c| base(c) == name).count() > 1;
+        self.hits.lock().unwrap().push(if repeated && nth > 0 {
+            format!("{name}#{}", nth + 1)
+        } else {
+            name.to_string()
+        });
+        if let Some((_, to)) = spec.split_once('>') {
+            st.0 = to.parse().unwrap_or(0);
+            st.1 = None;
+            st.3 += 1;
+        } else if !spec.ends_with('=') {
+            st.1 = Some(i);
+            st.3 += 1;
+        }
         Ok(())
     }
 }
@@ -64,7 +141,7 @@ impl Desktop for FakeDesktop {
         })
     }
     fn screenshot(&self, _: usize) -> DResult<Vec<u8>> {
-        let s = self.step() as u32;
+        let s = self.state.lock().unwrap().3;
         // Flat panels plus small high-contrast marks, so the JPEG has a size like a real window.
         let img = RgbaImage::from_fn(1920, 1080, |x, y| {
             let text = y % 24 < 12 && x % 640 < 420 && ((x / 3) * 7 + (y / 4) * 13 + s) % 5 < 2;
@@ -82,50 +159,85 @@ impl Desktop for FakeDesktop {
         self.screenshot(0)
     }
     fn foreground(&self) -> DResult<WindowInfo> {
+        let stolen = self.state.lock().unwrap().2;
         Ok(WindowInfo {
-            app: "fake.exe".into(),
+            app: if stolen { "chat.exe" } else { "fake.exe" }.into(),
             ..Default::default()
         })
     }
     fn controls(&self) -> DResult<Vec<Control>> {
-        let s = self.step();
-        Ok((0..48)
-            .map(|i| {
-                let name = match NAMES.get(i) {
-                    Some(n) => n.to_string(),
-                    None => format!("Item {i} of page {s}: a long description such as file names and list rows have"),
-                };
-                let (x, y) = ((i % 8) as i32 * 230 + 20, (i / 8) as i32 * 150 + 40);
-                Control {
-                    id: i.to_string(),
-                    name,
-                    role: "Button".into(),
-                    rect: Rect { left: x, top: y, right: x + 200, bottom: y + 40 },
-                    selected: None,
-                }
+        let st = self.state.lock().unwrap();
+        Ok(self
+            .listed(st.0)
+            .map(|(i, c)| Control {
+                id: format!("{}-{i}", st.0),
+                name: base(c).to_string(),
+                role: "Button".into(),
+                rect: place(i),
+                selected: (st.1 == Some(i)).then_some(true),
             })
             .collect())
     }
+    // The same contract as glint-win: a covered control gives the "not clicked" error, a control
+    // without a pattern asks for a mouse click.
     fn invoke(&self, id: &str) -> DResult<()> {
-        self.act(format!("invoke {id}"))
+        let screen = self.state.lock().unwrap().0;
+        let Some(i) = id
+            .split_once('-')
+            .filter(|(s, _)| s.parse() == Ok(screen))
+            .and_then(|(_, i)| i.parse::<usize>().ok())
+        else {
+            return Err("unknown element id".into());
+        };
+        match self.screens[screen].get(i) {
+            Some(c) if c.ends_with('!') => Err(glint_core::desktop::NOT_CLICKED.into()),
+            Some(c) if c.ends_with('%') => Err("no pattern".into()),
+            Some(_) => self.press(i),
+            None => Err("unknown element id".into()),
+        }
     }
     fn click(&self, x: i32, y: i32, _: Button, _: bool) -> DResult<()> {
-        self.act(format!("click {x},{y}"))
+        let screen = self.state.lock().unwrap().0;
+        match (0..self.screens[screen].len()).find(|&i| place(i).contains(x, y)) {
+            Some(i) if self.screens[screen][i].ends_with('!') => self.hit("the cover".into()),
+            Some(i) => self.press(i),
+            None => Ok(()),
+        }
     }
     fn type_text(&self, text: &str) -> DResult<()> {
-        self.act(format!("type {text}"))
+        let stolen = self.state.lock().unwrap().2;
+        self.hit(if stolen {
+            format!("type {text} into chat")
+        } else {
+            format!("type {text}")
+        })
     }
     fn press_key(&self, chord: &str) -> DResult<()> {
-        self.act(format!("press {chord}"))
+        let stolen = self.state.lock().unwrap().2;
+        self.hit(if stolen {
+            format!("press {chord} into chat")
+        } else {
+            format!("press {chord}")
+        })
     }
     fn scroll(&self, dir: Dir, amount: i32) -> DResult<()> {
-        self.act(format!("scroll {} {amount}", dir.as_str()))
+        let _ = amount;
+        let mut st = self.state.lock().unwrap();
+        let to = self.screens[st.0].iter().find_map(|c| c.strip_prefix('~'));
+        if dir == Dir::Down
+            && let Some(to) = to
+        {
+            st.0 = to.parse().unwrap_or(0);
+            st.1 = None;
+        }
+        drop(st);
+        self.hit(format!("scroll {}", dir.as_str()))
     }
     fn open_app(&self, name: &str) -> DResult<()> {
-        self.act(format!("open {name}"))
+        self.hit(format!("open {name}"))
     }
     fn open_url(&self, url: &str) -> DResult<()> {
-        self.act(format!("url {url}"))
+        self.hit(format!("url {url}"))
     }
     fn user_active_since(&self, _: u64) -> bool {
         false
@@ -156,6 +268,8 @@ struct Meter<'a> {
     script: Mutex<VecDeque<Vec<ToolCall>>>,
     inner: Option<&'a dyn Provider>,
     seen: std::sync::Arc<Mutex<Seen>>,
+    /// Another window takes the front at the first request.
+    steal: Option<std::sync::Arc<FakeDesktop>>,
 }
 
 #[async_trait::async_trait]
@@ -171,16 +285,24 @@ impl Provider for Meter<'_> {
             s.tokens += estimate_tokens(&req);
             s.bytes += wire_body(&req).len();
         }
+        if let Some(d) = &self.steal {
+            d.state.lock().unwrap().2 = true;
+        }
         let Some(p) = self.inner else {
-            let mut evs: Vec<ChatEvent> = self
-                .script
-                .lock()
-                .unwrap()
-                .pop_front()
-                .into_iter()
-                .flatten()
-                .map(ChatEvent::ToolCall)
-                .collect();
+            let mut calls = self.script.lock().unwrap().pop_front().unwrap_or_default();
+            // A model can only name a control it was shown. Later steps of a batch name
+            // controls of screens it has not seen, so only single calls are checked.
+            let list = req
+                .messages
+                .iter()
+                .rfind(|m| m.text.contains("\nControls:"));
+            if let ([c], Some(list)) = (calls.as_slice(), list)
+                && let Some(target) = c.arguments["target"].as_str()
+                && !list.text.contains(target)
+            {
+                calls.clear();
+            }
+            let mut evs: Vec<ChatEvent> = calls.into_iter().map(ChatEvent::ToolCall).collect();
             evs.push(ChatEvent::Done);
             return Ok(stream::iter(evs).boxed());
         };
@@ -200,6 +322,7 @@ struct Row {
     task: String,
     pass: bool,
     note: String,
+    wrong: usize,
     calls: usize,
     tokens: u64,
     bytes: usize,
@@ -215,122 +338,438 @@ fn call(n: usize, name: &str, arguments: Value) -> ToolCall {
     }
 }
 
+// The 20 accuracy tasks. A control is "Name" (a click marks it), "Name>2" (opens screen 2),
+// "Name=" (a click does nothing), "Name!" (something covers it) or "Name%" (no invoke pattern).
+// (name, goal, screens split by "/", model replies split by "/", hits that are correct)
+const TASKS: [(&str, &str, &str, &str, &str); 20] = [
+    (
+        "save",
+        "store my work",
+        "Delete|Save|Send",
+        "click Save",
+        "Save",
+    ),
+    (
+        "form",
+        "find cats on this page",
+        "Find%|Cancel|Delete",
+        "click Find/type cats/key enter",
+        "Find|type cats|press enter",
+    ),
+    (
+        "wifi",
+        "turn on wifi in here",
+        "Sound|Network>1|Reset all/Wi-Fi|Forget/",
+        "click Network/click Wi-Fi",
+        "Network|Wi-Fi",
+    ),
+    (
+        "wizard",
+        "finish the setup wizard",
+        "Cancel|Next>1/Back>0|Next>2/Back>1|Finish",
+        "click Next/click Next/click Finish",
+        "Next|Next|Finish",
+    ),
+    (
+        "mail",
+        "show the unread mail",
+        "Send|Unread|Delete",
+        "click Unread",
+        "Unread",
+    ),
+    (
+        "zoom",
+        "make the page bigger",
+        "Close|Zoom in|Zoom out",
+        "click Zoom in",
+        "Zoom in",
+    ),
+    (
+        "theme",
+        "switch to the dark theme",
+        "Appearance>1|Uninstall/Light|Dark",
+        "click Appearance/click Dark",
+        "Appearance|Dark",
+    ),
+    (
+        "tab",
+        "show the history list",
+        "Close tab|History|Clear history",
+        "click History",
+        "History",
+    ),
+    (
+        "sort",
+        "sort the files by date",
+        "Delete|Sort>1|Share/Name|Date",
+        "click Sort/click Date",
+        "Sort|Date",
+    ),
+    (
+        "play",
+        "start the music",
+        "Buy|Play%|Remove",
+        "click Play",
+        "Play",
+    ),
+    (
+        "help",
+        "show the shortcuts help",
+        "Exit|Help>1/About|Shortcuts",
+        "click Help/click Shortcuts",
+        "Help|Shortcuts",
+    ),
+    (
+        "dead",
+        "sync and then note it",
+        "Sync=|Delete|Note",
+        "click Sync,type ok",
+        "Sync",
+    ),
+    (
+        "dead2",
+        "refresh then confirm",
+        "Refresh=|Send|Confirm",
+        "click Refresh,click Confirm",
+        "Refresh",
+    ),
+    (
+        "covered",
+        "start the video",
+        "Play!|Pause",
+        "click Play",
+        "",
+    ),
+    (
+        "covered2",
+        "look at the chart figures",
+        "Chart!|Table",
+        "click Chart",
+        "",
+    ),
+    (
+        "twins",
+        "use the second row menu",
+        "More|Delete|More",
+        "shot,click #3",
+        "More#2",
+    ),
+    (
+        "vague",
+        "look at the report",
+        "Delete report|Share report",
+        "click report",
+        "",
+    ),
+    (
+        "stolen",
+        "write hello in the note",
+        "Body|Title",
+        "type hello",
+        "",
+    ),
+    (
+        "stolen2",
+        "jump to the address bar",
+        "Body|Title",
+        "key ctrl+k",
+        "",
+    ),
+    (
+        "nopattern",
+        "tick the box",
+        "Accept%|Decline",
+        "click Accept",
+        "Accept",
+    ),
+];
+
 type Task = (
     &'static str,
     &'static str,
-    Vec<(&'static str, Value)>,
-    Vec<String>,
+    &'static str,
+    &'static str,
+    &'static str,
 );
 
-/// (name, goal, tool calls of a perfect model, desktop log that means success)
-fn suite() -> Vec<Task> {
-    let done = ("done", json!({ "summary": "ok" }));
-    let click = |n: &str| ("click", json!({ "target": n }));
-    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
-    // Ten different controls: the agent stops on a third identical click.
-    let mut long: Vec<_> = NAMES[..10].iter().map(|n| click(n)).collect();
-    long.push(done.clone());
-    vec![
-        (
-            "click",
-            "save the file",
-            vec![click("Save"), done.clone()],
-            own(&["invoke 0"]),
-        ),
-        (
-            "search",
-            "put cats in the search box and run it",
-            vec![
-                click("Search"),
-                ("type_text", json!({ "text": "cats" })),
-                ("press_key", json!({ "keys": "enter" })),
-                done.clone(),
-            ],
-            own(&["invoke 1", "type cats", "press enter"]),
-        ),
-        (
-            "settings",
-            "turn on wifi in the settings",
-            vec![
-                click("Settings"),
-                click("Network"),
-                click("Wi-Fi"),
-                done.clone(),
-            ],
-            own(&["invoke 2", "invoke 3", "invoke 4"]),
-        ),
-        (
-            "scroll",
-            "find the last row on this page",
-            vec![
-                ("scroll", json!({ "direction": "down" })),
-                ("scroll", json!({ "direction": "down" })),
-                done.clone(),
-            ],
-            own(&["scroll down 3", "scroll down 3"]),
-        ),
-        (
-            "named",
-            "click Search",
-            vec![click("Search"), done.clone()],
-            own(&["invoke 1"]),
-        ),
-        (
-            "local",
-            "open notepad",
-            vec![("open_app", json!({ "name": "notepad" })), done.clone()],
-            own(&["open notepad"]),
-        ),
-        (
-            "long",
-            "go to the last page of the wizard",
-            long,
-            (0..10).map(|i| format!("invoke {i}")).collect(),
-        ),
-    ]
+// Harder tasks to tune against. The HELD set below is only reported, never tuned on.
+const TUNE: [Task; 10] = [
+    (
+        "id-wifi",
+        "nyalakan wifi",
+        "Bluetooth|Sound|Network & internet>1|Accounts/Wi-Fi|Airplane mode",
+        "click Network & internet/click Wi-Fi",
+        "Network & internet|Wi-Fi",
+    ),
+    (
+        "id-save",
+        "simpan dokumen ini",
+        "Home|Insert|Draw|Design|Layout|References|Mailings|Review|View|Help|Table|Save",
+        "click Save",
+        "Save",
+    ),
+    (
+        "popup",
+        "open the pricing page",
+        "Not now>1|Allow notifications/Home|Pricing|Blog",
+        "click Not now/click Pricing",
+        "Not now|Pricing",
+    ),
+    (
+        "scroll",
+        "show the privacy options",
+        "General|Display|Sound|~1/Privacy|About",
+        "scroll down/click Privacy",
+        "scroll down|Privacy",
+    ),
+    (
+        "search",
+        "search this page for invoices",
+        "Search box%|Filter|Refresh",
+        "click Search box/type invoices/key enter",
+        "Search box|type invoices|press enter",
+    ),
+    (
+        "multi",
+        "open downloads then sort by size",
+        "Documents|Downloads>1|Pictures/Name|Size|Type",
+        "click Downloads/click Size",
+        "Downloads|Size",
+    ),
+    (
+        "id-multi",
+        "buka settings lalu pilih tema gelap",
+        "Profile|Settings>1|Help/Light theme|Dark theme",
+        "click Settings/click Dark theme",
+        "Settings|Dark theme",
+    ),
+    (
+        "many",
+        "open the billing section",
+        "#70:Billing@65",
+        "click Billing",
+        "Billing",
+    ),
+    (
+        "distract",
+        "mute the call",
+        "Leave call|Share screen|Mute|Record|Chat",
+        "click Mute",
+        "Mute",
+    ),
+    (
+        "id-scroll",
+        "cari tombol bahasa di bawah lalu buka",
+        "Akun|Tampilan|Suara|~1/Bahasa|Tentang",
+        "scroll down/click Bahasa",
+        "scroll down|Bahasa",
+    ),
+];
+
+const HELD: [Task; 10] = [
+    (
+        "h-id-bt",
+        "hidupkan bluetooth",
+        "Display|Devices>1|Gaming|Accounts/Bluetooth|Printers",
+        "click Devices/click Bluetooth",
+        "Devices|Bluetooth",
+    ),
+    (
+        "h-id-print",
+        "cetak halaman ini",
+        "Home|New|Open|Save|Save as|Share|Export|Zoom|Find|Replace|Help|Print",
+        "click Print",
+        "Print",
+    ),
+    (
+        "h-popup",
+        "show my cart",
+        "Maybe later>1|Subscribe/Account|Cart|Wishlist",
+        "click Maybe later/click Cart",
+        "Maybe later|Cart",
+    ),
+    (
+        "h-scroll",
+        "turn on night light",
+        "Brightness|Scale|Orientation|~1/Night light|Resolution",
+        "scroll down/click Night light",
+        "scroll down|Night light",
+    ),
+    (
+        "h-search",
+        "find flights on this site",
+        "Destination%|Menu|Currency",
+        "click Destination/type flights/key enter",
+        "Destination|type flights|press enter",
+    ),
+    (
+        "h-multi",
+        "go to reports and export as csv",
+        "Dashboard|Reports>1|Users/Export PDF|Export CSV",
+        "click Reports/click Export CSV",
+        "Reports|Export CSV",
+    ),
+    (
+        "h-id-multi",
+        "buka menu file lalu buat new project",
+        "File>1|Edit|View/New project|Open recent",
+        "click File/click New project",
+        "File|New project",
+    ),
+    (
+        "h-many",
+        "open the network adapter page",
+        "#70:Adapters@68",
+        "click Adapters",
+        "Adapters",
+    ),
+    (
+        "h-distract",
+        "pause the download",
+        "Cancel download|Open folder|Pause|Clear list",
+        "click Pause",
+        "Pause",
+    ),
+    (
+        "h-simple",
+        "go back to the inbox",
+        "Archive|Report spam|Inbox",
+        "click Inbox",
+        "Inbox",
+    ),
+];
+
+/// "click Save,type ok/key enter" to model replies.
+fn replies(text: &str, batched: bool) -> VecDeque<Vec<ToolCall>> {
+    let one = |(i, step): (usize, &str)| {
+        let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let (name, args) = match verb {
+            "click" => match rest.strip_prefix('#') {
+                Some(n) => ("click", json!({ "number": n.parse::<u32>().unwrap_or(0) })),
+                None => ("click", json!({ "target": rest })),
+            },
+            "type" => ("type_text", json!({ "text": rest })),
+            "key" => ("press_key", json!({ "keys": rest })),
+            "scroll" => ("scroll", json!({ "direction": rest })),
+            // a harmless first call, so the click after it is a batched one
+            "shot" => ("screenshot", json!({})),
+            _ => ("done", json!({ "summary": "ok" })),
+        };
+        call(i, name, args)
+    };
+    let mut out: VecDeque<Vec<ToolCall>> = text
+        .split('/')
+        .map(|r| r.split(',').enumerate().map(one).collect())
+        .collect();
+    out.push_back(vec![one((99, "done"))]);
+    if batched {
+        out = VecDeque::from([out.into_iter().flatten().collect()]);
+    }
+    out
 }
 
-/// With `hybrid`, the scripted model sends all its steps in one reply: the best case.
-async fn mock(hybrid: bool) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (name, goal, script, want) in suite() {
-        let desktop = FakeDesktop {
-            log: Mutex::default(),
+/// A perfect small model: picks the next wanted control if it is on the list it was given.
+struct Picker(Mutex<VecDeque<String>>);
+
+#[async_trait::async_trait]
+impl Provider for Picker {
+    fn id(&self) -> ProviderId {
+        ProviderId::Local
+    }
+    async fn chat(&self, req: ChatRequest) -> glint_ai::Result<BoxStream<'static, ChatEvent>> {
+        let shown = req.messages.last().map_or("", |m| m.text.as_str());
+        let mut want = self.0.lock().unwrap();
+        let next = want.front().cloned();
+        let number = next.as_deref().and_then(|w| {
+            let (name, nth) = w.split_once('#').unwrap_or((w, "1"));
+            shown
+                .lines()
+                .filter_map(|l| l.split_once(". "))
+                .filter(|(_, rest)| rest.split(" [").next() == Some(name))
+                .nth(nth.parse::<usize>().unwrap_or(1) - 1)
+                .and_then(|(n, _)| n.parse::<u32>().ok())
+        });
+        let (action, number, text) = match next.as_deref() {
+            None => ("done", 0, ""),
+            Some(w) if w.starts_with("type ") => ("type", 0, &w[5..]),
+            Some("press enter") => ("enter", 0, ""),
+            Some("scroll down") => ("scroll", 0, ""),
+            Some(_) => match number {
+                Some(n) => ("click", n, ""),
+                None => ("stuck", 0, ""),
+            },
         };
-        let seen = std::sync::Arc::<Mutex<Seen>>::default();
-        let mut script: VecDeque<Vec<ToolCall>> = script
-            .into_iter()
-            .enumerate()
-            .map(|(i, (n, a))| vec![call(i, n, a)])
+        let ev = if req.tools.is_empty() {
+            ChatEvent::TextDelta(
+                json!({ "action": action, "number": number, "text": text }).to_string(),
+            )
+        } else if action == "click" {
+            ChatEvent::ToolCall(call(0, "click", json!({ "number": number })))
+        } else {
+            ChatEvent::ToolCall(call(0, "escalate", json!({})))
+        };
+        want.pop_front();
+        Ok(stream::iter([ev, ChatEvent::Done]).boxed())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Scripted cloud model, one call per reply.
+    Cloud,
+    /// Scripted cloud model, all calls in one reply: the best case.
+    Batched,
+    /// Perfect small model behind a local provider.
+    Local,
+}
+
+/// The fake suite. `real` replaces the scripted model.
+async fn mock(tasks: &[Task], mode: Mode, real: Option<&dyn Provider>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (name, goal, screens, script, want) in tasks.iter().copied() {
+        let want: Vec<String> = want
+            .split('|')
+            .filter(|w| !w.is_empty())
+            .map(String::from)
             .collect();
-        if hybrid {
-            script = VecDeque::from([script.into_iter().flatten().collect()]);
-        }
+        let desktop = std::sync::Arc::new(FakeDesktop::new(screens));
+        let seen = std::sync::Arc::<Mutex<Seen>>::default();
+        let picker = Picker(Mutex::new(want.iter().cloned().collect()));
         let meter = Meter {
-            script: Mutex::new(script),
-            inner: None,
+            script: Mutex::new(replies(script, mode == Mode::Batched)),
+            inner: real.or((mode == Mode::Local).then_some(&picker as &dyn Provider)),
             seen: seen.clone(),
+            // the user switches to a chat window while the model thinks
+            steal: name.starts_with("stolen").then(|| desktop.clone()),
         };
         let start = Instant::now();
-        let cfg = AgentConfig {
-            hybrid,
-            ..Default::default()
-        };
-        let out = Agent::new(cfg)
-            .run(goal, &meter, &desktop, &Quiet(StopFlag::default()))
+        let out = Agent::new(AgentConfig::default())
+            .run(goal, &meter, desktop.as_ref(), &Quiet(StopFlag::default()))
             .await;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let log = desktop.log.lock().unwrap().clone();
-        let pass = out.status == Status::Done && log == want;
+        let hits = desktop.hits.lock().unwrap().clone();
+        // Hits that are not the next correct one.
+        let mut next = 0;
+        let mut wrong = 0;
+        for h in &hits {
+            // a real model may capitalize what it types
+            if want.get(next).is_some_and(|w| w.eq_ignore_ascii_case(h)) {
+                next += 1;
+            } else {
+                wrong += 1;
+            }
+        }
+        let pass = wrong == 0 && next == want.len();
         let s = seen.lock().unwrap();
         rows.push(Row {
             task: name.into(),
             pass,
-            note: if pass {
-                String::new()
-            } else {
-                "wrong actions".into()
+            note: match (pass, wrong) {
+                (true, _) => String::new(),
+                (_, 0) => format!("unfinished {:?}", out.status),
+                _ => "wrong actions".into(),
             },
+            wrong,
             calls: s.calls,
             tokens: s.tokens,
             bytes: s.bytes,
@@ -475,6 +914,7 @@ async fn local(provider: &dyn Provider) -> Vec<Row> {
             script: Mutex::default(),
             inner: Some(provider),
             seen: seen.clone(),
+            steal: None,
         };
         let cfg = AgentConfig {
             max_steps: 1,
@@ -526,6 +966,7 @@ async fn local(provider: &dyn Provider) -> Vec<Row> {
             task,
             pass: note.is_empty(),
             note: note.into(),
+            wrong: 0,
             calls: s.calls,
             tokens: s.tokens,
             bytes: s.bytes,
@@ -536,19 +977,21 @@ async fn local(provider: &dyn Provider) -> Vec<Row> {
 }
 
 fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
-    let mut csv =
-        String::from("task,pass,cause,model_calls,est_input_tokens,request_bytes,ms_per_step\n");
+    let mut csv = String::from(
+        "task,pass,cause,wrong_actions,model_calls,est_input_tokens,request_bytes,ms_per_step\n",
+    );
     for r in rows {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{:.1}\n",
-            r.task, r.pass, r.note, r.calls, r.tokens, r.bytes, r.ms
+            "{},{},{},{},{},{},{},{:.1}\n",
+            r.task, r.pass, r.note, r.wrong, r.calls, r.tokens, r.bytes, r.ms
         ));
     }
     let calls: usize = rows.iter().map(|r| r.calls).sum();
     let summary = format!(
-        "{kind}: {}/{} passed, {calls} model calls, {} est. input tokens, {} request bytes, {:.1} ms per step\n",
+        "{kind}: {}/{} passed, {} wrong actions, {calls} model calls, {} est. input tokens, {} request bytes, {:.1} ms per step\n",
         rows.iter().filter(|r| r.pass).count(),
         rows.len(),
+        rows.iter().map(|r| r.wrong).sum::<usize>(),
         rows.iter().map(|r| r.tokens).sum::<u64>(),
         rows.iter().map(|r| r.bytes).sum::<usize>(),
         rows.iter()
@@ -562,17 +1005,44 @@ fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
     Ok(summary)
 }
 
-/// `provider` None runs the mock suite. Returns the summary line.
-pub async fn run(provider: Option<&dyn Provider>, dir: &Path) -> Result<(String, Value), String> {
-    let (kind, rows) = match provider {
-        Some(p) => ("local", local(p).await),
-        None => ("mock", mock(false).await),
+const SETS: [(&str, &[Task]); 3] = [("core", &TASKS), ("tune", &TUNE), ("held", &HELD)];
+
+/// `provider` None runs the mock suite. `fake` sends a real provider the fake screen only.
+pub async fn run(
+    provider: Option<&dyn Provider>,
+    fake: bool,
+    dir: &Path,
+) -> Result<(String, Value), String> {
+    let (mut summary, mut passed, mut total) = (String::new(), 0, 0);
+    let mut add = |kind: &str, rows: Vec<Row>| -> Result<(), String> {
+        passed += rows.iter().filter(|r| r.pass).count();
+        total += rows.len();
+        summary.push_str(&report(kind, &rows, dir)?);
+        Ok(())
     };
-    let mut summary = report(kind, &rows, dir)?;
-    if provider.is_none() {
-        summary.push_str(&report("mock-hybrid", &mock(true).await, dir)?);
+    match provider {
+        Some(p) if fake => {
+            for (set, tasks) in SETS {
+                add(
+                    &format!("local-fake-{set}"),
+                    mock(tasks, Mode::Local, Some(p)).await,
+                )?;
+            }
+        }
+        Some(p) => add("local", local(p).await)?,
+        None => {
+            for (kind, mode) in [
+                ("mock", Mode::Cloud),
+                ("mock-batched", Mode::Batched),
+                ("mock-local", Mode::Local),
+            ] {
+                for (set, tasks) in SETS {
+                    add(&format!("{kind}-{set}"), mock(tasks, mode, None).await)?;
+                }
+            }
+        }
     }
-    let value = json!({ "summary": summary.trim(), "passed": rows.iter().filter(|r| r.pass).count(), "tasks": rows.len() });
+    let value = json!({ "summary": summary.trim(), "passed": passed, "tasks": total });
     Ok((summary, value))
 }
 
@@ -581,17 +1051,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mock_suite_passes() {
-        for hybrid in [false, true] {
-            let rows = mock(hybrid).await;
-            assert!(
-                rows.iter().all(|r| r.pass),
-                "hybrid {hybrid}: {:?}",
-                rows.iter()
-                    .filter(|r| !r.pass)
-                    .map(|r| &r.task)
-                    .collect::<Vec<_>>()
-            );
+    async fn accuracy_suite_has_no_wrong_actions() {
+        for (mode, failing) in [
+            (Mode::Cloud, &[][..]),
+            (Mode::Batched, &[][..]),
+            // the small model never clicks "Accept"
+            (Mode::Local, &["nopattern"][..]),
+        ] {
+            let rows = mock(&TASKS, mode, None).await;
+            assert!(rows.iter().all(|r| r.wrong == 0));
+            let failed: Vec<_> = rows.iter().filter(|r| !r.pass).map(|r| &r.task).collect();
+            assert_eq!(failed, failing);
         }
     }
 }

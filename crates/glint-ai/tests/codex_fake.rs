@@ -62,6 +62,7 @@ async fn sign_in_models_tool_round_trip_and_tiers() {
             description: "d".into(),
             parameters: serde_json::json!({"type": "object"}),
         }],
+        schema: None,
     };
     let first = drain(p.chat(req.clone()).await.unwrap()).await;
     assert_eq!(first[0], ChatEvent::TextDelta("Working. ".into()));

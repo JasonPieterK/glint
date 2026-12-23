@@ -85,7 +85,9 @@ pub fn validate(c: &Config) -> Result<(), String> {
             return Err(format!("{name} is not valid. Example: Ctrl+Space."));
         }
     }
-    if c.hotkey.eq_ignore_ascii_case(&c.dictate_hotkey) {
+    if glint_win::hotkey::parse_hotkey(&c.hotkey)
+        == glint_win::hotkey::parse_hotkey(&c.dictate_hotkey)
+    {
         return Err("The two hotkeys must differ.".into());
     }
     if !(0.5..=3.0).contains(&c.mouse_speed) {
@@ -95,6 +97,14 @@ pub fn validate(c: &Config) -> Result<(), String> {
         glint_ai::normalize_base_url(&c.base_url).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// A flag the window did not touch keeps the value the app has now.
+fn keep_tray_change(work: &mut Config, opened: (bool, bool), now: &Config) {
+    if (work.autonomous, work.keep_autonomous) == opened {
+        work.autonomous = now.autonomous;
+        work.keep_autonomous = now.keep_autonomous;
+    }
 }
 
 /// A secret name: 1 to 40 chars, no control characters, not a duplicate.
@@ -173,11 +183,22 @@ pub struct App {
     models: Vec<String>,
     note: String,
     busy: bool,
+    /// The running wait: its task and start time, for Cancel and the slow line.
+    task: Option<tokio::task::JoinHandle<()>>,
+    since: std::time::Instant,
+    loading_models: bool,
     confirm_codex: bool,
     codex_done: Arc<AtomicU64>,
     codex_total: Arc<AtomicU64>,
     secret_name: String,
     secret_value: String,
+    /// Next in setup waits for the key test, then moves on.
+    advance: bool,
+    /// The sign-in page, to open it again.
+    sign_url: Option<String>,
+    codex: Option<std::path::PathBuf>,
+    /// Autonomous flags when the window opened, to see if the user changed them here.
+    opened: (bool, bool),
 }
 
 impl App {
@@ -191,7 +212,12 @@ impl App {
             .enable_all()
             .build()
             .expect("tokio runtime");
+        let opened = (work.autonomous, work.keep_autonomous);
         let mut a = Self {
+            opened,
+            advance: false,
+            sign_url: None,
+            codex: None,
             shared,
             work,
             setup,
@@ -207,6 +233,9 @@ impl App {
             models: Vec::new(),
             note: String::new(),
             busy: false,
+            task: None,
+            since: std::time::Instant::now(),
+            loading_models: false,
             confirm_codex: false,
             codex_done: Arc::default(),
             codex_total: Arc::default(),
@@ -222,6 +251,7 @@ impl App {
     }
 
     fn refresh_key(&mut self) {
+        self.codex = glint_ai::installed_codex().or_else(glint_ai::find_codex);
         self.key_saved = provider_id(&self.work.provider)
             .and_then(|id| {
                 glint_ai::resolve_key(id, Some(&self.work.base_url))
@@ -255,11 +285,26 @@ impl App {
         F: std::future::Future<Output = Ev> + Send + 'static,
     {
         self.busy = true;
+        self.since = std::time::Instant::now();
+        self.loading_models = false;
+        self.codex_total.store(0, Ordering::Relaxed);
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        self.rt.spawn(async move {
+        self.task = Some(self.rt.spawn(async move {
             let _ = tx.send(f.await);
             ctx.request_repaint_of(viewport_id());
-        });
+        }));
+    }
+
+    /// Stop the running wait.
+    fn cancel(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        // a result that is already queued belongs to the cancelled task
+        while self.rx.try_recv().is_ok() {}
+        self.busy = false;
+        self.advance = false;
+        self.sign_url = None;
     }
 
     fn drain(&mut self) {
@@ -274,23 +319,33 @@ impl App {
                 Ev::Models(Err(e)) => self.note = e,
                 Ev::Tested(Ok(None)) => self.note = "The connection works.".into(),
                 Ev::Tested(Ok(Some((id, key, url)))) => {
-                    self.note = glint_ai::save_key(id, &key, Some(&url)).map_or_else(
-                        |e| e.to_string(),
-                        |_| "The connection works. Key saved.".into(),
-                    );
-                    self.key_input.clear();
+                    let advance = std::mem::take(&mut self.advance);
+                    match glint_ai::save_key(id, &key, Some(&url)) {
+                        Ok(()) => {
+                            self.note = "The connection works. Key saved.".into();
+                            self.key_input.clear();
+                            self.step += usize::from(advance);
+                        }
+                        Err(e) => self.note = e.to_string(),
+                    }
                     self.refresh_key();
                 }
-                Ev::Tested(Err(e)) => self.note = e,
+                Ev::Tested(Err(e)) => {
+                    self.advance = false;
+                    self.note = e;
+                }
                 Ev::SignInUrl(u) => {
                     open_with_shell(&u);
+                    self.sign_url = Some(u);
                     self.busy = true;
                     self.note = "Finish the sign-in in your browser.".into();
                 }
                 Ev::SignedIn(r) => {
+                    self.sign_url = None;
                     self.note = r.map_or_else(|e| e, |_| "Signed in with ChatGPT.".into())
                 }
                 Ev::Codex(r) => {
+                    self.refresh_key();
                     self.note = r.map_or_else(|e| e, |p| format!("Codex installed: {p}"))
                 }
                 Ev::Local(r) => self.note = r.unwrap_or_else(|e| e),
@@ -307,11 +362,22 @@ impl App {
             self.work.keep_autonomous = false;
         }
         self.work.setup_done = true;
+        {
+            // the tray may have changed these while the window was open
+            let now = lock(&self.shared);
+            keep_tray_change(&mut self.work, self.opened, &now);
+        }
         self.work.mouse_speed = clamp_speed(self.work.mouse_speed);
         match self.work.save(&config_path()) {
             Ok(()) => {
                 *lock(&self.shared) = self.work.clone();
+                self.opened = (self.work.autonomous, self.work.keep_autonomous);
                 self.note = t(&self.lang(), "settings.saved").to_string();
+                if !self.key_input.trim().is_empty() {
+                    self.note =
+                        "Saved. The typed API key is not saved yet. Press the key button under it."
+                            .into();
+                }
                 if !crate::sys::set_open_at_login(self.work.open_at_login) {
                     self.note = "Saved, but Windows refused the open at login change.".into();
                 }
@@ -326,6 +392,51 @@ impl App {
 }
 
 impl App {
+    /// Next or Finish in setup.
+    fn next(&mut self, ctx: &egui::Context) {
+        self.note.clear();
+        if self.step == 0 {
+            let id = provider_id(&self.work.provider);
+            if self.work.provider == "custom"
+                && let Err(e) = glint_ai::normalize_base_url(&self.work.base_url)
+            {
+                self.note = e.to_string();
+                return;
+            }
+            let takes_key = !matches!(id, Some(ProviderId::Chatgpt | ProviderId::Local) | None);
+            let env = id.and_then(|i| glint_ai::env_key_name(i, Some(&self.work.base_url)));
+            if takes_key && env.is_none() && !self.key_input.trim().is_empty() {
+                // a pasted key must not get lost by pressing Next
+                if self.key_warn.is_some() {
+                    self.note =
+                        "That key is for another service. Fix it, clear the box, or skip setup."
+                            .into();
+                } else {
+                    self.advance = true;
+                    self.test_key();
+                }
+                return;
+            }
+        }
+        if self.step + 1 < SETUP_STEPS.len() {
+            self.step += 1;
+        } else if self.save() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Leave setup with the settings as they were. It does not open again.
+    fn skip(&mut self, ctx: &egui::Context) {
+        self.cancel();
+        let mut c = lock(&self.shared);
+        c.setup_done = true;
+        c.language = self.work.language.clone();
+        match c.save(&config_path()) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.note = format!("Could not save: {e}"),
+        }
+    }
+
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.drain();
         let lang = self.lang();
@@ -479,6 +590,10 @@ impl App {
     }
 
     fn bar(&mut self, ui: &mut egui::Ui, lang: &str) {
+        // on its own line: a long error wraps instead of leaving the window
+        if !self.note.is_empty() {
+            muted(ui, &self.note);
+        }
         ui.horizontal(|ui| {
             if !self.setup {
                 if button(ui, Icon::Check, t(lang, "settings.save"), Kind::Primary).clicked() {
@@ -488,31 +603,65 @@ impl App {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             } else {
-                let last = self.step + 1 == SETUP_STEPS.len();
-                let (icon, key) = if last {
+                let (icon, key) = if self.step + 1 == SETUP_STEPS.len() {
                     (Icon::Check, "setup.finish")
                 } else {
                     (Icon::ArrowRight, "setup.next")
                 };
-                if button(ui, icon, t(lang, key), Kind::Primary).clicked() {
-                    self.note.clear();
-                    if !last {
-                        self.step += 1;
-                    } else if self.save() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                // Finish closes the window, which would cut off a sign-in or download
+                let last = self.step + 1 == SETUP_STEPS.len();
+                ui.add_enabled_ui(!self.advance && !(last && self.busy), |ui| {
+                    if button(ui, icon, t(lang, key), Kind::Primary).clicked() {
+                        self.next(ui.ctx());
                     }
-                }
+                });
                 if self.step > 0
                     && button(ui, Icon::Home, t(lang, "setup.back"), Kind::Secondary).clicked()
                 {
+                    self.note.clear();
                     self.step -= 1;
                 }
+                let skip = crate::strings::s(lang, "skip_setup");
+                if button(ui, Icon::Cancel, &skip, Kind::Secondary).clicked() {
+                    self.skip(ui.ctx());
+                }
             }
-            if self.busy {
-                ui.spinner();
-            }
-            muted(ui, &self.note);
         });
+        if self.busy {
+            self.wait_rows(ui);
+        }
+    }
+
+    /// Bar, seconds, Cancel and, after 10 s, what is slow. The note above names the task.
+    fn wait_rows(&mut self, ui: &mut egui::Ui) {
+        let secs = self.since.elapsed().as_secs();
+        let (r, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
+        let pal = Palette::of(ui.ctx());
+        theme::progress_bar(ui.painter(), r, None, ui.input(|i| i.time), &pal);
+        ui.horizontal(|ui| {
+            if button(ui, Icon::Cancel, "Cancel", Kind::Secondary).clicked() {
+                self.cancel();
+                self.note = "Cancelled.".into();
+            }
+            if let Some(u) = &self.sign_url
+                && button(ui, Icon::SignIn, "Open sign-in page again", Kind::Secondary).clicked()
+            {
+                open_with_shell(u);
+            }
+            if secs >= 10 {
+                muted(
+                    ui,
+                    &format!("{secs} s. The server, download or sign-in above is slow to answer."),
+                );
+            } else {
+                muted(ui, &format!("{secs} s"));
+            }
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(
+                if theme::reduce_motion() { 500 } else { 16 },
+            ));
     }
 
     fn setup_ui(&mut self, ui: &mut egui::Ui, lang: &str) {
@@ -574,6 +723,12 @@ impl App {
             );
         });
         if before != self.work.provider {
+            // a running test or model list belongs to the old provider
+            self.cancel();
+            self.note.clear();
+            // a model name of one service means nothing to another
+            self.work.model.clear();
+            self.work.speed.clear();
             self.models.clear();
             self.key_input.clear();
             self.key_warn = None;
@@ -600,6 +755,15 @@ impl App {
                             }
                         });
                     });
+                    if self.busy && self.loading_models {
+                        // skeleton rows where the model names will be
+                        for share in [0.7, 0.5, 0.6] {
+                            let size = egui::vec2(ui.available_width() * share, 12.0);
+                            let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(r, 4.0, Palette::of(ui.ctx()).hover);
+                        }
+                    }
                     if self.work.provider == "chatgpt" {
                         egui::ComboBox::from_label("Speed")
                             .selected_text(match self.work.speed.as_str() {
@@ -680,11 +844,17 @@ impl App {
         let Some(cfg) = self.provider_cfg() else {
             return;
         };
+        self.note = "Loading the model list...".into();
+        // a key that is typed but not saved yet works here too
+        let typed = Some(self.key_input.trim().to_string())
+            .filter(|k| !k.is_empty() && self.key_warn.is_none());
         self.spawn(async move {
             let r = async {
-                let list = ProviderRegistry::list_models(&cfg)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let list = match typed {
+                    Some(k) => ProviderRegistry::list_models_with_key(&cfg, Some(k)).await,
+                    None => ProviderRegistry::list_models(&cfg).await,
+                }
+                .map_err(|e| e.to_string())?;
                 let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
                 let picked =
                     ProviderRegistry::resolve_from(&cfg, list).map_err(|e| e.to_string())?;
@@ -692,6 +862,7 @@ impl App {
             };
             Ev::Models(r.await)
         });
+        self.loading_models = true;
     }
 
     fn key_rows(&mut self, ui: &mut egui::Ui, lang: &str, id: Option<ProviderId>) {
@@ -715,6 +886,11 @@ impl App {
                     self.key_warn = id
                         .and_then(|i| glint_ai::check_key(i, &self.key_input))
                         .map(|w| w.message);
+                }
+                // shows that a paste arrived, since the box only shows dots
+                let count = self.key_input.chars().count();
+                if count > 0 {
+                    crate::theme::muted(ui, &format!("{count} characters"));
                 }
                 if let Some(w) = &self.key_warn {
                     ui.colored_label(Palette::of(ui.ctx()).accent_text, w);
@@ -768,7 +944,7 @@ impl App {
     }
 
     fn chatgpt_ui(&mut self, ui: &mut egui::Ui, lang: &str) {
-        let found = glint_ai::installed_codex().or_else(glint_ai::find_codex);
+        let found = self.codex.clone();
         card(ui, |ui| {
             stack(
                 ui,
@@ -792,6 +968,7 @@ impl App {
                             )
                             .clicked()
                             {
+                                self.note = "Starting sign-in...".into();
                                 let tx = self.tx.clone();
                                 self.spawn(async move {
                                     let run = async {
@@ -844,7 +1021,8 @@ impl App {
             ui.horizontal(|ui| {
                 if button(ui, Icon::Download, "Download and install", Kind::Primary).clicked() {
                     self.confirm_codex = false;
-                    let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
+                    self.note = "Downloading Codex...".into();
+let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                     self.spawn(async move {
                         let r = glint_ai::install_codex(move |d, t| {
                             done.store(d, Ordering::Relaxed);
@@ -867,7 +1045,7 @@ impl App {
             row(
                 ui,
                 t(lang, "settings.hybrid"),
-                "The local model takes single clicks. It failed the escalation test: docs/bench.md.",
+                "The local model picks single clicks before the cloud is asked. It failed the escalation test: docs/bench.md.",
                 |ui| {
                     toggle(ui, &mut hybrid, t(lang, "settings.hybrid"));
                 },
@@ -879,7 +1057,7 @@ impl App {
             row(
                 ui,
                 t(lang, "settings.local_loop"),
-                "For a model on this PC or network. Every click and key then needs your approval.",
+                "For a model on this PC or network. Off: a small step by step loop, clicks run, typing and Enter ask. On: the full loop, which asks before every click and key.",
                 |ui| {
                     toggle(
                         ui,
@@ -1372,6 +1550,25 @@ mod tests {
         assert!(validate(&c).is_ok());
         c.language = "fr".into();
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn same_key_written_two_ways_and_tray_changes() {
+        let c = Config {
+            dictate_hotkey: "Control + Space".into(),
+            ..Default::default()
+        };
+        assert!(validate(&c).is_err());
+        // turned off from the tray while the window shows the old value
+        let mut work = Config {
+            autonomous: true,
+            ..Default::default()
+        };
+        keep_tray_change(&mut work, (true, false), &Config::default());
+        assert!(!work.autonomous);
+        work.autonomous = true;
+        keep_tray_change(&mut work, (false, false), &Config::default());
+        assert!(work.autonomous);
     }
 
     #[test]

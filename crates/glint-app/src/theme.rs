@@ -363,6 +363,30 @@ pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
     v
 }
 
+/// A thin bar in `rect`. `done` is a known share; None sweeps, or rests with reduced motion.
+pub fn progress_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    done: Option<f32>,
+    time: f64,
+    p: &Palette,
+) {
+    painter.rect_filled(rect, 2.0, p.line);
+    let (from, to) = match done {
+        Some(f) => (0.0, f.clamp(0.0, 1.0)),
+        None if reduce_motion() => (0.35, 0.65),
+        None => {
+            let t = (time / 1.4).fract() as f32 * 1.3 - 0.3;
+            (t.max(0.0), (t + 0.3).min(1.0))
+        }
+    };
+    let part = Rect::from_min_max(
+        Pos2::new(rect.left() + rect.width() * from, rect.top()),
+        Pos2::new(rect.left() + rect.width() * to, rect.bottom()),
+    );
+    painter.rect_filled(part, 2.0, p.accent);
+}
+
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 36.0), Sense::hover());
     let track = Rect::from_center_size(rect.center(), Vec2::new(40.0, 22.0));

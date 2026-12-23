@@ -149,6 +149,17 @@ pub(crate) fn build_body(model: &str, req: &ChatRequest, extra: &Value) -> Value
             })
             .collect();
     }
+    if let Some(schema) = &req.schema {
+        // llama-server and Ollama both read this.
+        body["response_format"] =
+            json!({"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}});
+        body["max_tokens"] = json!(512);
+        // A thinking model would spend the reply before the JSON starts.
+        if model.to_lowercase().contains("qwen3") {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            body["reasoning_effort"] = json!("none");
+        }
+    }
     if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
@@ -407,6 +418,7 @@ mod tests {
                 description: "d".into(),
                 parameters: json!({"type": "object"}),
             }],
+            schema: None,
         };
         let b = build_body("m", &req, &json!({"thinking": {"type": "disabled"}}));
         assert_eq!(b["model"], "m");

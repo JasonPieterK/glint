@@ -1,0 +1,1 @@
+mock-local-core: 19/20 passed, 0 wrong actions, 42 model calls, 3529 est. input tokens, 33543 request bytes, 208.3 ms per step

@@ -7,7 +7,8 @@ use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use desktop_win::WinDesktop;
 use glint_ai::{
-    LazyProvider, Provider, ProviderConfig, ProviderId, ProviderRegistry, resolve_key, save_key,
+    CompatParams, LazyProvider, OpenAiCompat, Provider, ProviderConfig, ProviderId,
+    ProviderRegistry, resolve_key, save_key,
 };
 use glint_core::agent::{Agent, AgentConfig, Status};
 use glint_core::config::{AskBefore, Config};
@@ -83,14 +84,23 @@ enum Cmd {
     },
     /// Run the benchmark. Never sends input. Writes CSV and a summary.
     Bench {
-        /// Use llama-server and the Qwen model instead of the mock. Reads the real screen.
-        #[arg(long, value_parser = ["local"])]
+        /// Use llama-server and the Qwen model instead of the mock. `local` reads the real screen,
+        /// `local-fake` runs the fake desktop.
+        #[arg(long, value_parser = ["local", "local-fake"])]
         provider: Option<String>,
         #[arg(long, default_value = "bench/results")]
         out: PathBuf,
         /// Folder with llama-server.exe and the model files.
         #[arg(long, default_value = "vendor/llama")]
         llama_dir: PathBuf,
+        /// With `local-fake`: use a server already running on this computer, not llama-server.
+        #[arg(long, requires = "model")]
+        url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Give the model at `--url` the full agent loop with screenshots.
+        #[arg(long, requires = "url")]
+        full: bool,
     },
     /// Saved workflows.
     Workflow {
@@ -484,9 +494,39 @@ fn update_cmd(json: bool, install: bool) -> Res {
     Ok(0)
 }
 
-fn bench_cmd(json: bool, provider: Option<String>, out: PathBuf, llama_dir: PathBuf) -> Res {
+fn bench_cmd(
+    json: bool,
+    provider: Option<String>,
+    out: PathBuf,
+    llama_dir: PathBuf,
+    server: Option<(String, String)>,
+    full: bool,
+) -> Res {
+    let fake = provider.as_deref() == Some("local-fake");
     let rt = runtime()?;
     let (text, value) = rt.block_on(async {
+        if let Some((url, model)) = server {
+            if !fake || !glint_ai::is_local_url(&url) {
+                return Err("--url needs local-fake and an address on this computer.".into());
+            }
+            let p = OpenAiCompat::new(CompatParams {
+                id: if full {
+                    ProviderId::Custom
+                } else {
+                    ProviderId::Local
+                },
+                label: "The local server".into(),
+                base_url: url,
+                api_version: None,
+                model,
+                key: None,
+                auth_header: None,
+                extra_headers: vec![],
+                extra_body: json!({ "temperature": 0, "reasoning_effort": "none" }),
+            })
+            .map_err(|e| e.to_string())?;
+            return bench::run(Some(&p), true, &out).await;
+        }
         let p = match provider {
             Some(_) => {
                 let _ = glint_win::window::set_dpi_aware();
@@ -506,7 +546,7 @@ fn bench_cmd(json: bool, provider: Option<String>, out: PathBuf, llama_dir: Path
             }
             None => None,
         };
-        bench::run(p.as_deref(), &out).await
+        bench::run(p.as_deref(), fake, &out).await
         // `p` drops here, inside the runtime, which stops llama-server.
     })?;
     emit(json, value, text);
@@ -659,7 +699,10 @@ fn main() -> std::process::ExitCode {
             provider,
             out,
             llama_dir,
-        } => bench_cmd(json, provider, out, llama_dir),
+            url,
+            model,
+            full,
+        } => bench_cmd(json, provider, out, llama_dir, url.zip(model), full),
         Cmd::Workflow { action } => workflow(json, action),
         Cmd::Config { action } => config_cmd(json, action),
     };

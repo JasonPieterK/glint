@@ -39,7 +39,10 @@ pub fn parse_hotkey(text: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             _ => return None,
         }
     }
-    key.map(|k| (mods, k))
+    // a plain or Shift key taken system wide would stop the user typing it
+    let typing = mods.0 & !MOD_SHIFT.0 == 0;
+    key.filter(|k| !typing || (VK_F1.0 as u32..=VK_F12.0 as u32).contains(k))
+        .map(|k| (mods, k))
 }
 
 /// Register the hotkey (for example "Ctrl+Space"). Fails if another app owns it.
@@ -109,5 +112,7 @@ mod tests {
         assert_eq!(parse_hotkey("Win+F9").unwrap().1, VK_F9.0 as u32);
         assert!(parse_hotkey("Ctrl+").is_none());
         assert!(parse_hotkey("Ctrl+F13").is_none());
+        assert!(parse_hotkey("a").is_none() && parse_hotkey("shift+space").is_none());
+        assert!(parse_hotkey("F8").is_some());
     }
 }

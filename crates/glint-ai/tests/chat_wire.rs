@@ -16,6 +16,7 @@ fn req_with_tool() -> ChatRequest {
             description: "d".into(),
             parameters: json!({"type": "object"}),
         }],
+        schema: None,
     }
 }
 
@@ -89,6 +90,7 @@ async fn chat_completions_truncated_stream_is_an_error() {
         p.chat(ChatRequest {
             messages: vec![Message::user("x")],
             tools: vec![],
+            schema: None,
         })
         .await
         .unwrap(),

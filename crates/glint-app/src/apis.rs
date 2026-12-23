@@ -8,6 +8,8 @@ pub trait OverlayApi: Send + Sync {
     fn circle(&self, r: Rect);
     fn highlight(&self, r: Rect);
     fn cursor_to(&self, x: i32, y: i32);
+    /// Short ring on the spot that is about to be clicked.
+    fn tap(&self, x: i32, y: i32);
     fn clear(&self);
     fn record_screen(&self, start: bool) -> Result<(), String>;
 }

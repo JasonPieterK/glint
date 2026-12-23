@@ -26,7 +26,7 @@ pub fn ease_out(t: f32) -> f32 {
 
 /// Seconds for a glide of `dist` pixels. `speed` runs 0.5 to 3.
 pub fn glide_secs(dist: f32, speed: f32) -> f32 {
-    ((0.16 + dist / 2400.0) / speed.clamp(0.5, 3.0)).clamp(0.06, 1.4)
+    ((0.16 + dist / 2400.0) / speed.clamp(0.5, 3.0)).clamp(0.06, 0.28)
 }
 
 /// Opacity 1 while `held`, then 0 over `FADE_MS`.
@@ -65,6 +65,7 @@ enum Msg {
     Circle(Rect),
     Cursor(i32, i32),
     Highlight(Rect),
+    Tap(i32, i32),
     Clear,
 }
 
@@ -74,7 +75,6 @@ pub struct Overlay {
     speed: Arc<AtomicU32>,
     /// Set by the app, used to wake it when a message arrives.
     ctx: egui::Context,
-    area: Rect,
     state: Arc<Mutex<OverlayApp>>,
     rec: Mutex<Option<Recording>>,
 }
@@ -89,7 +89,6 @@ impl Overlay {
             tx,
             speed,
             ctx: ctx.clone(),
-            area,
             state,
             rec: Mutex::new(None),
         }
@@ -102,19 +101,22 @@ impl Overlay {
 
     /// Call once per app pass: the overlay window exists only while there is something to draw.
     pub fn frame(&self, ctx: &egui::Context) {
-        let busy = {
+        let (busy, a) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // monitors can change while the app runs: measure again before a new drawing
+            if !s.busy() {
+                s.area = virtual_screen();
+            }
             s.pump(Instant::now());
             if !s.busy() {
                 s.frames = 0;
             }
-            s.busy()
+            (s.busy(), s.area)
         };
         if !busy {
             return;
         }
         let ppp = ctx.pixels_per_point();
-        let a = self.area;
         let viewport = egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_decorations(false)
@@ -166,6 +168,9 @@ impl OverlayApi for Overlay {
     }
     fn cursor_to(&self, x: i32, y: i32) {
         self.send(Msg::Cursor(x, y));
+    }
+    fn tap(&self, x: i32, y: i32) {
+        self.send(Msg::Tap(x, y));
     }
     fn clear(&self) {
         self.send(Msg::Clear);
@@ -244,6 +249,7 @@ struct OverlayApp {
     badges: Vec<Badge>,
     circles: Vec<Timed<Rect>>,
     lights: Vec<Timed<Rect>>,
+    taps: Vec<Timed<Pos2>>,
     pal: Palette,
 }
 
@@ -261,6 +267,7 @@ impl OverlayApp {
             badges: Vec::new(),
             circles: Vec::new(),
             lights: Vec::new(),
+            taps: Vec::new(),
             pal: Palette::DARK,
         }
     }
@@ -284,8 +291,13 @@ impl OverlayApp {
 
     fn glide_to(&mut self, to: Pos2, now: Instant) {
         let speed = f32::from_bits(self.speed.load(Ordering::Relaxed)).clamp(0.5, 3.0);
-        let from = self.cursor_pos(now).unwrap_or(to);
-        let secs = glide_secs((to - from).length(), speed);
+        // a new pointer starts a little off the target, so it is seen to arrive
+        let from = self.cursor_pos(now).unwrap_or(to + Vec2::splat(48.0));
+        let secs = if crate::sys::animations_on() {
+            glide_secs((to - from).length(), speed)
+        } else {
+            0.001
+        };
         self.cursor = Some(Glide {
             from,
             to,
@@ -314,18 +326,24 @@ impl OverlayApp {
                     self.glide_to(p, now);
                 }
                 Msg::Highlight(r) => self.lights.push(Timed { at: now, v: r }),
+                Msg::Tap(x, y) => {
+                    let v = self.local(x, y);
+                    self.taps.push(Timed { at: now, v });
+                }
                 Msg::Clear => {
                     self.cursor = None;
                     self.ring = None;
                     self.badges.clear();
                     self.circles.clear();
                     self.lights.clear();
+                    self.taps.clear();
                 }
             }
         }
         let ms = |t: Instant| now.duration_since(t).as_secs_f32() * 1000.0;
         self.circles.retain(|c| ms(c.at) < CIRCLE_HOLD_MS + FADE_MS);
         self.lights.retain(|c| ms(c.at) < 900.0);
+        self.taps.retain(|c| ms(c.at) < 450.0);
         if self
             .ring
             .as_ref()
@@ -344,6 +362,7 @@ impl OverlayApp {
             || !self.badges.is_empty()
             || !self.circles.is_empty()
             || !self.lights.is_empty()
+            || !self.taps.is_empty()
     }
 
     /// First frames: keep the window click-through, hidden from capture and over every screen.
@@ -417,6 +436,20 @@ impl OverlayApp {
                 Stroke::new(2.0 * dpi, with_alpha(accent, a)),
                 egui::StrokeKind::Outside,
             );
+        }
+
+        for t in &self.taps {
+            let e = ms(t.at);
+            let a = (1.0 - (e - 250.0) / 200.0).clamp(0.0, 1.0);
+            // closes in on the target, or stays still with reduced motion
+            let grow = if crate::sys::animations_on() {
+                10.0 * (1.0 - ease_out(e / 200.0))
+            } else {
+                0.0
+            };
+            let c = t.v / self.ppp;
+            p.circle_stroke(c, 16.0 + grow, Stroke::new(5.0, with_alpha(dark, 0.5 * a)));
+            p.circle_stroke(c, 16.0 + grow, Stroke::new(3.0, with_alpha(accent, a)));
         }
 
         for c in &self.circles {
@@ -578,6 +611,7 @@ mod tests {
         assert!(fast < slow);
         assert_eq!(glide_secs(1000.0, 99.0), glide_secs(1000.0, 3.0));
         assert!(glide_secs(0.0, 3.0) >= 0.06);
+        assert!(glide_secs(9000.0, 0.5) < 0.3);
     }
 
     #[test]

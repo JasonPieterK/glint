@@ -1,0 +1,1 @@
+mock-core: 20/20 passed, 0 wrong actions, 48 model calls, 90669 est. input tokens, 10579303 request bytes, 188.3 ms per step

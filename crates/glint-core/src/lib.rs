@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod i18n;
 pub mod router;
 pub mod safety;
+mod small;
 pub mod tools;
 pub mod workflows;
 

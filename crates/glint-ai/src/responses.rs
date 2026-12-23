@@ -325,6 +325,7 @@ mod tests {
                 description: "d".into(),
                 parameters: json!({"type": "object"}),
             }],
+            schema: None,
         };
         let b = build_body("m", &req, &json!({"reasoning": {"effort": "low"}}));
         assert_eq!(b["instructions"], "s");

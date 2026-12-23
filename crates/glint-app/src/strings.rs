@@ -9,6 +9,7 @@ const EN: Table = &[
     ("auto", "Autonomous"),
     ("save_wf", "Save as workflow"),
     ("new_task", "New task"),
+    ("skip_setup", "Skip setup"),
     ("open_settings", "Open Settings"),
     (
         "add_key",
@@ -57,6 +58,7 @@ const KO: Table = &[
     ("auto", "자동 실행"),
     ("save_wf", "워크플로로 저장"),
     ("new_task", "새 작업"),
+    ("skip_setup", "설정 건너뛰기"),
     ("open_settings", "설정 열기"),
     (
         "add_key",
@@ -75,6 +77,7 @@ const ZH_HANS: Table = &[
     ("auto", "自主模式"),
     ("save_wf", "保存为工作流"),
     ("new_task", "新任务"),
+    ("skip_setup", "跳过设置"),
     ("open_settings", "打开设置"),
     (
         "add_key",
@@ -93,6 +96,7 @@ const ZH_HANT: Table = &[
     ("auto", "自主模式"),
     ("save_wf", "儲存為工作流程"),
     ("new_task", "新任務"),
+    ("skip_setup", "略過設定"),
     ("open_settings", "開啟設定"),
     (
         "add_key",
@@ -135,9 +139,53 @@ pub fn sf(lang: &str, key: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
+/// An action line from the agent ("click Send") in words ("Clicking Send").
+/// None for a status that is not an action, such as "Thinking".
+pub fn step_words(line: &str) -> Option<String> {
+    let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim();
+    let words = match verb {
+        "click" if rest.parse::<u32>().is_ok() => format!("Clicking item {rest}"),
+        "click" => format!("Clicking {rest}"),
+        "double_click" | "doubleclick" => "Double-clicking".into(),
+        "right_click" | "rightclick" => "Right-clicking".into(),
+        "type" => "Typing text".into(),
+        "press" => format!("Pressing {rest}"),
+        "scroll" => format!(
+            "Scrolling {}",
+            rest.trim_end_matches(|c: char| c.is_ascii_digit())
+        ),
+        "open" => match rest.strip_prefix("browser ") {
+            Some(url) => format!("Opening {url}"),
+            None => format!("Opening {rest}"),
+        },
+        "wait" => "Waiting".into(),
+        "expect" => "Checking the selection".into(),
+        "point" => "Pointing".into(),
+        _ => return None,
+    };
+    let words = words.trim_end();
+    Some(match words.char_indices().nth(48) {
+        Some((i, _)) => format!("{}...", &words[..i]),
+        None => words.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_in_words() {
+        let w = |l| step_words(l).unwrap_or_default();
+        assert_eq!(w("click Send"), "Clicking Send");
+        assert_eq!(w("click 4"), "Clicking item 4");
+        assert_eq!(w("open Chrome"), "Opening Chrome");
+        assert_eq!(w("scroll down 3"), "Scrolling down");
+        assert_eq!(w("type secret words"), "Typing text");
+        assert!(w(&format!("click {}", "é".repeat(80))).ends_with("..."));
+        assert_eq!(step_words("Thinking"), None);
+    }
 
     #[test]
     fn fallbacks() {

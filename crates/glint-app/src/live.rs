@@ -404,7 +404,11 @@ async fn run(
     let speaker = open_speaker().ok();
     let mut retried = false;
     'session: loop {
-        let mut s = connect(id, &key, &extra, speaker.is_some()).await?;
+        // Stop must also end a connection that is slow to open
+        let mut s = tokio::select! {
+            s = connect(id, &key, &extra, speaker.is_some()) => s?,
+            _ = stopped(&kill, inner.hooks.as_ref()) => return Ok(()),
+        };
         let _ = inner.notes.send(LiveNote::Started);
         let started = std::time::Instant::now();
         let mut up = Resampler::new(16_000, s.input_rate);
@@ -521,6 +525,12 @@ async fn run(
     }
 }
 
+async fn stopped(kill: &AtomicBool, hooks: &dyn UiHooks) {
+    while !kill.load(Ordering::SeqCst) && !hooks.stop().is_set() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Run one tool call like the text agent does: typing pause, risk check, approval, then exec.
 async fn tool(
     inner: &Inner,
@@ -544,9 +554,9 @@ async fn tool(
         Err(e) => return (format!("Error: {e}"), None),
     };
     // read first: the lock must not be held across the await
-    let (skip, autonomous) = {
+    let (skip, autonomous, lang) = {
         let c = crate::winhost::lock(&inner.cfg);
-        (c.skip_delete_confirm, c.autonomous)
+        (c.skip_delete_confirm, c.autonomous, c.language.clone())
     };
     match run_gated(
         &cmd,
@@ -554,7 +564,7 @@ async fn tool(
         inner.hooks.as_ref(),
         ask,
         display,
-        "en",
+        &lang,
         skip,
         autonomous,
     )
@@ -577,6 +587,10 @@ pub async fn run_gated(
     skip_delete_confirm: bool,
     autonomous: bool,
 ) -> Result<Observed, String> {
+    hooks.status(&cmd.to_line().unwrap_or_else(|| {
+        let debug = format!("{cmd:?}").to_lowercase();
+        debug.split(['(', ' ']).next().unwrap_or_default().into()
+    }));
     let controls = d.controls().unwrap_or_default();
     if cmd.is_input() {
         let mut waited = 0;
