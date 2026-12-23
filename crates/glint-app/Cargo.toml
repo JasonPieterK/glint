@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 eframe.workspace = true
+# eframe leaves the system clipboard out without this, so paste does nothing.
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
 glint-core.workspace = true
 glint-win = { path = "../glint-win" }
 glint-audio = { path = "../glint-audio" }
