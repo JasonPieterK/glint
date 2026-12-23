@@ -47,98 +47,98 @@ fn info(id: &str, audio: bool, vision: bool) -> ModelInfo {
     }
 }
 
-/// Read an OpenAI-style `{data: [...]}` catalog or a Gemini `{models: [...]}` one. Filters follow the original app.
+/// Name parts that mark a model which cannot hold a chat about a screen.
+const NOT_CHAT_OPENAI: &[&str] = &[
+    "transcribe",
+    "realtime",
+    "image",
+    "dall-e",
+    "tts",
+    "whisper",
+    "embedding",
+    "moderation",
+];
+/// A custom server names its models freely, so match shorter and case-blind.
+const NOT_CHAT_CUSTOM: &[&str] = &[
+    "embed",
+    "rerank",
+    "guard",
+    "moderation",
+    "tts",
+    "speech",
+    "whisper",
+    "dall-e",
+];
+
+fn list_at<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    v.get(key).and_then(Value::as_array).into_iter().flatten()
+}
+
+fn gemini_entry(m: &Value) -> Option<ModelInfo> {
+    let full = m.get("name")?.as_str()?;
+    let name = full.trim_start_matches("models/");
+    let chats = has(m.get("supportedGenerationMethods"), "generateContent");
+    (chats && valid_id(name)).then(|| info(name, false, true))
+}
+
+/// OpenRouter and TrustedRouter: needs tools and picture input.
+fn router_entry(id: &str, m: &Value, need_text_out: bool) -> Option<ModelInfo> {
+    let input = m.pointer("/architecture/input_modalities");
+    if id.ends_with(":batch") || !has(input, "image") {
+        return None;
+    }
+    if !has(m.get("supported_parameters"), "tools") {
+        return None;
+    }
+    if need_text_out && !has(m.pointer("/architecture/output_modalities"), "text") {
+        return None;
+    }
+    Some(info(id, has(input, "audio"), true))
+}
+
+/// Vercel: a language model with tools, pictures in and text out.
+fn vercel_entry(id: &str, m: &Value) -> Option<ModelInfo> {
+    let input = m.pointer("/modalities/input");
+    // `supported_parameters` decides when present, else the tags do.
+    let tools = match m.get("supported_parameters") {
+        Some(p) => has(Some(p), "tools"),
+        None => has(m.get("tags"), "tool-use"),
+    };
+    let usable = tools
+        && !id.ends_with("batch")
+        && m.get("type").is_some_and(|t| t == "language")
+        && has(input, "image")
+        && has(m.pointer("/modalities/output"), "text");
+    usable.then(|| info(id, has(input, "audio"), true))
+}
+
+/// One entry of an OpenAI-style catalog, if the provider's model can do the job.
+fn data_entry(provider: ProviderId, m: &Value) -> Option<ModelInfo> {
+    let id = m.get("id")?.as_str().filter(|i| valid_id(i))?;
+    let plain = || info(id, false, true);
+    let free_of = |name: &str, words: &[&str]| !words.iter().any(|w| name.contains(w));
+    match provider {
+        ProviderId::Openrouter => router_entry(id, m, false),
+        ProviderId::Trustedrouter => router_entry(id, m, true),
+        ProviderId::Vercel => vercel_entry(id, m),
+        ProviderId::Deepseek => has(m.get("input_modalities"), "image").then(plain),
+        ProviderId::Openai => free_of(id, NOT_CHAT_OPENAI).then(plain),
+        ProviderId::Custom => free_of(&id.to_lowercase(), NOT_CHAT_CUSTOM).then(plain),
+        _ => Some(plain()),
+    }
+}
+
+/// Read an OpenAI-style `{data: [...]}` catalog or a Gemini `{models: [...]}` one.
+/// Audio models come first, then by id.
 pub(crate) fn parse_catalog(id: ProviderId, v: &Value) -> Vec<ModelInfo> {
-    let mut out: Vec<ModelInfo> = vec![];
-    if id == ProviderId::Gemini {
-        for m in v
-            .get("models")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let name = m
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim_start_matches("models/");
-            if has(m.get("supportedGenerationMethods"), "generateContent") && valid_id(name) {
-                out.push(info(name, false, true));
-            }
-        }
-    }
-    for m in v
-        .get("data")
-        .and_then(Value::as_array)
+    let gemini = (id == ProviderId::Gemini)
+        .then(|| list_at(v, "models").filter_map(gemini_entry))
         .into_iter()
-        .flatten()
-    {
-        let Some(mid) = m.get("id").and_then(Value::as_str).filter(|i| valid_id(i)) else {
-            continue;
-        };
-        let arch_in = m.pointer("/architecture/input_modalities");
-        let arch_out = m.pointer("/architecture/output_modalities");
-        let found = match id {
-            ProviderId::Openrouter | ProviderId::Trustedrouter => {
-                let ok = has(m.get("supported_parameters"), "tools")
-                    && has(arch_in, "image")
-                    && !mid.ends_with(":batch")
-                    && (id == ProviderId::Openrouter || has(arch_out, "text"));
-                ok.then(|| info(mid, has(arch_in, "audio"), has(arch_in, "image")))
-            }
-            ProviderId::Vercel => {
-                let tools = match m.get("supported_parameters") {
-                    Some(p) => has(Some(p), "tools"),
-                    None => has(m.get("tags"), "tool-use"),
-                };
-                let ok = m.get("type").and_then(Value::as_str) == Some("language")
-                    && has(m.pointer("/modalities/input"), "image")
-                    && has(m.pointer("/modalities/output"), "text")
-                    && tools
-                    && !mid.ends_with("batch");
-                ok.then(|| {
-                    info(
-                        mid,
-                        has(m.pointer("/modalities/input"), "audio"),
-                        has(m.pointer("/modalities/input"), "image"),
-                    )
-                })
-            }
-            ProviderId::Deepseek => {
-                has(m.get("input_modalities"), "image").then(|| info(mid, false, true))
-            }
-            ProviderId::Custom => {
-                let low = mid.to_lowercase();
-                let unlikely = [
-                    "embed",
-                    "whisper",
-                    "tts",
-                    "rerank",
-                    "moderation",
-                    "dall-e",
-                    "speech",
-                    "guard",
-                ];
-                (!unlikely.iter().any(|o| low.contains(o))).then(|| info(mid, false, true))
-            }
-            ProviderId::Openai => {
-                let other = [
-                    "embedding",
-                    "whisper",
-                    "tts",
-                    "dall-e",
-                    "moderation",
-                    "transcribe",
-                    "realtime",
-                    "image",
-                ];
-                (!other.iter().any(|o| mid.contains(o))).then(|| info(mid, false, true))
-            }
-            _ => Some(info(mid, false, true)),
-        };
-        out.extend(found);
-    }
-    out.sort_by(|a, b| b.audio.cmp(&a.audio).then_with(|| a.id.cmp(&b.id)));
+        .flatten();
+    let mut out: Vec<ModelInfo> = gemini
+        .chain(list_at(v, "data").filter_map(|m| data_entry(id, m)))
+        .collect();
+    out.sort_by(|a, b| (!a.audio, &a.id).cmp(&(!b.audio, &b.id)));
     out.dedup_by(|a, b| a.id == b.id);
     out
 }

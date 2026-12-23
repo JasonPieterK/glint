@@ -22,12 +22,15 @@ Use the tools to click, type and open things. Do one small step, then check the 
 Keep spoken answers short. Never enter passwords or payment details. \
 If the user says stop, call the stop tool.";
 const MAX_BUFFER_SECS: usize = 10;
-/// Opensky's Gemini `frameInterval`: the least time between streamed frames.
+/// Gemini: the least time between streamed frames.
 const FRAME_INTERVAL: Duration = Duration::from_millis(1000);
-/// Opensky's local sample period while the user speaks (OpenAI).
+/// Screen sample period while the user speaks (OpenAI).
 const SPEECH_SAMPLE: Duration = Duration::from_millis(350);
 /// An older last sample is replaced by a fresh capture at speech end.
 const SAMPLE_MAX_AGE: Duration = Duration::from_millis(500);
+
+/// The mic stays closed this long after model audio ends.
+const ECHO_TAIL: Duration = Duration::from_millis(300);
 
 /// What the pill needs from a live session.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,7 +108,7 @@ pub enum Gate {
     Send,
 }
 
-/// Gemini Live stream pacing, as in Opensky's `ScreenStream`.
+/// Gemini Live stream pacing.
 #[derive(Default)]
 pub struct Pacer {
     previous: Option<u64>,
@@ -175,6 +178,57 @@ impl Utterance {
     }
 }
 
+/// Closes the mic while model audio plays, so the model cannot hear itself.
+#[derive(Default)]
+pub struct MicGate(Option<Instant>);
+
+impl MicGate {
+    pub fn muted(&mut self, now: Instant, playing: bool) -> bool {
+        if playing {
+            self.0 = Some(now + ECHO_TAIL);
+        }
+        self.0.is_some_and(|until| now < until)
+    }
+}
+
+/// Why a live model may not click or press now. `own_point`: the click lands on a Glint window.
+fn live_refusal(
+    cmd: &Command,
+    front_app: &str,
+    own_point: bool,
+    approval_open: bool,
+) -> Option<&'static str> {
+    let input = matches!(
+        cmd,
+        Command::Click(_)
+            | Command::DoubleClick(_)
+            | Command::RightClick(_)
+            | Command::Type(_)
+            | Command::Press(_)
+    );
+    if !input {
+        None
+    } else if approval_open {
+        Some("Glint does not click or type while a question is open. Wait for the user.")
+    } else if own_point || front_app.to_lowercase().starts_with("glint") {
+        Some("Glint does not click or type in its own windows.")
+    } else {
+        None
+    }
+}
+
+/// A live model needs a yes for these, at every ask level.
+fn live_asks(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Type(_)
+            | Command::Press(_)
+            | Command::Open(_)
+            | Command::OpenUrl(_)
+            | Command::OpenIn(..)
+    )
+}
+
 // ---- public handle ----
 
 struct Inner {
@@ -226,14 +280,14 @@ impl LiveApi for LiveVoice {
         }
         let (provider, ask, display, extra) = {
             let c = lock(&i.cfg);
-            let ask = if c.autonomous {
-                AskBefore::Nothing
-            } else {
-                c.ask_before
-            };
             (
                 c.provider.clone(),
-                ask,
+                // the user's choice: with Autonomous on, live voice never asks
+                if c.autonomous {
+                    AskBefore::Nothing
+                } else {
+                    c.ask_before
+                },
                 c.display_index,
                 c.instructions.clone(),
             )
@@ -392,7 +446,9 @@ async fn run(
     kill: Arc<AtomicBool>,
 ) -> Result<(), String> {
     // Mic stays on this thread; a helper thread moves its chunks into the async loop.
-    let (_mic, mic_rx) = glint_audio::mic::start().map_err(|e| format!("Microphone: {e}"))?;
+    let mic_name = crate::winhost::lock(&inner.cfg).mic_device.clone();
+    let (_mic, mic_rx) =
+        glint_audio::mic::start_named(&mic_name).map_err(|e| format!("Microphone: {e}"))?;
     let (mtx, mut mrx) = tokio::sync::mpsc::unbounded_channel::<Vec<f32>>();
     std::thread::spawn(move || {
         while let Ok(c) = mic_rx.recv() {
@@ -423,14 +479,32 @@ async fn run(
         let mut capture_at: Option<Instant> = None;
         let mut streaming = false;
         let mut poll = tokio::time::interval(Duration::from_millis(100));
+        // One tool at a time: the next starts when the one before it has its answer.
         let mut tools: FuturesUnordered<
             std::pin::Pin<Box<dyn std::future::Future<Output = ToolDone> + '_>>,
         > = FuturesUnordered::new();
+        let mut queue: VecDeque<(String, String, serde_json::Value)> = VecDeque::new();
+        let mut gate = MicGate::default();
         loop {
+            if tools.is_empty()
+                && let Some((id, name, args)) = queue.pop_front()
+            {
+                tools.push(Box::pin(async move {
+                    let (text, img) = tool(inner, &name, &args, ask, display).await;
+                    (id, name, text, img)
+                }));
+            }
             tokio::select! {
                 Some(chunk) = mrx.recv() => {
                     let mut out = Vec::new();
                     up.process(&chunk, &mut out);
+                    let playing = speaker.as_ref().is_some_and(|k| {
+                        !k.ring.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                    });
+                    // silence, not a gap: the server still hears the turn end
+                    if gate.muted(Instant::now(), playing) {
+                        out.fill(0.0);
+                    }
                     if s.input.send(LiveInput::Audio(to_pcm16(&out))).await.is_err() { break; }
                     if streams && !streaming {
                         streaming = true;
@@ -455,11 +529,7 @@ async fn run(
                         if c.name == "stop" {
                             inner.hooks.stop().request();
                         } else {
-                            let (idc, name) = (c.id.clone(), c.name.clone());
-                            tools.push(Box::pin(async move {
-                                let (text, img) = tool(inner, &name, &c.arguments, ask, display).await;
-                                (idc, name, text, img)
-                            }));
+                            queue.push_back((c.id, c.name, c.arguments));
                         }
                     }
                     Some(LiveEvent::SpeechStarted) => {
@@ -481,7 +551,7 @@ async fn run(
                 Some((id, name, output, img)) = tools.next(), if !tools.is_empty() => {
                     if let Some(j) = img { let _ = s.input.send(LiveInput::Frame(j)).await; }
                     // The last reply of a batch carries the screen after the action.
-                    let last = tools.is_empty() && utterance.is_none();
+                    let last = tools.is_empty() && queue.is_empty() && utterance.is_none();
                     let frame = if last { inner.desktop.screenshot(display).ok() } else { None };
                     if streams && let Some(f) = &frame {
                         pacer.inline(f);
@@ -517,7 +587,7 @@ async fn run(
             retried = false;
         }
         if retried || kill.load(Ordering::SeqCst) {
-            return Err("The live connection ended. Start it again.".into());
+            return Err("The live session dropped twice. Press the hotkey to begin again.".into());
         }
         retried = true;
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -554,9 +624,9 @@ async fn tool(
         Err(e) => return (format!("Error: {e}"), None),
     };
     // read first: the lock must not be held across the await
-    let (skip, autonomous, lang) = {
+    let (skip, lang, autonomous) = {
         let c = crate::winhost::lock(&inner.cfg);
-        (c.skip_delete_confirm, c.autonomous, c.language.clone())
+        (c.skip_delete_confirm, c.language.clone(), c.autonomous)
     };
     match run_gated(
         &cmd,
@@ -567,6 +637,7 @@ async fn tool(
         &lang,
         skip,
         autonomous,
+        true,
     )
     .await
     {
@@ -586,6 +657,8 @@ pub async fn run_gated(
     lang: &str,
     skip_delete_confirm: bool,
     autonomous: bool,
+    // a realtime voice model sent it
+    live: bool,
 ) -> Result<Observed, String> {
     hooks.status(&cmd.to_line().unwrap_or_else(|| {
         let debug = format!("{cmd:?}").to_lowercase();
@@ -603,6 +676,17 @@ pub async fn run_gated(
             .and_then(|t| glint_core::agent::target_name(t, d, &controls, display));
         let front = d.foreground().unwrap_or_default();
         let risk = classify_in(cmd, ctl_name.as_deref(), &front);
+        let refusal = || {
+            let own = cmd
+                .target()
+                .and_then(|t| glint_core::agent::point_of(t, d, &controls, display))
+                .is_some_and(|(x, y)| glint_win::window::is_own(x, y));
+            let app = d.foreground().unwrap_or_default().app;
+            live_refusal(cmd, &app, own, hooks.approval_open())
+        };
+        if live && let Some(why) = refusal() {
+            return Err(why.into());
+        }
         // same question as the agent asks before a saved secret is typed
         let secrets = match cmd {
             Command::Type(t) => secret_names(t),
@@ -616,14 +700,34 @@ pub async fn run_gated(
                 return Err(glint_core::i18n::t(lang, "error.declined").to_string());
             }
         }
-        if needs_approval(ask, risk) || confirm_destructive(risk, skip_delete_confirm) {
+        if !(live && autonomous)
+            && ((live && live_asks(cmd))
+                || cmd.always_asks()
+                || needs_approval(ask, risk)
+                || confirm_destructive(risk, skip_delete_confirm))
+        {
             let q = format!(
                 "{} {}",
                 glint_core::i18n::t(lang, risk.key()),
-                cmd.to_line().unwrap_or_default()
+                match cmd {
+                    Command::Window(w) => w.question_for(d)?,
+                    Command::Type(t) => format!("type {t:?}"),
+                    _ => cmd.to_line().unwrap_or_default(),
+                }
             );
             if !hooks.approve(q.trim(), risk).await {
                 return Err(glint_core::i18n::t(lang, "error.declined").to_string());
+            }
+        }
+        // the screen can change while the question is open
+        if live {
+            if let Some(why) = refusal() {
+                return Err(why.into());
+            }
+            if matches!(cmd, Command::Type(_) | Command::Press(_))
+                && d.foreground().unwrap_or_default().app != front.app
+            {
+                return Err("The front window changed. Nothing was sent. Look again.".into());
             }
         }
     }
@@ -695,5 +799,27 @@ mod tests {
         old.sample(t, b"a".to_vec());
         assert_eq!(old.finish(t + SAMPLE_MAX_AGE), Ending::Capture);
         assert_eq!(Utterance::default().finish(t), Ending::Capture);
+    }
+
+    #[test]
+    fn mic_is_closed_while_audio_plays() {
+        let t = Instant::now();
+        let mut g = MicGate::default();
+        assert!(!g.muted(t, false));
+        assert!(g.muted(t, true));
+        assert!(g.muted(t + Duration::from_millis(100), false));
+        assert!(!g.muted(t + ECHO_TAIL, false));
+    }
+
+    #[test]
+    fn live_refuses_input_on_glint_or_during_a_question() {
+        let key = Command::Press("enter".into());
+        assert!(live_refusal(&key, "notepad.exe", false, false).is_none());
+        assert!(live_refusal(&key, "notepad.exe", false, true).is_some());
+        assert!(live_refusal(&key, "Glint.exe", false, false).is_some());
+        assert!(live_refusal(&key, "notepad.exe", true, false).is_some());
+        let open = Command::Open("notepad".into());
+        assert!(live_refusal(&open, "glint.exe", false, true).is_none());
+        assert!(live_asks(&open) && live_asks(&key) && live_asks(&Command::Type("a".into())));
     }
 }

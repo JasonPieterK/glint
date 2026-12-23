@@ -676,6 +676,44 @@ pub fn stack(ui: &mut Ui, title: &str, help: &str, control: impl FnOnce(&mut Ui)
     control(ui);
 }
 
+/// `ctrl+alt+space` as the labels on the keys.
+pub fn key_names(hotkey: &str) -> Vec<String> {
+    hotkey
+        .split('+')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| {
+            let mut c = k.chars();
+            c.next().map_or_else(String::new, |f| {
+                f.to_uppercase().collect::<String>() + &c.as_str().to_ascii_lowercase()
+            })
+        })
+        .collect()
+}
+
+pub const KEYCAP_H: f32 = 24.0;
+
+/// Draws one badge per key from `at` (top left). Gives the width used.
+pub fn keycaps_at(painter: &egui::Painter, at: Pos2, hotkey: &str, p: &Palette) -> f32 {
+    let mut x = 0.0;
+    for name in key_names(hotkey) {
+        let text = painter.layout_no_wrap(name, semibold(12.0), p.text);
+        let w = (text.size().x + 14.0).max(KEYCAP_H);
+        let cap = Rect::from_min_size(at + Vec2::new(x, 0.0), Vec2::new(w, KEYCAP_H));
+        painter.rect_filled(cap, 4.0, p.hover);
+        painter.rect_stroke(cap, 4.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        // the thick lower edge makes it read as a key
+        painter.hline(
+            cap.x_range().shrink(3.0),
+            cap.bottom() - 1.0,
+            Stroke::new(2.0, p.off),
+        );
+        painter.galley(cap.center() - text.size() / 2.0, text, p.text);
+        x += w + 4.0;
+    }
+    (x - 4.0f32).max(0.0)
+}
+
 pub fn muted(ui: &mut Ui, text: &str) {
     let c = Palette::of(ui.ctx()).muted;
     ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(c)).wrap());

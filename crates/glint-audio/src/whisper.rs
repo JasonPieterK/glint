@@ -18,6 +18,14 @@ pub struct WhisperCfg {
     pub gpu: Option<(PathBuf, PathBuf)>,
     /// Speech language: `auto` or a Whisper code such as `en` or `id`.
     pub language: String,
+    /// With `auto`: the languages the user speaks, the first one wins a doubt.
+    pub preferred: Vec<String>,
+    /// Words to expect, such as app names.
+    pub prompt: String,
+    /// Microphone name. Empty: the Windows default.
+    pub mic: String,
+    /// Where to keep the audio of the last spoken line. None keeps nothing.
+    pub save: Option<PathBuf>,
 }
 
 type Key = (PathBuf, PathBuf, Option<(PathBuf, PathBuf)>);
@@ -44,14 +52,14 @@ pub fn shared(cfg: &WhisperCfg) -> Result<Arc<WhisperServer>> {
         None => WhisperServer::start(&cfg.exe, &cfg.model)?,
     };
     // The first inference on a GPU is slow. Spend it on silence.
-    let _ = server.transcribe(crate::wav_from_f32(&[0.0; 16_000]), "en", true);
+    let _ = server.infer(crate::wav_from_f32(&[0.0; 16_000]), "en", "");
     let server = Arc::new(server);
     *warm = Some((key, server.clone()));
     Ok(server)
 }
 
 /// Stock phrases that Whisper invents from silence.
-const HALLUCINATIONS: [&str; 10] = [
+const HALLUCINATIONS: [&str; 18] = [
     "you",
     "bye",
     "thank you",
@@ -62,10 +70,69 @@ const HALLUCINATIONS: [&str; 10] = [
     "subtitles by the amara org community",
     "terima kasih",
     "terima kasih sudah menonton",
+    "terima kasih telah menonton",
+    "sampai jumpa di video selanjutnya",
+    "thanks",
+    "so",
+    "um",
+    "uh",
+    "hmm",
+    "oh",
 ];
 
+/// True for text that Whisper invents from silence and noise.
+pub fn is_invented(text: &str) -> bool {
+    let words = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    words.is_empty() || HALLUCINATIONS.contains(&words.as_str())
+}
+
+/// The language of the last accepted clip.
+static LAST: Mutex<String> = Mutex::new(String::new());
+
+/// With `auto`, the language to run again in when the guess is not one the user speaks.
+/// None keeps the reply.
+fn redo(json: &str, preferred: &[String], last: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let probs = v["language_probabilities"].as_object()?;
+    let p = |code: &str| probs.get(code).and_then(|p| p.as_f64()).unwrap_or(0.0);
+    let top = probs.keys().max_by(|a, b| p(a).total_cmp(&p(b)))?.as_str();
+    if preferred.is_empty() || preferred.iter().any(|c| c == top) {
+        return None;
+    }
+    // Indonesian is often heard as Malay
+    if top == "ms" && preferred.iter().any(|c| c == "id") {
+        return Some("id".into());
+    }
+    preferred
+        .iter()
+        .filter(|c| p(c) > 0.05)
+        .max_by(|a, b| p(a).total_cmp(&p(b)))
+        .or_else(|| preferred.iter().find(|c| *c == last))
+        .or_else(|| preferred.first())
+        .cloned()
+}
+
+/// The most likely language of a `verbose_json` reply.
+fn top_language(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let probs = v["language_probabilities"].as_object()?;
+    let p = |code: &str| probs[code].as_f64().unwrap_or(0.0);
+    probs.keys().max_by(|a, b| p(a).total_cmp(&p(b))).cloned()
+}
+
+/// What was heard, and the language it was read in.
+pub struct Heard {
+    pub text: String,
+    pub language: String,
+}
+
 /// The sure part of a `verbose_json` reply. `quiet` marks a clip that is mostly silence.
-fn sure_text(json: &str, quiet: bool) -> Result<String> {
+pub(crate) fn sure_text(json: &str, quiet: bool) -> Result<String> {
     let v: serde_json::Value = serde_json::from_str(json)?;
     let segments = v["segments"].as_array().ok_or("no segments in the reply")?;
     let mut out = String::new();
@@ -87,16 +154,8 @@ fn sure_text(json: &str, quiet: bool) -> Result<String> {
         if guessed || logprob < -1.0 || (no_speech > 0.6 && logprob < -0.4) {
             continue;
         }
-        if quiet {
-            let words = t
-                .to_lowercase()
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if words.is_empty() || HALLUCINATIONS.contains(&words.as_str()) {
-                continue;
-            }
+        if quiet && is_invented(t) {
+            continue;
         }
         out.push_str(text);
     }
@@ -156,7 +215,46 @@ impl WhisperServer {
     }
 
     /// Transcribe a WAV file (see [`crate::wav_from_f32`]). Unsure segments are left out.
-    pub fn transcribe(&self, wav: Vec<u8>, language: &str, quiet: bool) -> Result<String> {
+    pub fn transcribe(&self, wav: Vec<u8>, cfg: &WhisperCfg, quiet: bool) -> Result<Heard> {
+        let auto = cfg.language.is_empty() || cfg.language == "auto";
+        let language = if auto { "auto" } else { &cfg.language };
+        let mut reply = self.infer(wav.clone(), language, &cfg.prompt)?;
+        let mut used = language.to_string();
+        if auto {
+            used = top_language(&reply).unwrap_or(used);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = redo(&reply, &cfg.preferred, &last) {
+                reply = self.infer(wav, &code, &cfg.prompt)?;
+                used = code;
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reply)
+                && let Some(probs) = v["language_probabilities"].as_object()
+                && let Some(code) = cfg.preferred.iter().find(|c| {
+                    probs
+                        .get(c.as_str())
+                        .and_then(|p| p.as_f64())
+                        .is_some_and(|p| p > 0.5)
+                })
+            {
+                last.clone_from(code);
+            }
+        }
+        Ok(Heard {
+            text: sure_text(&reply, quiet)?,
+            language: used,
+        })
+    }
+
+    fn infer(&self, wav: Vec<u8>, language: &str, prompt: &str) -> Result<String> {
+        self.infer_beam(wav, language, prompt, "5")
+    }
+
+    pub(crate) fn infer_beam(
+        &self,
+        wav: Vec<u8>,
+        language: &str,
+        prompt: &str,
+        beam: &str,
+    ) -> Result<String> {
         let part = reqwest::blocking::multipart::Part::bytes(wav)
             .file_name("audio.wav")
             .mime_str("audio/wav")?;
@@ -164,6 +262,8 @@ impl WhisperServer {
             .part("file", part)
             .text("response_format", "verbose_json")
             .text("language", language.to_string())
+            .text("prompt", prompt.to_string())
+            .text("beam_size", beam.to_string())
             .text("temperature", "0");
         let res = self
             .http
@@ -171,7 +271,7 @@ impl WhisperServer {
             .multipart(form)
             .send()?
             .error_for_status()?;
-        sure_text(&res.text()?, quiet)
+        Ok(res.text()?)
     }
 }
 
@@ -207,5 +307,16 @@ mod tests {
             r#"{"segments":[{"text":" So","avg_logprob":-0.4,"words":[{"probability":0.3}]}]}"#;
         assert_eq!(sure_text(noise, false).unwrap(), "");
         assert!(sure_text("{}", false).is_err());
+    }
+
+    #[test]
+    fn a_wrong_language_guess_is_run_again() {
+        let pref = ["en".to_string(), "id".to_string()];
+        let r = |p: &str| redo(&format!(r#"{{"language_probabilities":{p}}}"#), &pref, "id");
+        assert_eq!(r(r#"{"en":0.9}"#), None);
+        assert_eq!(r(r#"{"nl":0.5,"id":0.3}"#), Some("id".into()));
+        assert_eq!(r(r#"{"ms":0.8}"#), Some("id".into()));
+        assert_eq!(r(r#"{"cy":0.8}"#), Some("id".into()));
+        assert_eq!(redo("{}", &pref, ""), None);
     }
 }

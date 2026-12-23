@@ -186,6 +186,8 @@ fn key_vk(name: &str) -> Option<u16> {
         "down" => VK_DOWN.0,
         "volumeup" => VK_VOLUME_UP.0,
         "volumedown" => VK_VOLUME_DOWN.0,
+        "plus" => VK_OEM_PLUS.0,
+        "minus" => VK_OEM_MINUS.0,
         "volumemute" => VK_VOLUME_MUTE.0,
         "playpause" => VK_MEDIA_PLAY_PAUSE.0,
         "left" => VK_LEFT.0,

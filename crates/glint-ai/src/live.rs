@@ -238,7 +238,9 @@ pub(crate) fn openai_decode(e: &Value) -> Vec<LiveEvent> {
                             arguments,
                             extra: None,
                         }),
-                        Err(_) => LiveEvent::Error("Invalid tool arguments from OpenAI.".into()),
+                        Err(_) => LiveEvent::Error(
+                            "OpenAI sent tool arguments that Glint cannot read.".into(),
+                        ),
                     }
                 })
                 .collect();
@@ -255,19 +257,18 @@ pub(crate) fn openai_decode(e: &Value) -> Vec<LiveEvent> {
             ) {
                 vec![]
             } else {
-                vec![LiveEvent::Error("OpenAI Realtime request failed.".into())]
+                vec![LiveEvent::Error(
+                    "OpenAI Realtime returned an error.".into(),
+                )]
             }
         }
         _ => vec![],
     }
 }
 
-/// Model for an OpenAI Realtime session when the config names none, as in Opensky.
+/// Model for an OpenAI Realtime session when the config names none.
 fn realtime_override(read: impl Fn(&str) -> Option<String>) -> Option<String> {
-    ["GLINT_MODEL", "OPENSKY_MODEL"]
-        .into_iter()
-        .filter_map(read)
-        .find(|v| !v.trim().is_empty())
+    read("GLINT_MODEL").filter(|v| !v.trim().is_empty())
 }
 
 // ---- OpenRouter Realtime (Gemini Live) ----
@@ -429,7 +430,7 @@ pub(crate) fn gemini_decode(e: &Value) -> Vec<LiveEvent> {
         ));
     }
     if e.get("error").is_some() {
-        out.push(LiveEvent::Error("Gemini Live request failed.".into()));
+        out.push(LiveEvent::Error("Gemini Live returned an error.".into()));
     }
     out
 }
@@ -460,14 +461,14 @@ async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Re
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
             Err(Error::Http(match r.status().as_u16() {
-                401 | 403 => "Check your API key and access to this live model.".into(),
-                402 => "OpenRouter needs more credits.".into(),
-                429 => "Rate limit or quota reached. Try again shortly.".into(),
+                401 | 403 => "The key was refused for this live model.".into(),
+                402 => "The OpenRouter account has no credit left.".into(),
+                429 => "Too many requests or quota used up. Wait, then retry.".into(),
                 s => format!("The live connection was refused ({s})."),
             }))
         }
         Ok(Err(_)) => Err(Error::Http(
-            "The live connection failed. Check your network and try again.".into(),
+            "Glint could not open the live connection. Are you online?".into(),
         )),
         Err(_) => Err(Error::Http(
             "The live connection timed out. Try again.".into(),
@@ -500,14 +501,14 @@ async fn run(
                 };
                 for m in msgs {
                     if ws.send(Ws::text(m.to_string())).await.is_err() {
-                        let _ = tx.send(LiveEvent::Error("Disconnected. Try again.".into())).await;
+                        let _ = tx.send(LiveEvent::Error("The session closed. Start it again.".into())).await;
                         return;
                     }
                 }
             }
             frame = ws.next() => match frame {
                 Some(Ok(Ws::Close(_))) | None => {
-                    let _ = tx.send(LiveEvent::Error("Disconnected. Try again.".into())).await;
+                    let _ = tx.send(LiveEvent::Error("The session closed. Start it again.".into())).await;
                     return;
                 }
                 Some(Err(_)) => {
@@ -601,7 +602,7 @@ async fn wait_for(ws: &mut Socket, want: impl Fn(&Value) -> bool) -> bool {
 pub async fn connect_router_live(cfg: &LiveConfig) -> Result<LiveSession> {
     if cfg.api_key.is_empty() {
         return Err(Error::Config(
-            "Add an OpenRouter API key in Settings.".into(),
+            "OpenRouter has no key yet. Save one in Settings.".into(),
         ));
     }
     let mut ws = open(router_url(cfg)?, Some(&cfg.api_key), Some("Glint")).await?;
@@ -672,10 +673,8 @@ mod tests {
 
     #[test]
     fn model_override_order() {
-        let both = |k: &str| Some(format!("{k}-m"));
-        assert_eq!(realtime_override(both).as_deref(), Some("GLINT_MODEL-m"));
-        let opensky = |k: &str| (k == "OPENSKY_MODEL").then(|| "o".to_string());
-        assert_eq!(realtime_override(opensky).as_deref(), Some("o"));
+        let named = |k: &str| Some(format!("{k}-m"));
+        assert_eq!(realtime_override(named).as_deref(), Some("GLINT_MODEL-m"));
         assert_eq!(realtime_override(|_| Some(" ".into())), None);
     }
 

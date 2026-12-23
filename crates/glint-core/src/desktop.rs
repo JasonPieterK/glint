@@ -91,6 +91,9 @@ impl Dir {
     }
 }
 
+/// The error of a desktop that has no instant system commands.
+pub const NO_SYSTEM: &str = "This desktop cannot run system commands.";
+
 pub trait Desktop: Send + Sync {
     /// Monitor bounds in virtual-screen pixels. Every x,y in this trait uses the same space.
     fn screen_rect(&self, monitor: usize) -> DResult<Rect>;
@@ -103,6 +106,32 @@ pub trait Desktop: Send + Sync {
     /// JPEG of a part of the screen.
     fn crop(&self, rect: Rect) -> DResult<Vec<u8>>;
     fn foreground(&self) -> DResult<WindowInfo>;
+    /// False for a greyed out control.
+    fn enabled(&self, _id: &str) -> bool {
+        true
+    }
+    /// Current value of a control. Used only here to check an action. Never sent to a model.
+    fn value(&self, _id: &str) -> Option<String> {
+        None
+    }
+    /// A fingerprint of the pixels in a rectangle, to see whether an action changed them.
+    fn pixels(&self, _rect: Rect) -> Option<u64> {
+        None
+    }
+    /// Main color of a rectangle, as red, green, blue.
+    fn color(&self, _rect: Rect) -> Option<(u8, u8, u8)> {
+        None
+    }
+    /// Where `text` is written in the front window (OCR), for programs that expose no controls.
+    fn find_text(&self, _text: &str) -> Vec<Rect> {
+        Vec::new()
+    }
+    /// Title and program of every open window.
+    fn window_titles(&self) -> Vec<String> {
+        self.foreground()
+            .map(|w| vec![format!("{} {}", w.title, w.app)])
+            .unwrap_or_default()
+    }
     /// Controls of the front window. The badge number of a control is its index plus one.
     fn controls(&self) -> DResult<Vec<Control>>;
     /// Invoke a control without moving the mouse. Err means "use a mouse click instead".
@@ -118,12 +147,28 @@ pub trait Desktop: Send + Sync {
     fn scroll(&self, dir: Dir, amount: i32) -> DResult<()>;
     fn open_app(&self, name: &str) -> DResult<()>;
     fn open_url(&self, url: &str) -> DResult<()>;
+    /// An address in the named browser. A fake desktop has only one.
+    fn open_url_in(&self, _browser: &str, url: &str) -> DResult<()> {
+        self.open_url(url)
+    }
+    /// The window list, for window commands.
+    fn winsys(&self) -> Option<&dyn crate::cmd_window::WinSys> {
+        None
+    }
+    /// Run one PowerShell line without elevation. Gives its output.
+    fn powershell(&self, _line: &str) -> DResult<String> {
+        Err("System commands are not available here.".into())
+    }
     /// True when `name` is the full name of an installed app.
     fn is_app(&self, _name: &str) -> bool {
         false
     }
     /// True when the user pressed a key in the last `ms` milliseconds. Mouse moves do not count.
     fn user_active_since(&self, ms: u64) -> bool;
+    /// Run an instant system command. Only a real desktop does it.
+    fn system(&self, _cmd: &crate::cmd_system::SysCmd) -> DResult<String> {
+        Err(NO_SYSTEM.into())
+    }
     fn show_badges(&self, badges: Vec<Badge>) -> DResult<()>;
     fn hide_badges(&self);
     /// Move the overlay pointer to a point and show a label.
@@ -141,6 +186,9 @@ pub(crate) mod mock {
     pub struct MockDesktop {
         pub log: Mutex<Vec<String>>,
         pub controls: Vec<Control>,
+        /// The screen reacts to every action, so a verified click passes.
+        pub reacts: bool,
+        pub looks: std::sync::atomic::AtomicU64,
     }
 
     impl MockDesktop {
@@ -153,6 +201,12 @@ pub(crate) mod mock {
     }
 
     impl Desktop for MockDesktop {
+        fn pixels(&self, _: Rect) -> Option<u64> {
+            let n = self
+                .looks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.reacts.then_some(n)
+        }
         fn screen_rect(&self, _: usize) -> DResult<Rect> {
             Ok(Rect {
                 left: 0,
@@ -201,12 +255,20 @@ pub(crate) mod mock {
             self.note(format!("open {n}"));
             Ok(())
         }
+        fn powershell(&self, s: &str) -> DResult<String> {
+            self.note(format!("powershell {s}"));
+            Ok("fake output".into())
+        }
         fn open_url(&self, u: &str) -> DResult<()> {
             self.note(format!("url {u}"));
             Ok(())
         }
         fn user_active_since(&self, _: u64) -> bool {
             false
+        }
+        fn system(&self, c: &crate::cmd_system::SysCmd) -> DResult<String> {
+            self.note(format!("system {}", c.line()));
+            Ok("Done.".into())
         }
         fn show_badges(&self, b: Vec<Badge>) -> DResult<()> {
             self.note(format!("badges {}", b.len()));

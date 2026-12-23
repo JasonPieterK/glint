@@ -37,7 +37,7 @@ pub fn check_key(id: ProviderId, key: &str) -> Option<Warning> {
             .iter()
             .any(|p| key.starts_with(p))
     {
-        return wrong("Use a Vercel AI Gateway API key.", None);
+        return wrong("Vercel AI Gateway needs its own key, not this one.", None);
     }
     if matches!(id, Openai | Deepseek | Trustedrouter) && key.starts_with("sk-or-") {
         return wrong(
@@ -52,10 +52,16 @@ pub fn check_key(id: ProviderId, key: &str) -> Option<Warning> {
         );
     }
     if id == Openrouter && !key.starts_with("sk-or-") {
-        return wrong("Use an OpenRouter key beginning with sk-or-.", None);
+        return wrong(
+            "OpenRouter keys start with sk-or-. This one does not.",
+            None,
+        );
     }
     if id == Gemini && key.starts_with("sk-") {
-        return wrong("Use a Gemini API key from Google AI Studio.", None);
+        return wrong(
+            "This is not a Gemini key. Create one in Google AI Studio.",
+            None,
+        );
     }
     if matches!(id, Openai | Deepseek | Trustedrouter)
         && (key.starts_with("AIza") || key.starts_with("AQ."))

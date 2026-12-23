@@ -19,11 +19,11 @@ Ids can still vanish. `ProviderRegistry::resolve_model` reads the live catalog a
 
 ## Catalog endpoints used by `list_models`
 
-- OpenAI, DeepSeek, Vercel, TrustedRouter, OpenRouter, custom: `GET {base}/models`, filters ported from `app/providers.js`, `vercel.js`, `openrouter.js`, `trustedrouter.js`, `deepseek.js`.
+- OpenAI, DeepSeek, Vercel, TrustedRouter, OpenRouter, custom: `GET {base}/models`. The per-provider filters are in `src/models.rs`.
 - Gemini: `GET {base}/models?pageSize=1000` with the `x-goog-api-key` header, follows `nextPageToken`. Keeps models with `generateContent`.
 - ChatGPT: Codex `model/list` (needs a signed-in Codex).
 - Local: the configured model; `LocalServer::loaded_model` reads `GET /v1/models` from the running server.
-- Not confirmed from docs: OpenRouter `architecture.input_modalities` in the response (the JS app relies on it).
+- Not confirmed from docs: OpenRouter `architecture.input_modalities` in the response.
 - OpenAI `/models` gives no capability data, so non-chat ids (embedding, whisper, tts, realtime, image) are dropped by name.
 
 ## llama-server
@@ -42,12 +42,12 @@ Ids can still vanish. `ProviderRegistry::resolve_model` reads the live catalog a
 - Confirmed: `account/login/start` with `type: "chatgpt"`; `account/login/completed` matched by `loginId` with `success`.
 - Confirmed: `turn/start` takes `input`, `effort`, `serviceTierForTurn`; input items `text`, `image` (`url`), `audio` (`url`).
 - Confirmed: `model/list` items have `model, hidden, isDefault, inputModalities, serviceTiers[{id,name,description}]`.
-- Not confirmed: the exact response field names of `account/login/start` (`authUrl`, `loginId`) and `thread/start` (`thread.id`), `turn/start` (`turn.id`). They match the old JS app, which worked against Codex 0.178.
-- The Codex installer pins release 0.178.0 and its SHA-512 digests, copied from `app/connector.js`.
+- Not confirmed: the exact response field names of `account/login/start` (`authUrl`, `loginId`) and `thread/start` (`thread.id`), `turn/start` (`turn.id`).
+- The Codex installer pins release 0.178.0 and its SHA-512 digests, from the npm registry.
 
 ## OpenAI Responses
 
-- `/v1/responses` with `store:false`, `include:["reasoning.encrypted_content"]`, `parallel_tool_calls:false`, function tools. Event names (`response.output_text.delta`, `response.completed`, `response.failed`, `response.incomplete`, `error`) come from the JS app. The docs page did not render them. `include` with `store:false` is from OpenAI's documented reasoning flow, not re-read today.
+- `/v1/responses` with `store:false`, `include:["reasoning.encrypted_content"]`, `parallel_tool_calls:false`, function tools. Event names (`response.output_text.delta`, `response.completed`, `response.failed`, `response.incomplete`, `error`) are not confirmed from docs: the docs page did not render them. `include` with `store:false` is from OpenAI's documented reasoning flow, not re-read today.
 
 ## Gemini Live key
 

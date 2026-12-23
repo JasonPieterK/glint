@@ -1,1 +1,1 @@
-mock-batched-held: 10/10 passed, 0 wrong actions, 10 model calls, 18985 est. input tokens, 2202896 request bytes, 338.7 ms per step
+mock-batched-held: 10/10 passed, 0 wrong actions, 10 model calls, 17199 est. input tokens, 1771516 request bytes, 330.3 ms per step

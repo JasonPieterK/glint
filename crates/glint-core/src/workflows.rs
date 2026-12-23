@@ -14,6 +14,9 @@ pub struct Workflow {
     pub name: String,
     /// Local command lines, see `commands::parse_step`.
     pub steps: Vec<String>,
+    /// Watched steps. When present they are replayed, and `steps` only describes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taught: Vec<crate::teach::Step>,
 }
 
 /// A spoken workflow request.
@@ -23,6 +26,8 @@ pub enum WorkflowCmd {
     Run(String),
     List,
     Delete(String),
+    /// A taught workflow again, this many list items further down.
+    Next(String, usize),
 }
 
 /// Lowercase letters, digits and dashes only. Blocks path tricks like `..\x`.
@@ -43,6 +48,12 @@ pub fn parse_workflow_cmd(text: &str) -> Option<WorkflowCmd> {
         return Some(WorkflowCmd::List);
     }
     let name = |p: &str| t.strip_prefix(p).and_then(clean_name);
+    if let Some(n) = name("jalankan workflow ")
+        .or_else(|| name("jalankan langkah "))
+        .or_else(|| name("run steps "))
+    {
+        return Some(WorkflowCmd::Run(n));
+    }
     name("save workflow ")
         .map(WorkflowCmd::Save)
         .or_else(|| name("run workflow ").map(WorkflowCmd::Run))
@@ -54,7 +65,11 @@ impl Workflow {
     pub fn from_outcome(name: &str, out: &Outcome) -> Option<Workflow> {
         let name = clean_name(name)?;
         let steps: Vec<String> = out.steps.iter().take(MAX_STEPS).cloned().collect();
-        (out.status == Status::Done && !steps.is_empty()).then_some(Workflow { name, steps })
+        (out.status == Status::Done && !steps.is_empty()).then_some(Workflow {
+            name,
+            steps,
+            taught: Vec::new(),
+        })
     }
 }
 
@@ -120,6 +135,9 @@ pub async fn replay(
     skip_delete_confirm: bool,
     lang: &str,
 ) -> Result<(), String> {
+    if !w.taught.is_empty() {
+        return crate::teach::replay(&w.taught, 0, d, hooks, lang, crate::teach::TRIES).await;
+    }
     let stop = hooks.stop();
     for (i, line) in w.steps.iter().enumerate() {
         if stop.is_set() {
@@ -134,7 +152,7 @@ pub async fn replay(
                 .and_then(|t| target_name(t, d, &controls, display));
             let app = d.foreground().map(|w| w.app).unwrap_or_default();
             let risk = classify(&cmd, name.as_deref(), &app);
-            if confirm_destructive(risk, skip_delete_confirm)
+            if (cmd.always_asks() || confirm_destructive(risk, skip_delete_confirm))
                 && !hooks
                     .approve(&format!("{} {line}", t(lang, risk.key())), risk)
                     .await
@@ -170,6 +188,7 @@ mod tests {
         let w = Workflow {
             name: "open-notes".into(),
             steps: vec!["open notepad".into(), "type Hello".into()],
+            taught: vec![],
         };
         store.save(&w).unwrap();
         assert_eq!(store.load("Open Notes"), Some(w.clone()));
@@ -180,7 +199,8 @@ mod tests {
             store
                 .save(&Workflow {
                     name: "..".into(),
-                    steps: vec![]
+                    steps: vec![],
+                    taught: vec![]
                 })
                 .is_err()
         );
@@ -223,6 +243,7 @@ mod tests {
         let w = Workflow {
             name: "x".into(),
             steps: vec!["type hi".into(), "click Save".into()],
+            taught: vec![],
         };
         let h = Answer(false, Default::default(), Default::default());
         replay(&w, &d, 0, &h, false, "en").await.unwrap();
@@ -233,6 +254,7 @@ mod tests {
         let bad = Workflow {
             name: "x".into(),
             steps: vec!["dance".into()],
+            taught: vec![],
         };
         assert!(replay(&bad, &d, 0, &h, false, "en").await.is_err());
     }
@@ -259,6 +281,7 @@ mod tests {
         let w = Workflow {
             name: "x".into(),
             steps: vec!["press ctrl+w".into(), "press alt+f4".into()],
+            taught: vec![],
         };
         for (yes, skip, asked, ran) in [
             (true, false, 2, 2),

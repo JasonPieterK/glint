@@ -157,6 +157,17 @@ fn chord(raw: &str) -> Result<String, String> {
     Ok(parts.join("+"))
 }
 
+/// A model names a program or one of the fixed pages of `catalog`, never a path or URI.
+fn plain_app_name(name: &str) -> bool {
+    use crate::catalog::{SETTINGS, TOOLS};
+    !name.contains([':', '\\', '/'])
+        || name == "ms-settings:"
+        || name
+            .strip_prefix("ms-settings:")
+            .is_some_and(|p| SETTINGS.iter().any(|e| e.0 == p))
+        || TOOLS.iter().any(|e| e.0 == name)
+}
+
 /// Turn a model tool call into a command. `done` and `ask_user` are not commands.
 pub fn parse_call(name: &str, a: &Value) -> Result<Command, String> {
     Ok(match name {
@@ -191,7 +202,13 @@ pub fn parse_call(name: &str, a: &Value) -> Result<Command, String> {
                 .clamp(1, 50);
             Command::Scroll { dir, amount }
         }
-        "open_app" => Command::Open(text(a, "name")?.to_string()),
+        "open_app" => {
+            let name = text(a, "name")?;
+            if !plain_app_name(name) {
+                return Err("Glint does not open a path or address as an app.".into());
+            }
+            Command::Open(name.to_string())
+        }
         "open_url" => {
             let u = text(a, "url")?;
             if !u.starts_with("https://") && !u.starts_with("http://") {
@@ -234,5 +251,27 @@ mod tests {
         assert!(parse_call("open_url", &json!({ "url": "file:///c:/x" })).is_err());
         assert!(parse_call("zoom", &json!({ "x": 900, "y": 0, "w": 200, "h": 10 })).is_err());
         assert!(parse_call("nope", &json!({})).is_err());
+        let open = |n: &str| parse_call("open_app", &json!({ "name": n })).is_ok();
+        for n in [
+            "notepad",
+            "cmd.exe",
+            "ms-settings:",
+            "ms-settings:display",
+            "shell:downloads",
+        ] {
+            assert!(open(n), "{n}");
+        }
+        for n in [
+            "C:\\x.exe",
+            "..\\x",
+            "//host/x",
+            "https://a.com",
+            "file:x",
+            "ms-msdt:x",
+            "shell:startup",
+            "ms-settings:x",
+        ] {
+            assert!(!open(n), "{n}");
+        }
     }
 }

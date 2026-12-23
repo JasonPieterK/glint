@@ -39,6 +39,24 @@ fn clean(s: &str) -> String {
         .collect()
 }
 
+/// Typed text goes to the log as a length only: `type x` at the start, or quoted in a message.
+fn redact(s: &str) -> String {
+    let length = |t: &str| format!("type ({} chars)", t.chars().count());
+    if let Some(typed) = s.strip_prefix("type ") {
+        return length(typed);
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("\"type ") {
+        out.push_str(&rest[..=i]);
+        let typed = &rest[i + 6..];
+        let end = typed.find('"').unwrap_or(typed.len());
+        out.push_str(&length(&typed[..end]));
+        rest = &typed[end..];
+    }
+    out + rest
+}
+
 pub fn format_line(
     secs: u64,
     cmd: &str,
@@ -50,11 +68,11 @@ pub fn format_line(
     format!(
         "{}\t{}\t{}\t{}\t{}\t{}",
         utc(secs),
-        clean(cmd),
+        clean(&redact(cmd)),
         clean(window),
         risk,
         mode,
-        clean(result)
+        clean(&redact(result))
     )
 }
 
@@ -97,6 +115,42 @@ impl ActionLog {
     }
 }
 
+/// What the user said, without the text to type, passwords, keys or long numbers.
+pub fn heard(line: &str) -> String {
+    const CUT: [&str; 8] = [
+        "type", "ketik", "say", "password", "sandi", "pin", "otp", "token",
+    ];
+    let mut out = Vec::new();
+    for word in line.split_whitespace() {
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        if digits >= 6 || word.starts_with("sk-") {
+            out.push("...");
+            continue;
+        }
+        out.push(word);
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if CUT.iter().any(|c| bare.eq_ignore_ascii_case(c)) {
+            out.push("...");
+            break;
+        }
+    }
+    out.join(" ")
+}
+
+/// The variant name only, so no argument reaches the log.
+pub fn kind(value: &impl std::fmt::Debug) -> String {
+    format!("{value:?}")
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// One line about a command: what was heard, or how it ended.
+pub fn note(what: &str, result: &str) {
+    ActionLog::new().action(what, "", "Other", "", result);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,9 +159,26 @@ mod tests {
     fn time_and_line() {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(1_782_000_000), "2026-06-21T00:00:00Z");
-        let l = format_line(0, "type {{secret:PW}}\n", "Notepad", "Other", "auto", "ok");
+        let l = format_line(0, "open x\n", "Notepad", "Other", "auto", "ok");
         assert_eq!(l.split('\t').count(), 6);
-        assert!(l.contains("{{secret:PW}}") && !l.contains('\n'));
+        assert!(!l.contains('\n'));
+        let l = format_line(0, "type to uncle paulus: I'm late", "", "Other", "", "ok");
+        assert!(l.contains("type (25 chars)") && !l.contains("late"), "{l}");
+        let stopped = "I stopped: \"type apple.com\" would repeat on the same screen.";
+        let l = format_line(0, "ended", "", "Other", "", stopped);
+        assert!(
+            l.contains("\"type (9 chars)\" would") && !l.contains("apple"),
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn hides_secrets() {
+        assert_eq!(heard("open paint"), "open paint");
+        assert_eq!(heard("type my secret words"), "type ...");
+        assert_eq!(heard("password: hunter2 now"), "password: ...");
+        assert_eq!(heard("card 4111111111111111"), "card ...");
+        assert_eq!(kind(&Some("x")), "Some");
     }
 
     #[test]

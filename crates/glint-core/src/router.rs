@@ -1,5 +1,6 @@
 //! Cheap tiers in front of the cloud model, and the checks between batched steps.
 use crate::desktop::{Control, Desktop, WindowInfo};
+use crate::safety::{Risk, classify_name};
 use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Tool};
 use serde_json::json;
@@ -19,25 +20,59 @@ fn words(text: &str) -> String {
     w.join(" ")
 }
 
+/// X of "open the X page", "show the X tab" or "buka halaman X".
+fn place(goal: &str) -> Option<&str> {
+    if let Some(x) = ["buka halaman ", "buka tab ", "buka menu ", "buka bagian "]
+        .iter()
+        .find_map(|p| goal.strip_prefix(p))
+    {
+        return Some(x);
+    }
+    let rest = ["open the ", "go to the ", "show the "]
+        .iter()
+        .find_map(|p| goal.strip_prefix(p))?;
+    [" page", " section", " tab", " menu", " panel"]
+        .iter()
+        .find_map(|s| rest.strip_suffix(s))
+}
+
 /// Index of the only control a "click X" goal names exactly. None sends the goal to a model.
 pub fn named_click(goal: &str, controls: &[Control]) -> Option<usize> {
+    // As said first: "Buy now" is a name. Then without the chatter and verb typos.
+    exact_click(goal, controls).or_else(|| exact_click(&crate::commands::spoken(goal), controls))
+}
+
+fn exact_click(goal: &str, controls: &[Control]) -> Option<usize> {
     let g = goal.trim().trim_end_matches(['.', '!']).to_lowercase();
-    let want = match ["click on ", "click ", "klik "]
+    // "open the billing section" is a click on "Billing", unless that click is risky
+    let place = place(&g);
+    let want = match ["click on ", "click ", "klik ", "tekan tombol "]
         .iter()
         .find_map(|p| g.strip_prefix(p))
     {
         Some(rest) => rest,
-        None => g
-            .strip_prefix("press ")
-            .filter(|r| r.ends_with(" button"))?,
+        None => place.or_else(|| g.strip_prefix("press ").filter(|r| r.ends_with(" button")))?,
     };
     let want = words(want);
-    let mut hits = controls
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !want.is_empty() && words(&c.name) == want);
-    let first = hits.next()?.0;
-    hits.next().is_none().then_some(first)
+    if want.is_empty() {
+        return None;
+    }
+    let safe = |c: &Control| classify_name(&c.name) == Risk::Other;
+    let only = |fits: &dyn Fn(&Control) -> bool| {
+        let hits: Vec<usize> = (0..controls.len())
+            .filter(|&i| fits(&controls[i]))
+            .collect();
+        match hits[..] {
+            [i] => Some(i),
+            _ => None,
+        }
+    };
+    if controls.iter().any(|c| words(&c.name) == want) {
+        return only(&|c| words(&c.name) == want && (place.is_none() || safe(c)));
+    }
+    // One typo: a single control that close, and never a risky one.
+    let i = only(&|c| glint_win::near(&want, &words(&c.name)))?;
+    safe(&controls[i]).then_some(i)
 }
 
 /// Ask a local model for one click from the text list. None means: ask the cloud model.
@@ -95,8 +130,9 @@ pub async fn local_pick(
         .filter(|_| call.name == "click")?;
     let i = usize::try_from(n).ok()?.checked_sub(1)?;
     let name = words(&controls.get(i)?.name);
-    let unique =
-        !name.is_empty() && controls.iter().filter(|c| words(&c.name) == name).count() == 1;
+    let unique = !name.is_empty()
+        && !crate::agent::off_goal(goal, &controls[i].name)
+        && controls.iter().filter(|c| words(&c.name) == name).count() == 1;
     unique.then_some(i)
 }
 
@@ -183,5 +219,14 @@ mod tests {
         assert_eq!(named_click("click Sear", &list), None);
         assert_eq!(named_click("press enter", &list), None);
         assert_eq!(named_click("search for cats", &list), None);
+        let list = [c("Billing"), c("Delete")];
+        assert_eq!(named_click("open the billing section", &list), Some(0));
+        assert_eq!(named_click("buka halaman billing", &list), Some(0));
+        assert_eq!(named_click("open the delete page", &list), None);
+        let list = [c("Search"), c("Delete")];
+        assert_eq!(named_click("ok now clik serch please", &list), Some(0));
+        assert_eq!(named_click("click delet", &list), None);
+        let list = [c("Search"), c("Searsh")];
+        assert_eq!(named_click("click searh", &list), None);
     }
 }

@@ -14,6 +14,20 @@ use std::sync::{Arc, Mutex};
 /// How long a click waits for the pointer and ring. Keep under 150 ms.
 const AIM_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// The process of the quick settings and notification flyouts.
+pub fn is_flyout(app: &str) -> bool {
+    app.eq_ignore_ascii_case("ShellHost.exe")
+}
+
+/// Close a flyout that holds the focus. False when it is still in front.
+fn leave_flyout(front: impl Fn() -> String, close: impl FnOnce()) -> bool {
+    if !is_flyout(&front()) {
+        return true;
+    }
+    close();
+    !is_flyout(&front())
+}
+
 thread_local! {
     // Uia is not Send; each worker thread gets its own.
     static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
@@ -27,6 +41,8 @@ pub struct AppDesktop {
     pub target: AtomicIsize,
     /// Controls of the last snapshot, so `invoke` can name one without a new walk.
     seen: Mutex<Vec<Control>>,
+    /// Ids of the greyed out controls of that snapshot.
+    disabled: Mutex<Vec<String>>,
     aimed: Mutex<Option<std::time::Instant>>,
 }
 
@@ -71,6 +87,19 @@ fn monitor(i: usize) -> DResult<glint_win::Rect> {
         .ok_or_else(|| "No monitor.".to_string())
 }
 
+/// The most frequent color, in steps of 32 per channel. A button's fill outweighs its label.
+fn main_color(img: &image::RgbaImage) -> Option<(u8, u8, u8)> {
+    let mut count = std::collections::HashMap::new();
+    for p in img.pixels() {
+        *count
+            .entry([p[0] >> 5, p[1] >> 5, p[2] >> 5])
+            .or_insert(0u32) += 1;
+    }
+    let [r, g, b] = count.into_iter().max_by_key(|e| e.1)?.0;
+    let mid = |c: u8| (c << 5) | 16;
+    Some((mid(r), mid(g), mid(b)))
+}
+
 /// A screen grab with every password field blacked out. All app captures go through here.
 pub fn grab_masked(area: glint_win::Rect) -> DResult<image::RgbaImage> {
     with_uia(|u| glint_win::uia::grab_masked(u, area))
@@ -85,8 +114,28 @@ impl AppDesktop {
             log: ActionLog::new(),
             target: AtomicIsize::new(0),
             seen: Mutex::default(),
+            disabled: Mutex::default(),
             aimed: Mutex::default(),
         }
+    }
+
+    /// Escape, then back to the window the user was in (`target` never holds a flyout).
+    fn close_flyout(&self) -> bool {
+        let front = || {
+            apps::foreground()
+                .map(|w| w.process_name)
+                .unwrap_or_default()
+        };
+        leave_flyout(front, || {
+            let pause = std::time::Duration::from_millis(200);
+            let _ = input::press_chord("escape");
+            std::thread::sleep(pause);
+            let target = self.target.load(std::sync::atomic::Ordering::Relaxed);
+            if target != 0 {
+                glint_win::shell::set_foreground(target);
+                std::thread::sleep(pause);
+            }
+        })
     }
 
     fn shot(&self, area: glint_win::Rect, max_side: u32, quality: u8) -> DResult<Vec<u8>> {
@@ -107,11 +156,11 @@ impl AppDesktop {
     }
 
     /// One log line per task with the model tokens it used.
-    pub fn log_tokens(&self, t: glint_core::agent::Tokens, tiers: &[&str]) {
+    pub fn log_tokens(&self, t: glint_core::agent::Tokens, tiers: &[&str], provider: &str) {
         let kind = if t.estimated { "estimated" } else { "reported" };
         self.log.action(
             &format!(
-                "tokens in={} out={} {kind} tiers={}",
+                "tokens in={} out={} {kind} provider={provider} tiers={}",
                 t.input,
                 t.output,
                 tiers.join(",")
@@ -167,6 +216,11 @@ impl Desktop for AppDesktop {
     fn controls(&self) -> DResult<Vec<Control>> {
         let hwnd = apps::foreground().ok_or("No front window.")?.hwnd;
         let nodes = with_uia(|u| u.snapshot(hwnd))?;
+        *self.disabled.lock().unwrap_or_else(|e| e.into_inner()) = nodes
+            .iter()
+            .filter(|n| !n.enabled)
+            .map(|n| n.id.to_string())
+            .collect();
         let found: Vec<Control> = nodes
             .into_iter()
             .filter(|n| n.is_control)
@@ -180,6 +234,50 @@ impl Desktop for AppDesktop {
             .collect();
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
         Ok(found)
+    }
+    fn enabled(&self, id: &str) -> bool {
+        let off = self.disabled.lock().unwrap_or_else(|e| e.into_inner());
+        !off.iter().any(|d| d == id)
+    }
+    fn value(&self, id: &str) -> Option<String> {
+        let n: usize = id.parse().ok()?;
+        with_uia(|u| Ok(u.value(n))).ok().flatten()
+    }
+    // Only hashed or averaged here, never kept or sent, so no password mask walk is needed.
+    // Glint's own windows are left out of captures.
+    fn pixels(&self, r: Rect) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let img = capture::grab(win_rect(r)).ok()?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        img.as_raw().hash(&mut h);
+        Some(h.finish())
+    }
+    fn color(&self, r: Rect) -> Option<(u8, u8, u8)> {
+        main_color(&capture::grab(win_rect(r)).ok()?)
+    }
+    fn find_text(&self, text: &str) -> Vec<Rect> {
+        use glint_vision::ocr::{Ocr, WindowsOcr};
+        let Some(w) = apps::foreground() else {
+            return Vec::new();
+        };
+        let (Ok(ocr), Ok(img)) = (WindowsOcr::new(), grab_masked(w.rect)) else {
+            return Vec::new();
+        };
+        ocr.find_text(&img, text)
+            .into_iter()
+            .map(|r| Rect {
+                left: r.left + w.rect.left,
+                top: r.top + w.rect.top,
+                right: r.right + w.rect.left,
+                bottom: r.bottom + w.rect.top,
+            })
+            .collect()
+    }
+    fn window_titles(&self) -> Vec<String> {
+        apps::list_windows()
+            .into_iter()
+            .map(|w| format!("{} {}", w.title, w.process_name))
+            .collect()
     }
     fn point_of(&self, id: &str) -> DResult<Option<(i32, i32)>> {
         let n: usize = id.parse().map_err(|_| "Bad control id.".to_string())?;
@@ -221,7 +319,11 @@ impl Desktop for AppDesktop {
     }
     fn type_text(&self, text: &str) -> DResult<()> {
         // The value of a secret exists only between this line and SendInput.
-        let r = crate::vault::substitute(text).and_then(|full| input::type_text(&full).map_err(e));
+        let r = if self.close_flyout() {
+            crate::vault::substitute(text).and_then(|full| input::type_text(&full).map_err(e))
+        } else {
+            Err("A Windows panel has the focus. I typed nothing.".into())
+        };
         let app = apps::foreground()
             .map(|w| w.process_name)
             .unwrap_or_default();
@@ -232,6 +334,9 @@ impl Desktop for AppDesktop {
         )
     }
     fn press_key(&self, chord: &str) -> DResult<()> {
+        if !chord.starts_with("esc") {
+            self.close_flyout();
+        }
         let app = apps::foreground()
             .map(|w| w.process_name)
             .unwrap_or_default();
@@ -254,7 +359,18 @@ impl Desktop for AppDesktop {
             .and_then(|w| input::scroll_window(w.rect, sideways, notches).map_err(e));
         self.logged(&format!("scroll {} {amount}", dir.as_str()), Risk::Other, r)
     }
+    fn winsys(&self) -> Option<&dyn glint_core::cmd_window::WinSys> {
+        Some(&glint_core::cmd_window::RealWindows)
+    }
+    fn system(&self, cmd: &glint_core::cmd_system::SysCmd) -> DResult<String> {
+        use glint_core::cmd_system::{Pc, WinPc};
+        let r = WinPc.run(cmd);
+        self.close_flyout();
+        let logged = r.as_ref().map(drop).map_err(Clone::clone);
+        self.logged(&cmd.line(), Risk::Other, logged).and(r)
+    }
     fn open_app(&self, name: &str) -> DResult<()> {
+        self.close_flyout();
         let r = apps::launch_app(name).map_err(|e| e.message());
         self.logged(&format!("open {name}"), Risk::Other, r)
     }
@@ -269,6 +385,16 @@ impl Desktop for AppDesktop {
             Err("Only http and https addresses can be opened.".into())
         };
         self.logged(&format!("open {url}"), Risk::Other, r)
+    }
+    fn powershell(&self, line: &str) -> DResult<String> {
+        let r = glint_win::ps::run(line).map_err(e);
+        let log = r.as_ref().map(|_| ()).map_err(Clone::clone);
+        self.logged(&format!("powershell {line}"), Risk::Run, log)?;
+        r
+    }
+    fn open_url_in(&self, browser: &str, url: &str) -> DResult<()> {
+        let r = apps::open_url_in(browser, url).map_err(e);
+        self.logged(&format!("open {url} in {browser}"), Risk::Other, r)
     }
     fn user_active_since(&self, ms: u64) -> bool {
         // real key presses only; our own SendInput does not count
@@ -292,5 +418,23 @@ impl Desktop for AppDesktop {
             Risk::Record,
             r,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_flyout_is_closed_and_never_typed_into() {
+        let front = Cell::new("ShellHost.exe");
+        assert!(leave_flyout(
+            || front.get().into(),
+            || front.set("notepad.exe")
+        ));
+        assert_eq!(front.get(), "notepad.exe");
+        assert!(leave_flyout(|| front.get().into(), || panic!("no flyout")));
+        assert!(!leave_flyout(|| "shellhost.exe".into(), || {}));
     }
 }

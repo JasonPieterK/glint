@@ -1,4 +1,4 @@
-//! One-time Codex CLI install, from the same pinned npm release the original app used.
+//! One-time Codex CLI install, from a pinned npm release.
 //! Nothing here runs unless the app calls `install_codex` after the user agrees.
 use std::fs;
 use std::io::{self, Read, Write};

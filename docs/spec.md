@@ -1,8 +1,8 @@
 # Glint spec
 
-Glint is a Windows-only Rust rewrite of Opensky. Source: JasonPieterK/opensky (fork of saadkamal/opensky, v0.9.9, MIT).
+Glint is a Windows-only AI desktop agent written in Rust.
 
-## Features to port
+## Features
 1. Floating bar, top center. Hotkey Ctrl+Space. Tray icon. Esc twice hides. Drag to move.
 2. Voice or text control of the desktop: open apps, point, click, scroll, type.
 3. Live conversation. Gemini Live and OpenAI Realtime stream the mic and the screen.
@@ -14,17 +14,11 @@ Glint is a Windows-only Rust rewrite of Opensky. Source: JasonPieterK/opensky (f
 9. Screen share: pick a display, one-window mode, zoom close-up, screen recording to webm or mp4.
 10. Separate browser window. Saved and replayable workflows.
 11. Setup and practice flow. Settings. Open at login. Daily update check (opt-out). UI languages: en, ko, zh-Hans, zh-Hant.
-12. CLI (`opensky-cli`). Diagnostics. API keys stored encrypted.
-
-## Cut
-- All macOS code: Quartz in `app/native.js`, `app/controls/mac.js`, `window-mac.js`, entitlements, `check-mac-*`, `verify-mac.sh`, mac build config, `-apple-system` fonts, panel window type, Accessibility prompts.
-- All Linux code: `linux.js`, `gnome.js`, `gnome-portal.py`, `wayland.js`, `packaging/omarchy`, AppImage targets, Linux scripts.
-- Electron, Node, koffi, electron-builder, electron-updater, asar.
+12. CLI (`glint-cli`). Diagnostics. API keys stored encrypted.
 
 ## Non-goals
 - No macOS or Linux build.
 - No store listing. No marketing.
-- No upstream docs in 74 languages.
 
 ## Dynamic Island pill
 - Rest: a small pill sized to its content (logo, state label, mic). Minimum about 140x36. Text never clips. Width equals measured text plus padding, clamped to the display width.

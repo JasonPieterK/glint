@@ -1,4 +1,5 @@
-//! UI Automation tree of a window. Reads names and geometry only, never field contents.
+//! UI Automation tree of a window. The snapshot reads names and geometry only. `value` reads one
+//! control on request, to check an action; password fields are never in a snapshot.
 use crate::{Rect, Result, fail};
 use std::collections::VecDeque;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -230,6 +231,16 @@ impl Uia {
 
     fn element(&self, id: usize) -> Result<&IUIAutomationElement> {
         self.elements.get(id).ok_or_else(|| fail(NOT_CLICKED))
+    }
+
+    /// Current value of an element from the last snapshot. None when it has none.
+    pub fn value(&self, id: usize) -> Option<String> {
+        let el = self.element(id).ok()?;
+        let p: IUIAutomationValuePattern = pattern(el, UIA_ValuePatternId)?;
+        // SAFETY: COM call on a pattern we own.
+        unsafe { p.CurrentValue() }
+            .ok()
+            .map(|v| String::from_utf16_lossy(&v))
     }
 
     /// Press an element from the last snapshot: its own patterns first (no mouse move), then a

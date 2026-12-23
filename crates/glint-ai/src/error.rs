@@ -32,8 +32,8 @@ impl From<reqwest::Error> for Error {
 pub(crate) fn status_error(label: &str, status: u16) -> Error {
     Error::Http(match status {
         401 | 403 => format!("Check your {label} API key."),
-        402 => format!("{label} needs more credits."),
-        429 => format!("{label} rate limit reached. Try again shortly."),
-        s => format!("{label} returned {s}. Check model availability."),
+        402 => format!("{label} has no credit left. Add credit to the account."),
+        429 => format!("{label} is limiting requests. Wait a little, then retry."),
+        s => format!("{label} returned {s}. The model may be unavailable."),
     })
 }

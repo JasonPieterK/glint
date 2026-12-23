@@ -175,7 +175,7 @@ pub fn classify_name(name: &str) -> Risk {
     }
 }
 
-fn is_terminal(app: &str) -> bool {
+pub(crate) fn is_terminal(app: &str) -> bool {
     let a = app.to_lowercase();
     [
         "terminal",
@@ -251,6 +251,8 @@ pub fn classify_key(chord: &str, app: &str) -> Risk {
 pub fn classify(cmd: &Command, name: Option<&str>, app: &str) -> Risk {
     match cmd {
         Command::Record(true) => Risk::Record,
+        Command::System(s) if s.needs_yes() => Risk::Delete,
+        Command::Window(w) => w.risk(),
         Command::Click(_) | Command::DoubleClick(_) | Command::RightClick(_) => {
             name.map_or(Risk::Other, classify_name)
         }
@@ -266,9 +268,102 @@ fn is_run_dialog(w: &WindowInfo) -> bool {
         && ["run", "jalankan", "실행", "运行", "執行"].contains(&w.title.to_lowercase().as_str())
 }
 
+/// Script and program endings the shell runs.
+const PROGRAM_ENDS: &[&str] = &[
+    ".exe",
+    ".msc",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".wsf",
+    ".msi",
+    ".scr",
+    ".hta",
+    ".lnk",
+    ".com",
+    ".cpl",
+    ".pif",
+    ".reg",
+    ".jar",
+    ".appref-ms",
+];
+
+/// True when `name` is a program or script file.
+pub fn is_program_file(name: &str) -> bool {
+    let n = name.trim_end_matches(['.', ' ', '"']).to_lowercase();
+    PROGRAM_ENDS.iter().any(|e| n.ends_with(e))
+}
+
+/// True when text reads like a command line, not a search word.
+fn command_like(text: &str) -> bool {
+    const PROGRAMS: &[&str] = &[
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wt",
+        "wsl",
+        "bash",
+        "reg",
+        "regedit",
+        "msiexec",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "shutdown",
+        "logoff",
+        "del",
+        "erase",
+        "rmdir",
+        "format",
+        "diskpart",
+        "taskkill",
+        "net",
+        "sc",
+        "schtasks",
+        "curl",
+        "wget",
+        "certutil",
+        "bitsadmin",
+        "wscript",
+        "cscript",
+        "conhost",
+        "vssadmin",
+        "bcdedit",
+        "cipher",
+    ];
+    let t = text.trim().to_lowercase();
+    let first = t.split_whitespace().next().unwrap_or_default();
+    let first = first.trim_matches('"');
+    // ".com" alone is a web address
+    let file = |w: &str| w.len() > 4 && !w.ends_with(".com") && is_program_file(w);
+    PROGRAMS.contains(&first.strip_suffix(".exe").unwrap_or(first))
+        || t.starts_with("\\\\")
+        || t.split_whitespace().any(file)
+        || t.contains(" /")
+        || t.contains(['|', '>'])
+}
+
+/// Start search and an Explorer window (address bar) run what is typed.
+fn is_launcher(app: &str) -> bool {
+    [
+        "explorer.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+        "searchui.exe",
+        "startmenuexperiencehost.exe",
+    ]
+    .iter()
+    .any(|a| app.eq_ignore_ascii_case(a))
+}
+
 /// `classify` against the front window. Text in a terminal or the Run box can become a command.
 pub fn classify_in(cmd: &Command, name: Option<&str>, w: &WindowInfo) -> Risk {
-    if matches!(cmd, Command::Type(_)) && (is_terminal(&w.app) || is_run_dialog(w)) {
+    let runs = matches!(cmd, Command::Type(t)
+        if is_terminal(&w.app) || is_run_dialog(w) || is_launcher(&w.app) && command_like(t));
+    if runs {
         Risk::Run
     } else {
         classify(cmd, name, &w.app)
@@ -389,6 +484,10 @@ pub trait UiHooks: Send + Sync {
     fn status(&self, text: &str);
     /// Show the Approval state and wait for the user. False means no.
     async fn approve(&self, question: &str, risk: Risk) -> bool;
+    /// True while a yes or no question waits for the user.
+    fn approval_open(&self) -> bool {
+        false
+    }
     /// Ask the user a question. None when stopped or no answer.
     async fn ask(&self, question: &str) -> Option<String>;
 }
@@ -412,6 +511,29 @@ mod tests {
         }
         for front in [w("notepad.exe", "Run"), w("explorer.exe", "Downloads")] {
             assert_eq!(classify_in(&text, None, &front), Risk::Other);
+        }
+    }
+
+    #[test]
+    fn a_command_in_start_search_or_explorer_asks() {
+        for app in ["SearchHost.exe", "explorer.exe"] {
+            let w = WindowInfo {
+                app: app.into(),
+                ..Default::default()
+            };
+            let risk = |t: &str| classify_in(&Command::Type(t.into()), None, &w);
+            for t in [
+                "cmd",
+                "powershell -nop",
+                "shutdown /s",
+                "C:\\a\\b.bat",
+                "\\\\host\\x",
+            ] {
+                assert_eq!(risk(t), Risk::Run, "{app} {t}");
+            }
+            for t in ["notepad", "holiday photos", "example.com"] {
+                assert_eq!(risk(t), Risk::Other, "{app} {t}");
+            }
         }
     }
 

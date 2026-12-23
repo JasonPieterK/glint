@@ -66,7 +66,13 @@ pub fn info(h: isize) -> Option<WindowInfo> {
     }
 }
 
-fn process_name(pid: u32) -> String {
+pub(crate) fn process_name(pid: u32) -> String {
+    let path = process_path(pid);
+    path.rsplit('\\').next().unwrap_or("").to_string()
+}
+
+/// Full path of the program file. Empty when Windows does not tell.
+pub(crate) fn process_path(pid: u32) -> String {
     // SAFETY: the handle is closed on every path; the buffer length is passed in `len`.
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
@@ -80,8 +86,7 @@ fn process_name(pid: u32) -> String {
         if ok.is_err() {
             return String::new();
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        path.rsplit('\\').next().unwrap_or("").to_string()
+        String::from_utf16_lossy(&buf[..len as usize])
     }
 }
 
@@ -205,10 +210,30 @@ fn blocked(app: &App) -> bool {
 /// The one app `query` names: exact, then prefix, then whole words. Spaces and case are ignored.
 /// `Err` holds the candidates when more than one fits, and is empty when none does.
 pub fn match_app<'a>(query: &str, apps: &'a [App]) -> std::result::Result<&'a App, Vec<String>> {
+    let first = match_name(query, apps);
+    if !matches!(&first, Err(some) if some.is_empty()) {
+        return first;
+    }
+    // "ms paint" and "paint app" mean "Paint".
+    let low = query.to_lowercase();
+    let mut short = low.as_str();
+    for p in ["ms ", "microsoft ", "windows ", "aplikasi "] {
+        short = short.strip_prefix(p).unwrap_or(short);
+    }
+    for p in [" app", " application", " program"] {
+        short = short.strip_suffix(p).unwrap_or(short);
+    }
+    if short == low {
+        first
+    } else {
+        match_name(short, apps)
+    }
+}
+
+fn match_name<'a>(query: &str, apps: &'a [App]) -> std::result::Result<&'a App, Vec<String>> {
     // Short forms people say.
     let query = match query.to_ascii_lowercase().as_str() {
         "vscode" | "vs code" => "visual studio code",
-        "ms word" => "word",
         _ => query,
     };
     let q = words(query);
@@ -249,9 +274,10 @@ pub fn match_app<'a>(query: &str, apps: &'a [App]) -> std::result::Result<&'a Ap
 /// True when `name` is the full name of an installed app. Spaces and case are ignored.
 pub fn is_app(name: &str) -> bool {
     let joined = words(name).concat();
-    installed_apps(false)
-        .iter()
-        .any(|a| !blocked(a) && words(&a.name).concat() == joined)
+    let same = |a: &App| !blocked(a) && words(&a.name).concat() == joined;
+    installed_apps(false).iter().any(same)
+        || crate::programs::listed(false).iter().any(same)
+        || crate::winman::running(name).is_some()
 }
 
 /// Up to three names that share the most letter pairs with `query`.
@@ -348,7 +374,39 @@ fn shell_open(target: &str) -> Result<()> {
     if r.0 as isize > 32 {
         Ok(())
     } else {
-        Err(fail(&format!("Could not open {target}.")))
+        Err(fail(&format!("Windows did not open {target}.")))
+    }
+}
+
+/// Open a web address in the named browser. Only the known browsers and http(s).
+pub fn open_url_in(browser: &str, url: &str) -> Result<()> {
+    let exe = match browser {
+        "chrome" | "google chrome" => "chrome.exe",
+        "edge" | "microsoft edge" => "msedge.exe",
+        "firefox" => "firefox.exe",
+        "brave" => "brave.exe",
+        _ => return Err(fail(&format!("{browser} is not a known browser."))),
+    };
+    let web = url.starts_with("https://") || url.starts_with("http://");
+    // the address is one argument: a space or quote would add more
+    if !web || url.contains(|c: char| c.is_whitespace() || c == '"') {
+        return Err(fail("Only http and https addresses can be opened."));
+    }
+    // SAFETY: all strings are valid for the call; ShellExecuteW copies them.
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &HSTRING::from(exe),
+            &HSTRING::from(url),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(fail(&format!("Windows did not open {browser}.")))
     }
 }
 
@@ -358,8 +416,14 @@ pub fn launch_app(name: &str) -> Result<()> {
         return shell_open(a);
     }
     let lower = name.to_ascii_lowercase();
-    // These programs act at once when they start.
-    if ["logoff", "shutdown"].contains(&lower.trim_end_matches(".exe")) {
+    // These programs act at once when they start. The stem catches a full path too.
+    let file = lower.trim_end_matches(['.', ' ', '"']);
+    let file = file
+        .rsplit(['\\', '/', ':', '"'])
+        .next()
+        .unwrap_or_default();
+    let stem = file.split('.').next().unwrap_or_default().trim();
+    if ["logoff", "shutdown"].contains(&stem) {
         return Err(fail("Glint does not sign out or shut down the computer."));
     }
     // The shell would find an uninstaller on the program path.
@@ -382,17 +446,29 @@ pub fn launch_app(name: &str) -> Result<()> {
             some.join(", ")
         ))),
         // Not in the Start menu. Program names such as "regedit" still work.
-        Err(_) => shell_open(name).map_err(|_| {
-            let near = closest(name, &apps);
-            if near.is_empty() {
-                fail(&format!("No app named {name}."))
+        Err(_) => shell_open(name).or_else(|_| open_other(name, &apps)),
+    }
+}
+
+/// A running window of that program, else a program found on the computer.
+fn open_other(name: &str, apps: &[App]) -> Result<()> {
+    if let Some(w) = crate::winman::running(name) {
+        return crate::winman::show(w, crate::winman::Show::Restore);
+    }
+    match crate::programs::find(name) {
+        Ok(app) => shell_open(&app.id),
+        Err(some) if !some.is_empty() => Err(fail(&format!(
+            "More than one app matches {name}: {}. Say the full name.",
+            some.join(", ")
+        ))),
+        Err(_) => {
+            let near = closest(name, apps);
+            Err(fail(&if near.is_empty() {
+                format!("No app named {name}.")
             } else {
-                fail(&format!(
-                    "No app named {name}. Closest: {}.",
-                    near.join(", ")
-                ))
-            }
-        }),
+                format!("No app named {name}. Closest: {}.", near.join(", "))
+            }))
+        }
     }
 }
 
@@ -434,6 +510,10 @@ mod tests {
         assert_eq!(hit("uninstall steam"), Err(Vec::new()));
         assert_eq!(hit("zoom"), Err(Vec::new()));
         assert_eq!(hit(""), Err(Vec::new()));
+        assert_eq!(hit("ms word"), Ok("Word"));
+        assert_eq!(hit("microsoft wordpad"), Ok("WordPad"));
+        assert_eq!(hit("steam app"), Ok("Steam"));
+        assert_eq!(hit("ms uninstall steam"), Err(Vec::new()));
         assert_eq!(hit("wordpda"), Ok("WordPad"));
         assert_eq!(hit("microsoft egde"), Ok("Microsoft Edge"));
         assert_eq!(hit("sword"), Err(Vec::new()));
@@ -449,6 +529,12 @@ mod tests {
         assert_eq!(alias("notepad"), None);
         assert!(launch_app("logoff").is_err());
         assert!(launch_app("shutdown.exe").is_err());
+        assert!(launch_app("C:\\Windows\\System32\\shutdown.exe").is_err());
+        assert!(launch_app("c:/windows/system32/logoff.EXE.").is_err());
+        // refused before anything starts
+        assert!(open_url_in("notepad", "https://a.com").is_err());
+        assert!(open_url_in("chrome", "file:///c:/x").is_err());
+        assert!(open_url_in("chrome", "https://a.com --incognito").is_err());
     }
 
     /// Lists apps and resolves names. Launches nothing.

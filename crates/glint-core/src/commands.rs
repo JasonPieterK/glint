@@ -1,5 +1,6 @@
 //! Local commands. They run without the AI. `parse` returns None when the text needs the AI.
 use crate::desktop::Dir;
+use crate::speech::{clean, math, number, question, unpolite};
 
 /// What a click, point or label aims at.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,17 +34,35 @@ pub enum Command {
     },
     Open(String),
     OpenUrl(String),
+    /// An address in the browser the user named.
+    OpenIn(String, String),
+    /// A line from the model that runs after a click, and what it says it does. See `free.rs`.
+    PowerShell(String, String),
+    /// An instant command of `cmd_system`.
+    System(crate::cmd_system::SysCmd),
     Wait(u64),
     Label(String),
     ShowNumbers,
     HideNumbers,
     ExpectSelected(String),
     Record(bool),
+    Window(crate::cmd_window::WinCmd),
 }
 
 pub const DEFAULT_SCROLL: i32 = 3;
 /// Wheel notches that reach the top or the bottom. The wheel never moves a text caret.
 pub const SCROLL_END: i32 = 5000;
+// shortcut: the wheel does not know the page length, so "halfway" is a fixed distance. Use the
+// UI Automation scroll percent when a page needs the true middle.
+const SCROLL_HALF: i32 = 10;
+const HALFWAY: [&str; 6] = [
+    "scroll halfway",
+    "scroll half way",
+    "scroll down halfway",
+    "scroll to the middle",
+    "scroll to halfway",
+    "gulir ke tengah",
+];
 
 const ENDS: [(Dir, &str, &[&str]); 2] = [
     (
@@ -65,6 +84,9 @@ const ENDS: [(Dir, &str, &[&str]); 2] = [
 impl Command {
     /// True for commands that change something on the computer.
     pub fn is_input(&self) -> bool {
+        if let Command::System(s) = self {
+            return s.changes();
+        }
         matches!(
             self,
             Command::Click(_)
@@ -74,8 +96,17 @@ impl Command {
                 | Command::Press(_)
                 | Command::Open(_)
                 | Command::OpenUrl(_)
+                | Command::OpenIn(..)
+                | Command::PowerShell(..)
                 | Command::Record(true)
+                | Command::Window(_)
         )
+    }
+
+    /// True for commands that ask for a yes in every mode.
+    pub fn always_asks(&self) -> bool {
+        matches!(self, Command::System(s) if s.needs_yes())
+            || matches!(self, Command::Window(w) if w.always_ask())
     }
 
     pub fn target(&self) -> Option<&Target> {
@@ -101,36 +132,13 @@ impl Command {
             },
             Command::Open(a) => format!("open {a}"),
             Command::OpenUrl(u) => format!("open browser {u}"),
+            Command::OpenIn(b, u) => format!("open browser {u} in {b}"),
+            Command::System(s) => s.line(),
             Command::Wait(ms) => format!("wait {ms}"),
             Command::ExpectSelected(n) => format!("expect selected {n}"),
             _ => return None,
         })
     }
-}
-
-/// The input without polite openings, in its own case.
-fn unpolite(input: &str) -> &str {
-    const OPENINGS: [&str; 14] = [
-        "hey glint, ",
-        "hey glint ",
-        "glint, ",
-        "please ",
-        "pls ",
-        "plz ",
-        "dong ",
-        "can you ",
-        "could you ",
-        "tolong ",
-        "coba ",
-        "bisakah kamu ",
-        "bisakah ",
-        "bisa ",
-    ];
-    let mut s = input.trim();
-    while let Some(rest) = OPENINGS.iter().find_map(|p| rest_of(s, p)) {
-        s = rest;
-    }
-    s
 }
 
 /// Remove polite words from the end, in any order.
@@ -142,8 +150,8 @@ fn strip_tails<'a>(mut s: &'a str, tails: &[&str]) -> &'a str {
 }
 
 /// Lowercase, no end punctuation, no polite words.
-fn spoken(input: &str) -> String {
-    let s = unpolite(input).to_ascii_lowercase();
+pub(crate) fn spoken(input: &str) -> String {
+    let s = clean(input).to_ascii_lowercase();
     let mut s = s.trim_end_matches(['.', '!', '?']).trim();
     let tails = [
         " please",
@@ -156,12 +164,18 @@ fn spoken(input: &str) -> String {
         " ya",
         " deh",
         " aja",
+        " now",
+        " right now",
+        " sekarang",
+        // a sentence cut off after the join
+        " and",
+        " then",
+        " dan",
+        " lalu",
+        " terus",
     ];
     s = strip_tails(s, &tails);
-    match s.trim().strip_prefix("bukakan ") {
-        Some(rest) => format!("buka {rest}"),
-        None => s.trim().to_string(),
-    }
+    s.trim().to_string()
 }
 
 /// Everything after "open" or "buka", with no length limit. The caller must match it
@@ -225,7 +239,10 @@ fn parse_open(text: &str) -> Option<Command> {
     let place = words > 1
         && [" page", " section", " tab", " menu", " panel"]
             .iter()
-            .any(|w| name.ends_with(w));
+            .any(|w| name.ends_with(w))
+        || ["halaman ", "tab ", "menu ", "bagian "]
+            .iter()
+            .any(|w| name.starts_with(w));
     (words > 0 && (words <= 3 || vendor && words <= 5) && !sentence && !place)
         .then(|| Command::Open(name.to_string()))
 }
@@ -282,11 +299,29 @@ const KEYS: &[(&[&str], &str)] = &[
     (&["save", "simpan"], "ctrl+s"),
     (&["select all", "pilih semua"], "ctrl+a"),
     (
-        &["volume up", "naikkan volume", "keraskan volume"],
+        &[
+            "volume up",
+            "volum up",
+            "turn up the volume",
+            "turn the volume up",
+            "turn volume up",
+            "naikkan volume",
+            "keraskan volume",
+            "keraskan suara",
+        ],
         "volumeup",
     ),
     (
-        &["volume down", "turunkan volume", "kecilkan volume"],
+        &[
+            "volume down",
+            "volum down",
+            "turn down the volume",
+            "turn the volume down",
+            "turn volume down",
+            "turunkan volume",
+            "kecilkan volume",
+            "kecilkan suara",
+        ],
         "volumedown",
     ),
     (&["mute", "unmute", "bisukan"], "volumemute"),
@@ -299,6 +334,18 @@ const KEYS: &[(&[&str], &str)] = &[
         "lockscreen",
     ),
     (&["page up"], "pageup"),
+    (
+        &["reopen closed tab", "buka lagi tab yang ditutup"],
+        "ctrl+shift+t",
+    ),
+    (&["next tab", "tab berikutnya"], "ctrl+tab"),
+    (&["previous tab", "tab sebelumnya"], "ctrl+shift+tab"),
+    (&["new window", "jendela baru"], "ctrl+n"),
+    (&["find on page", "cari di halaman ini"], "ctrl+f"),
+    (&["address bar", "bilah alamat"], "ctrl+l"),
+    (&["redo"], "ctrl+y"),
+    (&["cut", "potong"], "ctrl+x"),
+    (&["full screen", "layar penuh"], "f11"),
     (&["page down"], "pagedown"),
 ];
 
@@ -335,8 +382,8 @@ fn address(text: &str) -> Option<String> {
         .then(|| format!("https://{text}"))
 }
 
-fn web_search(query: &str) -> Command {
-    let mut url = String::from("https://www.google.com/search?q=");
+fn url_with(base: &str, query: &str) -> Command {
+    let mut url = String::from(base);
     for b in query.trim_end_matches(['.', '!', '?']).bytes() {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -349,9 +396,134 @@ fn web_search(query: &str) -> Command {
     Command::OpenUrl(url)
 }
 
+/// Browsers a user can name, and the program the shell starts for each.
+pub(crate) const BROWSERS: &[(&str, &str)] = &[
+    ("google chrome", "chrome.exe"),
+    ("chrome", "chrome.exe"),
+    ("microsoft edge", "msedge.exe"),
+    ("edge", "msedge.exe"),
+    ("firefox", "firefox.exe"),
+    ("brave", "brave.exe"),
+];
+
+/// The browser a goal says to use: "open chrome", "in edge". A bare "brave" or "edge" is a word.
+pub(crate) fn named_browser(goal: &str) -> Option<&'static str> {
+    let spaced = format!(
+        " {} ",
+        clean(goal).to_lowercase().replace([',', '.', ';'], " ")
+    );
+    BROWSERS
+        .iter()
+        .find(|b| {
+            ["open", "buka", "go to", "in", "on", "di", "use", "pakai"]
+                .iter()
+                .any(|v| spaced.contains(&format!(" {v} {} ", b.0)))
+        })
+        .map(|b| b.0)
+}
+
+/// (name, home page, search address). Sites that people name without ".com".
+const SITES: &[(&str, &str, &str)] = &[
+    (
+        "youtube",
+        "https://www.youtube.com",
+        "https://www.youtube.com/results?search_query=",
+    ),
+    (
+        "google",
+        "https://www.google.com",
+        "https://www.google.com/search?q=",
+    ),
+    (
+        "wikipedia",
+        "https://www.wikipedia.org",
+        "https://en.wikipedia.org/w/index.php?search=",
+    ),
+    (
+        "github",
+        "https://github.com",
+        "https://github.com/search?q=",
+    ),
+    (
+        "google maps",
+        "https://maps.google.com",
+        "https://www.google.com/maps/search/",
+    ),
+    (
+        "gmail",
+        "https://mail.google.com",
+        "https://mail.google.com/mail/u/0/#search/",
+    ),
+];
+
+/// "search SITE for Q", "search Q on SITE", "cari Q di SITE", "open SITE and search for Q".
+/// Gives the query in its own case and the search address of the site.
+fn site_search(input: &str) -> Option<(&str, &'static str)> {
+    // same byte length as the input, so an index in one fits the other
+    let lower = input.to_ascii_lowercase();
+    let end = lower.trim_end_matches(['.', '!', '?', ' ']).len();
+    let (input, lower) = (&input[..end], &lower[..end]);
+    SITES.iter().find_map(|&(site, _, search)| {
+        let before = [
+            format!("search {site} for "),
+            format!("open {site} and search for "),
+            format!("open {site} and search "),
+            format!("buka {site} lalu cari "),
+            format!("buka {site} dan cari "),
+        ];
+        if let Some(p) = before.iter().find(|p| lower.starts_with(p.as_str())) {
+            return Some((&input[p.len()..], search));
+        }
+        let start = ["search for ", "search ", "cari "]
+            .iter()
+            .find(|p| lower.starts_with(**p))?
+            .len();
+        let tail = [" on ", " di "]
+            .iter()
+            .map(|p| format!("{p}{site}"))
+            .find(|t| lower.ends_with(t.as_str()))?;
+        Some((input.get(start..end - tail.len())?, search))
+    })
+}
+
+fn search_url(base: &str, query: &str) -> Option<Command> {
+    // More than a query is a task for the AI.
+    let lower = format!(" {} ", query.to_lowercase().replace([',', ';'], " "));
+    let task = [
+        " and ",
+        " then ",
+        " dan ",
+        " lalu ",
+        " terus ",
+        " kemudian ",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    let q = query.trim_end_matches(['.', '!', '?', ' ']);
+    let q = strip_tails(q, &[" please", " pls", " plz", " dong"]);
+    (!task && !q.is_empty()).then(|| url_with(base, q))
+}
+
 /// Web search and "go to" forms. They keep the case of the input.
 fn parse_web(input: &str) -> Option<Command> {
     let input = unpolite(input);
+    // "search for x in chrome"
+    let low = input.to_ascii_lowercase();
+    let low = low.trim_end_matches(['.', '!', '?', ' ']);
+    for (name, _) in BROWSERS {
+        let tail = [" in ", " on ", " di "]
+            .iter()
+            .map(|p| format!("{p}{name}"))
+            .find(|t| low.ends_with(t.as_str()));
+        if let Some(tail) = tail
+            && let Some(Command::OpenUrl(url)) = parse_web(&input[..low.len() - tail.len()])
+        {
+            return Some(Command::OpenIn(name.to_string(), url));
+        }
+    }
+    if let Some((q, base)) = site_search(input) {
+        return search_url(base, q);
+    }
     let query = [
         "search the web for ",
         "search google for ",
@@ -365,25 +537,19 @@ fn parse_web(input: &str) -> Option<Command> {
     .iter()
     .find_map(|p| rest_of(input, p));
     if let Some(q) = query {
-        // More than a query is a task for the AI.
-        let lower = format!(" {} ", q.to_lowercase().replace([',', ';'], " "));
-        let task = [
-            " and ",
-            " then ",
-            " dan ",
-            " lalu ",
-            " terus ",
-            " kemudian ",
-        ]
-        .iter()
-        .any(|w| lower.contains(w));
-        let q = q.trim_end_matches(['.', '!', '?', ' ']);
-        let q = strip_tails(q, &[" please", " pls", " plz", " dong"]);
-        return (!task).then(|| web_search(q));
+        return search_url("https://www.google.com/search?q=", q);
     }
-    ["go to ", "buka ", "open "]
+    // Whisper can glue the verb: "OpenApple.com". The case keeps "openai.com" and "OpenAI.com".
+    let glued = input.strip_prefix("Open").filter(|r| {
+        let mut c = r.chars();
+        c.next().is_some_and(|c| c.is_ascii_uppercase())
+            && c.next().is_some_and(|c| c.is_ascii_lowercase())
+    });
+    ["go to ", "go into ", "enter ", "visit ", "buka ", "open "]
         .iter()
         .find_map(|p| rest_of(input, p))
+        .map(|a| rest_of(a, "the ").unwrap_or(a))
+        .or(glued)
         // "google.com dong": the shell would run "google.com" as a DOS program
         .map(|a| {
             strip_tails(
@@ -430,6 +596,12 @@ fn typed(input: &str) -> Option<(&str, &str)> {
 
 /// Local commands the bar accepts.
 pub fn parse(input: &str) -> Option<Command> {
+    let input = clean(input);
+    let input = input.as_str();
+    // A message to a person is not one command: see `parse_message`.
+    if parse_message(input).is_some() {
+        return None;
+    }
     // Before everything else: the typed text is never read as a command.
     if type_body(input).is_some() {
         return typed(input)
@@ -439,6 +611,12 @@ pub fn parse(input: &str) -> Option<Command> {
     let mut text = spoken(input);
     if let Some((_, key)) = KEYS.iter().find(|(p, _)| p.contains(&text.as_str())) {
         return Some(Command::Press(key.to_string()));
+    }
+    if let Some(c) = crate::cmd_system::parse(&text) {
+        return Some(Command::System(c));
+    }
+    if let Some(q) = crate::cmd_system::youtube_query(&text) {
+        return search_url("https://www.youtube.com/results?search_query=", q);
     }
     if let Some(s) = indonesian_scroll(&text) {
         text = s;
@@ -486,34 +664,44 @@ pub fn parse(input: &str) -> Option<Command> {
             amount: SCROLL_END,
         });
     }
+    if HALFWAY.contains(&text.as_str()) {
+        return Some(Command::Scroll {
+            dir: Dir::Down,
+            amount: SCROLL_HALF,
+        });
+    }
     if let Some(a) = text.strip_prefix("scroll ") {
         let mut it = a.split_whitespace();
         let dir = Dir::parse(it.next()?)?;
-        let amount = match it.next() {
-            None => DEFAULT_SCROLL,
-            Some(n) => n.parse::<i32>().ok().filter(|n| (1..=50).contains(n))?,
+        let rest: Vec<&str> = it.collect();
+        let amount = match rest.as_slice() {
+            [] => DEFAULT_SCROLL,
+            n => i32::try_from(number(n)?)
+                .ok()
+                .filter(|n| (1..=50).contains(n))?,
         };
-        return it
-            .next()
-            .is_none()
-            .then_some(Command::Scroll { dir, amount });
+        return Some(Command::Scroll { dir, amount });
     }
     if let Some(n) = text
         .strip_prefix("click ")
         .or_else(|| text.strip_prefix("klik "))
     {
-        return n
-            .trim()
-            .parse::<u32>()
-            .ok()
+        let words: Vec<&str> = n.split_whitespace().collect();
+        return number(&words)
+            .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0)
             .map(|n| Command::Click(Target::Number(n)));
     }
     if let Some(url) = rest_of(input, "open browser ") {
         let url = url.trim_end_matches(['.', '!', '?']);
-        return url
-            .starts_with("https://")
-            .then(|| Command::OpenUrl(url.to_string()));
+        let (url, browser) = match url.split_once(" in ") {
+            Some((url, b)) => (url, Some(BROWSERS.iter().find(|x| x.0 == b)?.0)),
+            None => (url, None),
+        };
+        return url.starts_with("https://").then(|| match browser {
+            Some(b) => Command::OpenIn(b.to_string(), url.to_string()),
+            None => Command::OpenUrl(url.to_string()),
+        });
     }
     if let Some(n) = rest_of(input, "expect selected ") {
         return Some(Command::ExpectSelected(n.to_string()));
@@ -526,13 +714,32 @@ pub fn parse(input: &str) -> Option<Command> {
     {
         return Some(Command::Open(target));
     }
+    if let Some(b) = text.strip_prefix("go to ")
+        && BROWSERS.iter().any(|x| x.0 == b)
+    {
+        return Some(Command::Open(b.to_string()));
+    }
     parse_open(&text)
 }
 
 /// `parse`, plus full Start menu names that look like a sentence or lose a word in it.
 /// An installed app also wins over a typo correction.
 pub fn local(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Command> {
+    // before `parse`: it reads some of these as a web search or an app name
+    if let Some(w) = crate::cmd_window::parse(&spoken(input), is_app) {
+        return Some(Command::Window(w));
+    }
     let cmd = parse(input);
+    // "start" and "jalankan" open only an app that surely exists
+    if cmd.is_none()
+        && let text = spoken(input)
+        && let Some(name) = ["start ", "jalankan "]
+            .iter()
+            .find_map(|p| text.strip_prefix(p))
+        && is_app(name)
+    {
+        return Some(Command::Open(name.to_string()));
+    }
     // an app such as "paint.net" wins over the web address
     if matches!(cmd, None | Some(Command::Open(_) | Command::OpenUrl(_)))
         && crate::catalog::lookup(&spoken(input)).is_none()
@@ -540,6 +747,12 @@ pub fn local(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Command> {
         && is_app(&name)
     {
         return Some(Command::Open(name));
+    }
+    if let Some(Command::Open(name)) = &cmd
+        && let Some(site) = SITES.iter().find(|s| s.0 == name)
+        && !is_app(name)
+    {
+        return Some(Command::OpenUrl(site.1.to_string()));
     }
     cmd
 }
@@ -573,7 +786,7 @@ fn chain_words(input: &str) -> Vec<&str> {
 /// built-in command. The longest part wins, so names that contain "and" stay whole.
 /// An unquoted "type X" takes the rest of the line, so it is always the last step.
 pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Command>> {
-    if local(input, is_app).is_some() {
+    if local(input, is_app).is_some() || parse_message(input).is_some() {
         return None;
     }
     let words = chain_words(input);
@@ -591,9 +804,20 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
             return None;
         }
         let rest = &input[at(words[start])..];
+        let calculator = out.iter().any(is_calculator);
+        // the rest of the line is one sum: "find the cube root of 765"
+        let sum = question(rest)
+            .or_else(|| question(rest.strip_prefix("cari ")?))
+            .filter(|_| calculator);
+        if let Some(sum) = sum {
+            out.push(Command::Type(sum.keys));
+            break;
+        }
         if type_body(rest).is_some() {
             let (text, after) = typed(rest).filter(|(t, _)| !t.is_empty())?;
-            out.push(Command::Type(text.to_string()));
+            // a calculator takes keys, not words
+            let keys = math(text).filter(|_| calculator).map(|s| s.keys);
+            out.push(Command::Type(keys.unwrap_or_else(|| text.to_string())));
             if after.is_empty() {
                 break;
             }
@@ -606,7 +830,12 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
                 .unwrap_or(words.len());
             let (end, cmd) = (start + 1..=limit).rev().find_map(|end| {
                 // "open paint and" is not a name: the join belongs to the gap.
-                let cut = end == words.len() || is_join(words[end]) || ends(words[end - 1]);
+                let cut = end == words.len()
+                    || is_join(words[end])
+                    || ends(words[end - 1])
+                    // speech drops the join: "go to example.com scroll halfway"
+                    || ["scroll", "gulir"].iter().any(|s| words[end].eq_ignore_ascii_case(s))
+                        && address(words[end - 1]).is_some();
                 if !cut || is_join(words[end - 1]) {
                     return None;
                 }
@@ -620,7 +849,200 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
             start += 1;
         }
     }
-    (out.len() > 1).then_some(out)
+    // a power action is never one step of a longer line
+    if out.len() < 2 || out.iter().any(Command::always_asks) {
+        return None;
+    }
+    // "open chrome and search for x": the address goes to that browser, not the default one
+    let mut i = 0;
+    while i + 1 < out.len() {
+        if let (Command::Open(b), Command::OpenUrl(u)) = (&out[i], &out[i + 1])
+            && BROWSERS.iter().any(|x| x.0 == b)
+        {
+            out[i] = Command::OpenIn(b.clone(), u.clone());
+            out.remove(i + 1);
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn is_calculator(c: &Command) -> bool {
+    matches!(c, Command::Open(n) if ["calculator", "kalkulator", "calc"].contains(&n.as_str()))
+}
+
+/// "open paint and draw a circle": the leading app launch and what is left for the model. Only
+/// for an app that surely exists.
+pub fn parse_lead<'a>(input: &'a str, is_app: &dyn Fn(&str) -> bool) -> Option<(Command, &'a str)> {
+    let words = chain_words(input);
+    let at = |s: &str| s.as_ptr() as usize - input.as_ptr() as usize;
+    (1..words.len()).rev().find_map(|end| {
+        let cut = is_join(words[end]) || words[end - 1].ends_with([',', ';']);
+        if !cut || is_join(words[end - 1]) {
+            return None;
+        }
+        let part = words[..end].join(" ");
+        let cmd = local(part.trim_end_matches([',', ';']), is_app)?;
+        let known = matches!(&cmd, Command::Open(n) if is_app(n) || crate::catalog::is_common(n));
+        let next = words[end..].iter().find(|w| !is_join(w))?;
+        known.then(|| (cmd, &input[at(next)..]))
+    })
+}
+
+/// Text for one person in a chat app. It is typed and never sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// None: the chat app that is in front.
+    pub app: Option<String>,
+    pub to: String,
+    pub text: String,
+}
+
+const CHAT_APPS: [&str; 2] = ["whatsapp", "telegram"];
+
+/// "open WhatsApp and type to NAME: TEXT", "ketik ke NAME: TEXT".
+pub fn parse_message(input: &str) -> Option<Message> {
+    let input = clean(input);
+    // same byte length, so an index in one fits the other
+    let low = input.to_ascii_lowercase();
+    let (app, start) = if low.starts_with("type ") || low.starts_with("ketik ") {
+        (None, 0)
+    } else {
+        let head = ["open ", "buka "].iter().find(|p| low.starts_with(**p))?;
+        let at = [" type ", " ketik "]
+            .iter()
+            .filter_map(|v| low.find(v))
+            .min()?;
+        let mut app = low.get(head.len()..at)?.trim();
+        for join in [" and", " then", " lalu", " dan", " terus", ","] {
+            app = app.strip_suffix(join).unwrap_or(app).trim();
+        }
+        (Some(*CHAT_APPS.iter().find(|a| **a == app)?), at + 1)
+    };
+    let (_verb, rest) = input[start..].split_once(' ')?;
+    let rest = ["to ", "ke ", "kepada "]
+        .iter()
+        .find_map(|p| rest_of(rest, p))?;
+    // Without a chat app a comma is normal text, for example "to be, or not to be".
+    let marks: &[char] = if app.is_some() { &[':', ','] } else { &[':'] };
+    let (to, text) = rest.split_once(marks)?;
+    let (to, text) = (to.trim(), text.trim());
+    // a line break would press Enter and send
+    let bad = to.is_empty()
+        || to.split_whitespace().count() > 4
+        || text.is_empty()
+        || text.contains(char::is_control);
+    (!bad).then(|| Message {
+        app: app.map(String::from),
+        to: to.to_string(),
+        text: text.to_string(),
+    })
+}
+
+/// First words that make a spoken line an order to Glint.
+const ACTIONS: &[&str] = &[
+    "open",
+    "buka",
+    "click",
+    "klik",
+    "press",
+    "tekan",
+    "type",
+    "ketik",
+    "write",
+    "tulis",
+    "scroll",
+    "gulir",
+    "search",
+    "cari",
+    "find",
+    "go",
+    "visit",
+    "enter",
+    "close",
+    "tutup",
+    "start",
+    "run",
+    "jalankan",
+    "launch",
+    "play",
+    "putar",
+    "pause",
+    "turn",
+    "nyalakan",
+    "matikan",
+    "set",
+    "atur",
+    "change",
+    "ubah",
+    "show",
+    "tampilkan",
+    "hide",
+    "switch",
+    "send",
+    "kirim",
+    "take",
+    "ambil",
+    "create",
+    "buat",
+    "make",
+    "delete",
+    "hapus",
+    "select",
+    "pilih",
+    "copy",
+    "paste",
+    "save",
+    "simpan",
+    "move",
+    "drag",
+    "rename",
+    "download",
+    "install",
+    "enable",
+    "disable",
+    "increase",
+    "decrease",
+    "lower",
+    "raise",
+    "mute",
+    "unmute",
+    "minimize",
+    "maximize",
+    "draw",
+    "gambar",
+    "check",
+    "read",
+    "watch",
+    "wait",
+    "remind",
+];
+
+/// The line starts with an action verb and says more, or with the wake word "Glint".
+fn addressed(line: &str) -> bool {
+    let words: Vec<String> = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let wake = |i: usize| words.get(i).is_some_and(|w| w == "glint");
+    if wake(0) || wake(1) && ["hey", "hi", "ok", "okay", "oke", "halo"].contains(&&*words[0]) {
+        return true;
+    }
+    let said = clean(line).to_lowercase();
+    let mut said = said
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    said.next().is_some_and(|w| ACTIONS.contains(&w)) && said.next().is_some()
+}
+
+/// Speech from an open microphone: a built-in command, or words clearly meant for Glint.
+/// Anything else is talk in the room.
+pub fn for_glint(line: &str, is_app: &dyn Fn(&str) -> bool) -> bool {
+    local(line, is_app).is_some()
+        || parse_chain(line, is_app).is_some()
+        || parse_message(line).is_some()
+        || addressed(line)
 }
 
 /// Like `parse`, plus the lines a saved workflow holds: click NAME, type TEXT, press KEY, wait MS.
@@ -718,6 +1140,27 @@ mod tests {
         assert_eq!(parse("gulir ke bawah"), scroll(Dir::Down, DEFAULT_SCROLL));
         assert_eq!(parse("gulir atas 5"), scroll(Dir::Up, 5));
         assert_eq!(parse("gulir"), scroll(Dir::Down, DEFAULT_SCROLL));
+    }
+
+    #[test]
+    fn sites() {
+        let url = |u: &str| Some(Command::OpenUrl(u.into()));
+        let yt = url("https://www.youtube.com/results?search_query=Lofi+Beats");
+        for p in [
+            "search youtube for Lofi Beats",
+            "search for Lofi Beats on YouTube.",
+            "cari Lofi Beats di youtube",
+            "open youtube and search for Lofi Beats",
+        ] {
+            assert_eq!(parse(p), yt, "{p}");
+        }
+        assert_eq!(parse("search youtube for jazz and play it"), None);
+        let no = |_: &str| false;
+        assert_eq!(local("open gmail", &no), url("https://mail.google.com"));
+        assert_eq!(
+            local("open youtube", &|_| true),
+            Some(Command::Open("youtube".into()))
+        );
     }
 
     #[test]
@@ -823,13 +1266,27 @@ mod tests {
         let chain = |s: &str| parse_chain(s, &apps);
         let open = |t: &str| Command::Open(t.into());
         let search = parse("search for apple.com").unwrap();
+        let Command::OpenUrl(u) = search.clone() else {
+            panic!("{search:?}")
+        };
+        let in_chrome = Command::OpenIn("chrome".into(), u);
+        for text in [
+            "open chrome and search for apple.com",
+            "go to Chrome and search for apple.com",
+        ] {
+            assert_eq!(chain(text), Some(vec![in_chrome.clone()]), "{text}");
+        }
         assert_eq!(
-            chain("open chrome and search for apple.com"),
-            Some(vec![open("chrome"), search.clone()])
+            parse("search for apple.com in chrome"),
+            Some(in_chrome.clone())
+        );
+        assert_eq!(
+            parse_step(&in_chrome.to_line().unwrap()),
+            Some(in_chrome.clone())
         );
         assert_eq!(
             chain("Buka chrome lalu cari apple.com"),
-            Some(vec![open("chrome"), search])
+            Some(vec![in_chrome])
         );
         assert_eq!(chain("open paint, then scroll down").unwrap().len(), 2);
         assert_eq!(chain("open paint, scroll down; copy").unwrap().len(), 3);
@@ -936,6 +1393,175 @@ mod tests {
         assert_eq!(parse("open pant"), open("pant"));
         assert_eq!(local("open chrom", &|n| n == "chrom"), open("chrom"));
         assert_eq!(parse("task manger"), None);
+    }
+
+    #[test]
+    fn browser_named_in_a_goal() {
+        assert_eq!(named_browser("open Chrome and do it"), Some("chrome"));
+        assert_eq!(named_browser("search for cats in edge"), Some("edge"));
+        assert_eq!(named_browser("search for brave heart"), None);
+    }
+
+    #[test]
+    fn noisy_speech() {
+        let open = |t: &str| Some(Command::Open(t.into()));
+        for (text, app) in [
+            ("opne chrmoe", "chrome"),
+            ("ok now open chrome", "chrome"),
+            ("um, can you please opne calcultor for me", "calculator"),
+            ("tolong buak notepad dong", "notepad"),
+            ("bukain kalkulator sekarang", "kalkulator"),
+            ("launch spotfy", "spotify"),
+            ("open chrome and", "chrome"),
+        ] {
+            assert_eq!(parse(text), open(app), "{text}");
+        }
+        assert_eq!(parse("klik lima"), Some(Command::Click(Target::Number(5))));
+        assert_eq!(
+            parse("scrol down three"),
+            Some(Command::Scroll {
+                dir: Dir::Down,
+                amount: 3
+            })
+        );
+        for no in ["oven the pizza", "buku resep", "ok", "open", "okay now"] {
+            assert_eq!(parse(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn compound_requests() {
+        let no = |_: &str| false;
+        for text in [
+            "open calculator and type 12 times 8",
+            "buka kalkulator lalu ketik 12 kali 8",
+            "ok now opne calculator and calculate twelve times eight",
+        ] {
+            let chain = parse_chain(text, &no).unwrap();
+            assert_eq!(chain[1], Command::Type("12*8=".into()), "{text}");
+        }
+        for text in [
+            "Open calculator and find the cube root of 765.",
+            "buka kalkulator lalu cari akar pangkat tiga dari 765",
+        ] {
+            let chain = parse_chain(text, &no).unwrap();
+            let Command::Type(keys) = &chain[1] else {
+                panic!("{text}: {chain:?}")
+            };
+            assert!(keys.starts_with("9.14577427"), "{keys}");
+        }
+        assert_eq!(
+            parse_chain("open notepad and type 12 times 8", &no).unwrap()[1],
+            Command::Type("12 times 8".into())
+        );
+        let paint = |n: &str| n == "paint";
+        assert_eq!(
+            parse_lead("open paint and draw a circle", &paint),
+            Some((Command::Open("paint".into()), "draw a circle"))
+        );
+        assert_eq!(
+            parse_lead("buka paint terus gambar lingkaran", &paint)
+                .unwrap()
+                .1,
+            "gambar lingkaran"
+        );
+        assert_eq!(parse_lead("open the report and email it", &paint), None);
+        assert_eq!(parse_lead("shut down then open paint", &paint), None);
+    }
+
+    #[test]
+    fn room_talk_is_not_for_glint() {
+        let no = |_: &str| false;
+        for noise in [
+            "Yes, this is the video. See you later",
+            "Amen",
+            "Kalau dia terbang, udah jahat itu juga",
+            "You're going to make a move, then I'm going to make a move",
+            "Yes, I do",
+            "There's much about it",
+            "open",
+        ] {
+            assert!(!for_glint(noise, &no), "{noise}");
+        }
+        for order in [
+            "Can you open code?",
+            "Glint, what is on my screen",
+            "hey glint what time is it",
+            "scroll down",
+            "buka kalkulator",
+            "tolong matikan lampu malam",
+            "open chrome and go to cloveai.app scroll halfway",
+        ] {
+            assert!(for_glint(order, &no), "{order}");
+        }
+    }
+
+    #[test]
+    fn spoken_addresses() {
+        let no = |_: &str| false;
+        for (said, url) in [
+            ("Go into the apple.com", "https://apple.com"),
+            ("Please enter Apple.com", "https://Apple.com"),
+            ("OpenApple.com", "https://Apple.com"),
+            ("go to apple.com", "https://apple.com"),
+        ] {
+            assert_eq!(
+                local(said, &no),
+                Some(Command::OpenUrl(url.into())),
+                "{said}"
+            );
+        }
+        assert_eq!(parse("OpenAI.com"), None);
+        assert_eq!(parse("openai.com"), None);
+    }
+
+    #[test]
+    fn browser_address_and_scroll_need_no_model() {
+        let go = Command::OpenIn("chrome".into(), "https://cloveai.app".into());
+        for (end, amount) in [("halfway", SCROLL_HALF), ("bottom", SCROLL_END)] {
+            let said = format!("open chrome and go to cloveai.app scroll {end}");
+            assert_eq!(
+                parse_chain(&said, &|_| false),
+                Some(vec![
+                    go.clone(),
+                    Command::Scroll {
+                        dir: Dir::Down,
+                        amount
+                    }
+                ]),
+                "{said}"
+            );
+        }
+        let top = parse_chain("open chrome and go to cloveai.app scroll top", &|_| false);
+        assert_eq!(
+            top.unwrap()[1],
+            Command::Scroll {
+                dir: Dir::Up,
+                amount: SCROLL_END
+            }
+        );
+    }
+
+    #[test]
+    fn messages_are_not_typed_whole() {
+        let said = "open WhatsApp and type to uncle paulus: I'm late";
+        let m = parse_message(said).unwrap();
+        assert_eq!(m.app.as_deref(), Some("whatsapp"));
+        assert_eq!(
+            (m.to.as_str(), m.text.as_str()),
+            ("uncle paulus", "I'm late")
+        );
+        let id = parse_message("ketik ke Budi: aku telat").unwrap();
+        assert_eq!(
+            (id.app, id.to.as_str(), id.text.as_str()),
+            (None, "Budi", "aku telat")
+        );
+        for line in [said, "ketik ke Budi: aku telat"] {
+            assert_eq!(local(line, &|_| false), None);
+            assert_eq!(parse_chain(line, &|_| false), None);
+        }
+        assert_eq!(parse_message("type to be, or not to be"), None);
+        assert_eq!(parse_message("open notepad and type to Sam: hi"), None);
     }
 
     #[test]

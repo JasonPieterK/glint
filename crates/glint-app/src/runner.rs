@@ -12,6 +12,7 @@ use glint_core::config::{AskBefore, Config};
 use glint_core::desktop::Desktop;
 use glint_core::safety::{Risk, StopFlag, UiHooks};
 use glint_core::workflows::{Store, Workflow, WorkflowCmd, replay};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub enum UiEv {
         /// The job stopped or an error ended it.
         failed: bool,
     },
+    /// A timer ran out.
+    Alert(String),
 }
 
 pub enum Job {
@@ -36,6 +39,22 @@ pub enum Job {
     /// One built-in command, or a chain of them.
     Local(Vec<Command>),
     Workflow(WorkflowCmd, Option<Outcome>),
+    /// Text for one person in a chat app. No model.
+    Message(glint_core::commands::Message),
+    /// An instant tool, see `glint_core::cmd_tools`.
+    Tool(glint_core::cmd_tools::Tool),
+}
+
+/// Questions that wait for an answer, over all runs. Live mode must not click meanwhile.
+static OPEN_APPROVALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts down also when the waiting future is dropped.
+struct Asking;
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        OPEN_APPROVALS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -43,6 +62,8 @@ pub struct Hooks {
     pub stop: StopFlag,
     tx: Sender<UiEv>,
     ctx: egui::Context,
+    /// Answer every question with yes.
+    pub yes: bool,
 }
 
 impl Hooks {
@@ -51,10 +72,11 @@ impl Hooks {
             stop: StopFlag::default(),
             tx,
             ctx,
+            yes: false,
         }
     }
 
-    fn send(&self, ev: UiEv) {
+    pub(crate) fn send(&self, ev: UiEv) {
         let _ = self.tx.send(ev);
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -68,12 +90,20 @@ impl UiHooks for Hooks {
     fn status(&self, text: &str) {
         self.send(UiEv::Status(text.to_string()));
     }
+    fn approval_open(&self) -> bool {
+        OPEN_APPROVALS.load(Ordering::SeqCst) > 0
+    }
     // The pill drops the sender on Stop, which answers no.
     async fn approve(&self, question: &str, _: Risk) -> bool {
         if self.stop.is_set() {
             return false;
         }
+        if self.yes {
+            return true;
+        }
         let (tx, rx) = oneshot::channel();
+        OPEN_APPROVALS.fetch_add(1, Ordering::SeqCst);
+        let _asking = Asking;
         self.send(UiEv::Approve(question.to_string(), tx));
         rx.await.unwrap_or(false) && !self.stop.is_set()
     }
@@ -89,6 +119,8 @@ impl UiHooks for Hooks {
 
 enum Msg {
     Run(Job, Box<Config>, Hooks),
+    /// Settings changed: stop a local model that is not needed any more.
+    Trim(Box<Config>),
     Quit,
 }
 
@@ -115,6 +147,10 @@ impl Runner {
         let _ = self.tx.send(Msg::Run(job, Box::new(cfg), hooks));
     }
 
+    pub fn trim(&self, cfg: Config) {
+        let _ = self.tx.send(Msg::Trim(Box::new(cfg)));
+    }
+
     /// Drop the provider (which stops llama-server). Set the stop flag of a running job first.
     pub fn quit(&self) {
         let _ = self.tx.send(Msg::Quit);
@@ -126,7 +162,7 @@ impl Runner {
     }
 }
 
-type Cached = Option<(String, Box<dyn Provider>)>;
+pub(crate) type Cached = Option<(String, Box<dyn Provider>)>;
 /// The small model of the hybrid router, kept loaded between jobs.
 type Local = Option<(String, LazyProvider)>;
 
@@ -140,7 +176,21 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
     // Kept between jobs: a local llama-server stays loaded until quit or a settings change.
     let mut provider: Cached = None;
     let mut local: Local = None;
-    while let Ok(Msg::Run(job, cfg, hooks)) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
+        let (job, cfg, hooks) = match msg {
+            Msg::Run(job, cfg, hooks) => (job, cfg, hooks),
+            Msg::Trim(cfg) => {
+                // the server process is a child of the runtime
+                let _guard = rt.enter();
+                trim(&cfg, &mut provider, &mut local);
+                continue;
+            }
+            Msg::Quit => break,
+        };
+        {
+            let _guard = rt.enter();
+            trim(&cfg, &mut provider, &mut local);
+        }
         let done = rt.block_on(async {
             tokio::select! {
                 d = run(job, &cfg, &hooks, &desktop, &mut provider, &mut local) => d,
@@ -152,6 +202,23 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
     // the provider owns child processes; drop it inside the runtime
     let _guard = rt.enter();
     drop((provider, local));
+}
+
+/// A cloud provider without hybrid keeps no llama-server running.
+fn trim(cfg: &Config, provider: &mut Cached, local: &mut Local) {
+    if cfg.provider == "local" {
+        *local = None;
+        return;
+    }
+    if !cfg.hybrid_on() {
+        *local = None;
+    }
+    if provider
+        .as_ref()
+        .is_some_and(|(_, p)| p.id() == glint_ai::ProviderId::Local)
+    {
+        *provider = None;
+    }
 }
 
 async fn stopped(stop: &StopFlag) {
@@ -173,7 +240,7 @@ fn ended(text: impl Into<String>, failed: bool) -> UiEv {
     }
 }
 
-fn ask_level(cfg: &Config) -> AskBefore {
+pub(crate) fn ask_level(cfg: &Config) -> AskBefore {
     if cfg.autonomous {
         AskBefore::Nothing
     } else {
@@ -189,18 +256,39 @@ async fn run(
     provider: &mut Cached,
     local: &mut Local,
 ) -> UiEv {
-    match job {
+    let ended_with = match job {
         Job::Local(cmds) => match local_commands(&cmds, cfg, hooks, desktop).await {
+            Ok(text) => done(text),
+            Err(e) => ended(e, true),
+        },
+        Job::Message(m) => {
+            let agent = Agent::new(AgentConfig {
+                ask_before: ask_level(cfg),
+                display: cfg.display_index,
+                language: cfg.language.clone(),
+                autonomous: cfg.autonomous,
+                skip_delete_confirm: cfg.skip_delete_confirm,
+                ..Default::default()
+            });
+            let out = agent.send_message(&m, desktop, hooks).await;
+            ended(out.text, out.status != Status::Done)
+        }
+        Job::Tool(tool) => match crate::tools::job(tool, cfg, hooks, desktop, provider).await {
             Ok(text) => done(text),
             Err(e) => ended(e, true),
         },
         Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
         Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
+    };
+    if let UiEv::Done { failed, text, .. } = &ended_with {
+        // a good reply can hold clipboard or file text, so only an error is written out
+        crate::actionlog::note("ended", if *failed { text } else { "ok" });
     }
+    ended_with
 }
 
 /// Run built-in commands in order, each with its own approval. The first failure ends the chain.
-async fn local_commands(
+pub(crate) async fn local_commands(
     cmds: &[Command],
     cfg: &Config,
     hooks: &Hooks,
@@ -218,6 +306,7 @@ async fn local_commands(
             &cfg.language,
             cfg.skip_delete_confirm,
             cfg.autonomous,
+            false,
         )
         .await;
         text = match out {
@@ -284,6 +373,16 @@ async fn workflow(
             },
             &[("name", &name)],
         ),
+        WorkflowCmd::Next(name, item) => {
+            let Some(w) = store.load(&name) else {
+                return sf(lang, "wf_missing", &[("name", &name)]);
+            };
+            let tries = glint_core::teach::TRIES;
+            match glint_core::teach::replay(&w.taught, item, desktop, hooks, lang, tries).await {
+                Ok(()) => s(lang, "wf_done"),
+                Err(e) => e,
+            }
+        }
         WorkflowCmd::Run(name) => {
             let Some(w) = store.load(&name) else {
                 return sf(lang, "wf_missing", &[("name", &name)]);
@@ -314,7 +413,7 @@ async fn workflow(
     }
 }
 
-fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
+pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     let id = crate::settings::provider_id(&cfg.provider).ok_or("Pick a provider in Settings.")?;
     let opt = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
     let local = if id == glint_ai::ProviderId::Local {
@@ -393,6 +492,7 @@ async fn agent(
         instructions: cfg.instructions.clone(),
         hybrid,
         local_loop: cfg.local_loop,
+        free_commands: cfg.free_commands,
         skip_delete_confirm: cfg.skip_delete_confirm,
         ..Default::default()
     });
@@ -400,7 +500,8 @@ async fn agent(
     let out = agent
         .run_with_local(&goal, p.as_ref(), small, desktop, hooks)
         .await;
-    desktop.log_tokens(out.tokens, &out.tiers);
+    let used = format!("{}{}", cfg.provider, if hybrid { "+local" } else { "" });
+    desktop.log_tokens(out.tokens, &out.tiers, &used);
     let text = out.text.clone();
     if out.status == Status::Failed {
         // a broken connection or dead local server: build the provider again next time

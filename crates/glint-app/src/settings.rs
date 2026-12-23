@@ -197,6 +197,11 @@ pub struct App {
     /// The sign-in page, to open it again.
     sign_url: Option<String>,
     codex: Option<std::path::PathBuf>,
+    /// Microphones at the time the window opened.
+    mics: Vec<String>,
+    /// The hotkey row that records key presses, and the last problem of a row.
+    recording: Option<usize>,
+    record_note: Option<(usize, String)>,
     /// Autonomous flags when the window opened, to see if the user changed them here.
     opened: (bool, bool),
 }
@@ -241,6 +246,9 @@ impl App {
             codex_total: Arc::default(),
             secret_name: String::new(),
             secret_value: String::new(),
+            mics: glint_audio::mic::names(),
+            recording: None,
+            record_note: None,
         };
         a.refresh_key();
         a
@@ -362,6 +370,9 @@ impl App {
             self.work.keep_autonomous = false;
         }
         self.work.setup_done = true;
+        if !self.work.save_dictation_audio {
+            let _ = std::fs::remove_file(crate::config::last_audio());
+        }
         {
             // the tray may have changed these while the window was open
             let now = lock(&self.shared);
@@ -439,6 +450,14 @@ impl App {
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.drain();
+        // a click anywhere ends a recording, so no hidden row keeps the keyboard
+        if ui.input(|i| i.pointer.any_pressed()) {
+            self.stop_recording();
+        }
+        if self.recording.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
         let lang = self.lang();
         egui::Panel::bottom("bar")
             .frame(bar_frame(ui))
@@ -729,6 +748,8 @@ impl App {
             // a model name of one service means nothing to another
             self.work.model.clear();
             self.work.speed.clear();
+            // a newly picked provider does all of the work
+            self.work.hybrid = "off".into();
             self.models.clear();
             self.key_input.clear();
             self.key_warn = None;
@@ -897,7 +918,7 @@ impl App {
                 }
                 let env = id.and_then(|i| glint_ai::env_key_name(i, Some(&self.work.base_url)));
                 if let Some(name) = &env {
-                    ui.label(format!("The key from {name} is active."));
+                    ui.label(format!("Glint uses the key in {name}."));
                 }
                 ui.horizontal(|ui| {
                     let typed = !self.key_input.trim().is_empty();
@@ -1045,7 +1066,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
             row(
                 ui,
                 t(lang, "settings.hybrid"),
-                "The local model picks single clicks before the cloud is asked. It failed the escalation test: docs/bench.md.",
+                "Off: a cloud provider does all of the work. On: the model on this PC picks single clicks first. It failed the escalation test: docs/bench.md.",
                 |ui| {
                     toggle(ui, &mut hybrid, t(lang, "settings.hybrid"));
                 },
@@ -1063,6 +1084,19 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                         ui,
                         &mut self.work.local_loop,
                         t(lang, "settings.local_loop"),
+                    );
+                },
+            );
+            divider(ui);
+            row(
+                ui,
+                t(lang, "settings.free_commands"),
+                "Cloud models only. A model may suggest one PowerShell line. You read it and click to allow it, every time.",
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.work.free_commands,
+                        t(lang, "settings.free_commands"),
                     );
                 },
             );
@@ -1265,12 +1299,13 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
     }
 
     fn hotkey_rows(&mut self, ui: &mut egui::Ui, lang: &str) {
-        for (i, (key, help, v)) in [
-            ("settings.hotkey", "Opens the bar.", &mut self.work.hotkey),
+        let defaults = Config::default();
+        for (i, (key, help, default)) in [
+            ("settings.hotkey", "Shows the Glint bar.", &defaults.hotkey),
             (
                 "settings.dictate_hotkey",
                 "Starts and stops dictation.",
-                &mut self.work.dictate_hotkey,
+                &defaults.dictate_hotkey,
             ),
         ]
         .into_iter()
@@ -1279,34 +1314,154 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
             if i > 0 {
                 divider(ui);
             }
-            let bad = glint_win::hotkey::parse_hotkey(v).is_none();
-            let taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).contains(v);
-            let mut taken_text = t(lang, "settings.hk_taken").to_string();
-            if let Some(active) = *FALLBACK.lock().unwrap_or_else(|e| e.into_inner())
-                && i == 1
-            {
-                taken_text = format!("{taken_text} {}: {active}", t(lang, key));
+            self.poll_recorder(i);
+            let v = if i == 0 {
+                &self.work.hotkey
+            } else {
+                &self.work.dictate_hotkey
             }
-            row(
-                ui,
-                t(lang, key),
-                if bad {
-                    "Not valid. Example: Ctrl+Space"
-                } else if taken {
-                    &taken_text
-                } else {
-                    help
-                },
-                |ui| {
-                    ui.add(theme::input(v).desired_width(180.0));
-                },
-            );
+            .clone();
+            let other = if i == 0 {
+                &self.work.dictate_hotkey
+            } else {
+                &self.work.hotkey
+            };
+            let parse = glint_win::hotkey::parse_hotkey;
+            let recording = self.recording == Some(i);
+            let taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&v);
+            let problem = if let Some((at, text)) = &self.record_note
+                && *at == i
+            {
+                Some(text.clone())
+            } else if parse(&v).is_none() {
+                Some("This combination is not allowed. Record a new one.".to_string())
+            } else if parse(&v) == parse(other) {
+                Some("Both hotkeys are the same. Change one.".to_string())
+            } else if taken {
+                let mut text = t(lang, "settings.hk_taken").to_string();
+                if let Some(active) = *FALLBACK.lock().unwrap_or_else(|e| e.into_inner())
+                    && i == 1
+                {
+                    text = format!("{text} {}: {active}", t(lang, key));
+                }
+                Some(text)
+            } else {
+                None
+            };
+            let help = if recording {
+                "Press the keys now. Esc cancels."
+            } else {
+                help
+            };
+            let mut clicked = false;
+            let mut reset = false;
+            row(ui, t(lang, key), help, |ui| {
+                // right to left: the reset button sits at the edge
+                if v != *default {
+                    reset = theme::button(ui, Icon::Refresh, "Reset", Kind::Secondary).clicked();
+                }
+                clicked = recorder(ui, t(lang, key), &v, recording);
+            });
+            if let Some(text) = problem {
+                let red = Palette::of(ui.ctx()).red;
+                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(red)).wrap());
+            }
+            if reset {
+                self.set_hotkey(i, default.clone());
+                self.stop_recording();
+            }
+            if clicked && !recording {
+                glint_win::keyboard::record(true);
+                self.recording = Some(i);
+                self.record_note = None;
+            }
         }
+    }
+
+    fn set_hotkey(&mut self, i: usize, v: String) {
+        if i == 0 {
+            self.work.hotkey = v;
+        } else {
+            self.work.dictate_hotkey = v;
+        }
+        self.record_note = None;
+    }
+
+    fn stop_recording(&mut self) {
+        if self.recording.take().is_some() {
+            glint_win::keyboard::record(false);
+        }
+    }
+
+    fn poll_recorder(&mut self, i: usize) {
+        use glint_win::keyboard::Recorded;
+        if self.recording != Some(i) {
+            return;
+        }
+        match glint_win::keyboard::take_recorded() {
+            None => return,
+            Some(Recorded::Cancel) => {}
+            Some(Recorded::Unsupported) => {
+                self.record_note = Some((
+                    i,
+                    "That key cannot be used. Use a letter, digit, F key, Space, Enter or Tab."
+                        .into(),
+                ));
+                return;
+            }
+            Some(Recorded::Keys(keys)) => {
+                if glint_win::hotkey::parse_hotkey(&keys).is_none() {
+                    self.record_note = Some((i, "Hold Ctrl, Alt or Win with that key.".into()));
+                    return;
+                }
+                let free = self.is_free(&keys);
+                self.set_hotkey(i, keys);
+                if !free {
+                    self.record_note =
+                        Some((i, "Another app uses this hotkey. Pick another one.".into()));
+                }
+            }
+        }
+        self.stop_recording();
+    }
+
+    /// True when Windows would give the hotkey to Glint, or Glint has it now.
+    fn is_free(&self, keys: &str) -> bool {
+        let parse = glint_win::hotkey::parse_hotkey;
+        let ours = {
+            let c = lock(&self.shared);
+            [c.hotkey.clone(), c.dictate_hotkey.clone()]
+        };
+        ours.iter().any(|o| parse(o) == parse(keys)) || glint_win::hotkey::register(keys).is_ok()
     }
 
     fn voice_ui(&mut self, ui: &mut egui::Ui, lang: &str) {
         card(ui, |ui| self.hotkey_rows(ui, lang));
         card(ui, |ui| {
+            row(
+                ui,
+                "Microphone",
+                "Used by dictation, live mode and voice.",
+                |ui| {
+                    let now = &mut self.work.mic_device;
+                    let shown = if now.is_empty() {
+                        "Windows default".to_string()
+                    } else {
+                        now.clone()
+                    };
+                    egui::ComboBox::from_id_salt("mic")
+                        .selected_text(shown)
+                        .width(220.0)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(now, String::new(), "Windows default");
+                            for name in &self.mics {
+                                ui.selectable_value(now, name.clone(), name);
+                            }
+                        });
+                },
+            );
+            divider(ui);
             row(
                 ui,
                 "Speech language",
@@ -1327,6 +1482,16 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                                 );
                             }
                         });
+                },
+            );
+            divider(ui);
+            let label = "Save last dictation audio";
+            row(
+                ui,
+                label,
+                "Keeps one file, last-dictation.wav in %APPDATA%\\Glint, to check accuracy. It stays on this PC.",
+                |ui| {
+                    toggle(ui, &mut self.work.save_dictation_audio, label);
                 },
             );
         });
@@ -1459,6 +1624,43 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
             }
         });
     }
+}
+
+/// The hotkey as keycaps. A click starts recording. True when clicked.
+fn recorder(ui: &mut egui::Ui, name: &str, hotkey: &str, recording: bool) -> bool {
+    let p = Palette::of(ui.ctx());
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(220.0, 36.0), Sense::click());
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}: {hotkey}"))
+    });
+    let edge = if recording || r.has_focus() {
+        Stroke::new(2.0, p.accent_text)
+    } else {
+        Stroke::new(1.0, p.line)
+    };
+    if r.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.hover);
+    }
+    ui.painter()
+        .rect_stroke(rect, 6.0, edge, egui::StrokeKind::Inside);
+    let at = Pos2::new(rect.left() + 8.0, rect.center().y - theme::KEYCAP_H / 2.0);
+    let shown = if recording {
+        glint_win::keyboard::held().join("+")
+    } else {
+        hotkey.to_string()
+    };
+    if shown.is_empty() {
+        ui.painter().text(
+            Pos2::new(at.x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Press keys...",
+            egui::FontId::proportional(14.0),
+            p.muted,
+        );
+    } else {
+        theme::keycaps_at(ui.painter(), at, &shown, &p);
+    }
+    r.on_hover_text("Click, then press the new keys").clicked()
 }
 
 /// Header, footer and sidebar: page color with room around the content.

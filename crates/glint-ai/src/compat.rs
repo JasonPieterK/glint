@@ -220,7 +220,7 @@ impl ChunkReader {
                         extra,
                     }))
                 }
-                _ => return fail("Unsupported tool request."),
+                _ => return fail("The model asked for a tool Glint does not have."),
             }
         }
         out.push(ChatEvent::Done);
@@ -235,7 +235,7 @@ impl ChunkReader {
     pub fn feed(&mut self, v: &Value) -> Vec<ChatEvent> {
         if v.get("error").is_some_and(|e| !e.is_null()) {
             self.done = true;
-            return fail("The model stream failed.");
+            return fail("The reply stopped with a model error.");
         }
         let mut out = vec![];
         out_usage(v, &mut out);
@@ -378,7 +378,7 @@ impl Provider for OpenAiCompat {
                 Ok(v) => reader.feed(&v),
                 Err(_) => {
                     reader.done = true;
-                    fail("The model sent an invalid response.")
+                    fail("Glint could not read the model's reply.")
                 }
             };
             Step {

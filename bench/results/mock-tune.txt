@@ -1,1 +1,1 @@
-mock-tune: 10/10 passed, 0 wrong actions, 28 model calls, 53356 est. input tokens, 6173837 request bytes, 144.6 ms per step
+mock-tune: 10/10 passed, 0 wrong actions, 26 model calls, 47486 est. input tokens, 5300437 request bytes, 145.0 ms per step

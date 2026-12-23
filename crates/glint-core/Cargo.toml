@@ -12,6 +12,8 @@ glint-ai = { path = "../glint-ai" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["time"] }
+pdf-extract = "0.12"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["rt", "macros", "time"] }
+tokio = { version = "1.55.0", features = ["rt", "macros", "time", "test-util"] }

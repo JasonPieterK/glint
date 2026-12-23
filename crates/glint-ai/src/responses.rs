@@ -134,7 +134,7 @@ pub(crate) fn build_body(model: &str, req: &ChatRequest, extra: &Value) -> Value
 
 fn invalid() -> Vec<ChatEvent> {
     vec![ChatEvent::Error(
-        "The model sent an invalid response.".into(),
+        "Glint could not read the model's reply.".into(),
     )]
 }
 
@@ -156,7 +156,9 @@ impl ResponsesReader {
                 None => (invalid(), true),
             },
             "response.failed" | "response.incomplete" | "error" => (
-                vec![ChatEvent::Error("The model stream failed.".into())],
+                vec![ChatEvent::Error(
+                    "The reply stopped with a model error.".into(),
+                )],
                 true,
             ),
             "response.completed" => {
@@ -229,7 +231,11 @@ impl ResponsesReader {
                         extra: (n == 0).then(|| json!({"responsesOutput": output})),
                     }))
                 }
-                _ => return vec![ChatEvent::Error("Unsupported tool request.".into())],
+                _ => {
+                    return vec![ChatEvent::Error(
+                        "The model asked for a tool Glint does not have.".into(),
+                    )];
+                }
             }
         }
         out.push(ChatEvent::Done);

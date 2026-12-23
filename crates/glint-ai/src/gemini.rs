@@ -119,7 +119,9 @@ impl GeminiReader {
     pub fn feed(&mut self, v: &Value) -> (Vec<ChatEvent>, bool) {
         if v.get("error").is_some() || v.pointer("/promptFeedback/blockReason").is_some() {
             return (
-                vec![ChatEvent::Error("The model stream failed.".into())],
+                vec![ChatEvent::Error(
+                    "The reply stopped with a model error.".into(),
+                )],
                 true,
             );
         }
@@ -207,7 +209,7 @@ impl Provider for Gemini {
                 }
                 Err(_) => Step {
                     events: vec![ChatEvent::Error(
-                        "The model sent an invalid response.".into(),
+                        "Glint could not read the model's reply.".into(),
                     )],
                     stop: true,
                 },

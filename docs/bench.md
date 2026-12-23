@@ -12,8 +12,8 @@ Raw rows: `bench/results/*.csv`. Measured 2026-12-22 on an AMD Ryzen 5 9600X, re
 
 ## Mock suite
 
-Forty tasks on a fake desktop: the 20 core tasks, 10 tuning tasks (`tune`) and 10 held-out tasks
-(`held`). Tune and held have English and Indonesian goals, popups, scrolling, long lists and
+Fifty-two tasks on a fake desktop: the 20 core tasks, 10 tuning tasks (`tune`), 10 held-out tasks
+(`held`) and 12 tasks for the command round (`new`). Tune and held have English and Indonesian goals, popups, scrolling, long lists and
 distractors. Each runs in three modes. A script or a perfect picker stands in for the model, so these
 numbers test the agent, not a model. Token counts are estimates. Measured 2026-12-23.
 
@@ -54,17 +54,45 @@ The loop stopped after rounds 6 and 7 gave no gain.
 
 ### Limits
 
-- One held task still fails in one mode: "network adapter page" does not keep the row "Adapters" past
-  row 60, because the list match needs the exact word.
 - One core task stays unfinished by design: the small model never clicks "Accept".
 - The held tasks were written by the same author as the fixes, before tuning. Treat them as a weak check.
 - The shorter prompt and schema are not tested on a real model. A small model can do worse with less text.
 - Seconds per step: not measured. The mock time is mostly the agent waiting for the screen.
 - Files `mock.csv`, `mock-batched.csv`, `mock-local.csv` in `bench/results` are from the older harness.
 
+### Command round, 2026-12-23
+
+The `new` tasks were written before the changes. Totals over three modes. "Before" is the state after
+round 7 above.
+
+| Set | Passed | Wrong actions | Model calls | Input tokens |
+|---|---|---|---|---|
+| new (12 tasks) | 18/36 to 36/36 | 12 to 0 | 36 to 15 | 47142 to 13134 |
+| core, tune, held | 118/120 to 119/120 | 0 to 0 | 246 to 242 | 291092 to 279503 |
+| all | 136/156 to 155/156 | 12 to 0 | 282 to 257 | 338234 to 292637 |
+
+| Round | Change | Result on all rows |
+|---|---|---|
+| 1 | Site search, site open and tab commands need no model | 149 passed, 3 wrong |
+| 2 | "open the X page" and "buka halaman X" click the one exact control | 152 passed, 0 wrong |
+| 3 | Long lists rank controls by word forms and Indonesian words | 155 passed, 0 wrong |
+| 4 | No first screenshot when a rich list holds a word of the goal | tokens down, passes equal |
+
+The loop stopped after round 4. No further change had a number that the mock suite can show.
+
+Not tested: whether a real model stays accurate without the first screenshot (round 4). The mock
+model does not look at pictures. The model can call `screenshot` to get one.
+
+### Speech and safety round, 2026-12-23
+
+Mock suite after the typo, hand-off, sum, window lock and browser changes: core 20/20, small model 19/20
+(the "Accept" task), held 10/10, new 12/12. That run had one wrong action in the tune task `id-multi`
+(an app launch where a control with that name was on screen). That rule is changed; rerun to confirm.
+Not measured: a real model.
+
 ## Real model on the fake desktop
 
-Not measured. FortniteClient was running, so no model was loaded. To run later:
+Not measured. A game or emulator (FortniteClient, then HD-Player) was running, so no model was loaded. To run later:
 
 ```
 glint-cli bench --provider local-fake

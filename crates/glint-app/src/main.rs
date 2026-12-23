@@ -6,22 +6,26 @@ mod config;
 mod desktop;
 mod dict;
 mod icons;
+mod listen;
 mod live;
 mod overlay;
 mod paint;
 mod record;
 mod runner;
+mod screen;
 mod settings;
 mod strings;
 mod sys;
 mod theme;
+mod tools;
 mod vault;
+mod watch;
 mod winhost;
 
 use apis::{LiveApi, OverlayApi};
 use eframe::egui::{self, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glint_core::agent::{Outcome, Status};
-use glint_core::commands::{local, parse_chain};
+use glint_core::commands::{for_glint, local, parse_chain, parse_message};
 use glint_core::safety::{UiHooks, is_stop_phrase};
 use glint_core::workflows::parse_workflow_cmd;
 use icons::Icon;
@@ -42,11 +46,15 @@ const SHOW_EVENT: &str = "Local\\GlintShow";
 const SLOW_SECS: u64 = 10;
 const TOP_MARGIN: f32 = 8.0;
 const PAD: f32 = 30.0;
-const MIN_W: f32 = 200.0;
+const MIN_W: f32 = 236.0;
 const BASE_H: f32 = 52.0;
+/// Fixed: the config has no field for it.
+const LIVE_HOTKEY: &str = "ctrl+alt+l";
+/// Utterances that may wait for the running task.
+const QUEUE_MAX: usize = 5;
 const EDGE: f32 = 12.0;
 /// Logo, gaps, mic and close around the header label.
-const CHROME: f32 = EDGE + 24.0 + 10.0 + 12.0 + 32.0 + 4.0 + 32.0 + 10.0;
+const CHROME: f32 = EDGE + 24.0 + 10.0 + 12.0 + 3.0 * 32.0 + 2.0 * 4.0 + 10.0;
 const BODY_MAX_H: f32 = 262.0;
 const OMEGA: f32 = 18.0;
 
@@ -106,7 +114,7 @@ const DICTATE_FALLBACKS: [&str; 3] = ["ctrl+alt+d", "ctrl+alt+m", "ctrl+alt+shif
 fn toggled(view: View) -> (View, bool) {
     match view {
         View::Input => (View::Idle, true),
-        View::Idle | View::Reply { .. } => (View::Input, false),
+        View::Idle | View::Reply { .. } | View::Taken { .. } => (View::Input, false),
         other => (other, false),
     }
 }
@@ -125,6 +133,7 @@ enum Cmd {
     /// Glint was started again: show the pill back at its home position.
     Reopen,
     ToggleDictate,
+    ToggleLive,
     Settings,
     Voice,
     Autonomous,
@@ -132,6 +141,19 @@ enum Cmd {
     Quit,
     /// A newer release exists. Glint only says so.
     Update(String),
+}
+
+/// The question before a routine changes. None for every other tool.
+fn routine_question(tool: &glint_core::cmd_tools::Tool) -> Option<String> {
+    use glint_core::cmd_tools::Tool;
+    match tool {
+        Tool::SaveRoutine(name, steps) => Some(format!(
+            "Save the routine \"{name}\"? Steps: {}.",
+            steps.join(", ")
+        )),
+        Tool::DeleteRoutine(name) => Some(format!("Delete the routine \"{name}\"?")),
+        _ => None,
+    }
 }
 
 fn pill_window() -> Option<isize> {
@@ -188,14 +210,18 @@ fn make_tray(ctx: &egui::Context, tx: Sender<Cmd>, lang: &str) -> Option<Tray> {
     let show = MenuItem::new("Show Glint", true, None);
     let dictate = MenuItem::new("Dictate", true, None);
     let voice = MenuItem::new(s(lang, "voice"), true, None);
+    let live = MenuItem::new("Live mode", true, None);
     let auto = CheckMenuItem::new(s(lang, "tray_auto"), true, false, None);
     let keep = CheckMenuItem::new(s(lang, "tray_keep"), true, false, None);
     let settings = MenuItem::new(s(lang, "open_settings"), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&show, &dictate, &voice, &auto, &keep, &settings, &quit])
-        .ok()?;
-    let ids: [(_, fn() -> Cmd); 7] = [
+    menu.append_items(&[
+        &show, &live, &dictate, &voice, &auto, &keep, &settings, &quit,
+    ])
+    .ok()?;
+    let ids: [(_, fn() -> Cmd); 8] = [
+        (live.id().clone(), || Cmd::ToggleLive),
         (show.id().clone(), || Cmd::Show),
         (dictate.id().clone(), || Cmd::ToggleDictate),
         (voice.id().clone(), || Cmd::Voice),
@@ -246,6 +272,28 @@ enum View {
     Approval(String, Option<oneshot::Sender<bool>>),
     Ask(String, Option<oneshot::Sender<String>>),
     Voice(String),
+    /// A hotkey belongs to another program. `fallback` works for dictation meanwhile.
+    Taken {
+        keys: Vec<String>,
+        fallback: Option<&'static str>,
+    },
+}
+
+/// The open microphone hears the whole room. Only an order for Glint goes on.
+fn overheard_is_order(line: &str, extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let low = line.to_lowercase();
+    for_glint(line, &glint_win::apps::is_app)
+        || glint_core::cmd_tools::parse(line, extra).is_some()
+        || parse_workflow_cmd(line).is_some()
+        || matches!(low.as_str(), "voice mode" | "start voice" | "settings")
+}
+
+/// Live mode: the open microphone and what it heard.
+struct Live {
+    ears: listen::Listener,
+    ready: bool,
+    heard: String,
+    queue: std::collections::VecDeque<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -259,6 +307,9 @@ enum Act {
     NewTask,
     Settings,
     SaveWorkflow,
+    StopWatching,
+    Mute,
+    EndLive,
 }
 
 struct SettingsViewport {
@@ -280,6 +331,7 @@ struct Pill {
     last_sys: f64,
     anchored: bool,
     dict: Option<dict::Dict>,
+    listen: Option<Live>,
     cmds: Receiver<Cmd>,
     cmd_tx: Sender<Cmd>,
     hotkeys: Vec<glint_win::hotkey::Hotkey>,
@@ -292,6 +344,8 @@ struct Pill {
     live: Option<(live::LiveVoice, glint_core::safety::StopFlag)>,
     runner: Runner,
     desktop: Arc<desktop::AppDesktop>,
+    /// "Watch me" state, see `watch`.
+    watch: watch::Watch,
     /// The running job. None when idle.
     job: Option<Hooks>,
     /// Progress of the running job: start time, action count, last action in words.
@@ -311,6 +365,9 @@ struct Pill {
     voice_at: Instant,
     voice_ready: bool,
     last_outcome: Option<Outcome>,
+    last_answer: Option<String>,
+    /// A timer that rang while a question was open.
+    alert: Option<String>,
     note: Option<(String, f64)>,
     /// egui time of this pass, for note expiry.
     now: f64,
@@ -357,10 +414,12 @@ impl Pill {
             level: 0.0,
             update: None,
             working: false,
+            watch: Default::default(),
             reduce: false,
             last_sys: f64::NEG_INFINITY,
             anchored: true,
             dict: None,
+            listen: None,
             cmds,
             cmd_tx: tx.clone(),
             hotkeys: Vec::new(),
@@ -385,6 +444,8 @@ impl Pill {
             voice_at: Instant::now(),
             voice_ready: false,
             last_outcome: None,
+            last_answer: None,
+            alert: None,
             note: None,
             now: 0.0,
             settings: None,
@@ -409,12 +470,9 @@ impl Pill {
 
     /// Register the hotkeys again when their text changed. A taken one is shown to the user.
     fn bind_hotkeys(&mut self, ctx: &egui::Context) {
-        let (now, lang) = {
+        let now = {
             let c = lock(&self.cfg);
-            (
-                (c.hotkey.clone(), c.dictate_hotkey.clone()),
-                c.language.clone(),
-            )
+            (c.hotkey.clone(), c.dictate_hotkey.clone())
         };
         if now == self.bound {
             return;
@@ -446,21 +504,23 @@ impl Pill {
                 }
             }
         }
-        if !taken.is_empty() && matches!(self.view, View::Idle | View::Reply { .. }) {
-            let keys = taken.join(", ");
-            let mut text = format!(
-                "{keys}: {}",
-                glint_core::i18n::t(&lang, "settings.hk_taken")
-            );
-            if let Some(key) = fallback {
-                let label = glint_core::i18n::t(&lang, "settings.dictate_hotkey");
-                text.push_str(&format!("\n{label}: {key}"));
-            }
-            self.view = View::Reply {
-                text,
-                need_settings: true,
-                can_save: false,
+        // the user's own keys come first: a clash with them leaves live mode without one
+        if let Ok(hk) = bind_hotkey(LIVE_HOTKEY, ctx.clone(), self.cmd_tx.clone(), || {
+            Cmd::ToggleLive
+        }) {
+            self.hotkeys.push(hk);
+        }
+        let free = matches!(
+            self.view,
+            View::Idle | View::Reply { .. } | View::Taken { .. }
+        );
+        if !taken.is_empty() && free {
+            self.view = View::Taken {
+                keys: taken.clone(),
+                fallback,
             };
+        } else if matches!(self.view, View::Taken { .. }) {
+            self.view = View::Idle;
         }
         *settings::TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = taken;
         *settings::FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = fallback;
@@ -493,6 +553,9 @@ impl Pill {
             .is_some_and(|v| v.closed.load(Ordering::SeqCst))
         {
             self.settings = None;
+            glint_win::keyboard::record(false);
+            let cfg = lock(&self.cfg).clone();
+            self.runner.trim(cfg);
         }
         let Some(v) = &self.settings else { return };
         let (app, closed) = (v.app.clone(), v.closed.clone());
@@ -515,7 +578,11 @@ impl Pill {
         if line.is_empty() {
             return;
         }
+        if self.watch_line(ctx, &line) {
+            return;
+        }
         if is_stop_phrase(&line) {
+            self.clear_queue();
             if let Some((voice, _)) = &self.live {
                 voice.hear(&line);
             }
@@ -534,8 +601,39 @@ impl Pill {
             self.start_voice(ctx);
             return;
         }
-        let job = if let Some(wf) = parse_workflow_cmd(&line) {
+        let tool = glint_core::cmd_tools::parse(&line, &lock(&self.cfg).extra);
+        if let Some(tool) = &tool
+            && let Some(question) = routine_question(tool)
+        {
+            self.ask_routine(ctx, tool.clone(), question);
+            return;
+        }
+        let said = crate::actionlog::heard(&line);
+        let job = if let Some(mut tool) = tool {
+            let saved = {
+                let mut c = lock(&self.cfg);
+                let text = glint_core::cmd_tools::apply(&tool, &mut c.extra);
+                if text.is_some() {
+                    config::save(&c);
+                }
+                text
+            };
+            if let Some(text) = saved {
+                self.view = View::Reply {
+                    text,
+                    need_settings: false,
+                    can_save: false,
+                };
+                return;
+            }
+            if let glint_core::cmd_tools::Tool::CopyLast(text) = &mut tool {
+                text.clone_from(&self.last_answer);
+            }
+            Job::Tool(tool)
+        } else if let Some(wf) = parse_workflow_cmd(&line) {
             Job::Workflow(wf, self.last_outcome.clone())
+        } else if let Some(m) = parse_message(&line) {
+            Job::Message(m)
         } else if let Some(cmd) = local(&line, &glint_win::apps::is_app) {
             Job::Local(vec![cmd])
         } else if let Some(cmds) = parse_chain(&line, &glint_win::apps::is_app) {
@@ -543,10 +641,157 @@ impl Pill {
         } else {
             Job::Agent(line)
         };
+        let chosen = match &job {
+            Job::Agent(_) => "ai".to_string(),
+            Job::Local(cmds) => cmds
+                .iter()
+                .map(crate::actionlog::kind)
+                .collect::<Vec<_>>()
+                .join("+"),
+            Job::Tool(tool) => crate::actionlog::kind(tool),
+            Job::Workflow(..) => "routine".to_string(),
+            Job::Message(_) => "message".to_string(),
+        };
+        crate::actionlog::note(&format!("heard: {said}"), &chosen);
         self.run(ctx, job);
     }
 
+    /// A routine runs later by its name, so saving or deleting one needs a yes on the pill.
+    fn ask_routine(
+        &mut self,
+        ctx: &egui::Context,
+        tool: glint_core::cmd_tools::Tool,
+        question: String,
+    ) {
+        // an open question of a running job keeps the pill
+        if matches!(self.view, View::Approval(..) | View::Ask(..)) {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        let (cfg, events, ctx) = (self.cfg.clone(), self.events_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if rx.blocking_recv() != Ok(true) {
+                return;
+            }
+            let text = {
+                let mut c = lock(&cfg);
+                let text = glint_core::cmd_tools::apply(&tool, &mut c.extra);
+                config::save(&c);
+                text
+            };
+            if let Some(text) = text {
+                let _ = events.send(UiEv::Alert(text));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+        self.view = View::Approval(question, Some(tx));
+        show_pill(false);
+    }
+
+    fn toggle_live(&mut self, ctx: &egui::Context) {
+        show_pill(false);
+        if self.listen.take().is_some() {
+            return;
+        }
+        // one user of the microphone at a time
+        self.dict = None;
+        if let Some((voice, _)) = &self.live {
+            voice.stop();
+        }
+        let wake = ctx.clone();
+        let cfg = config::whisper(&lock(&self.cfg));
+        self.listen = Some(Live {
+            ears: listen::Listener::start(cfg, move || {
+                wake.request_repaint_of(egui::ViewportId::ROOT)
+            }),
+            ready: false,
+            heard: String::new(),
+            queue: Default::default(),
+        });
+        if matches!(self.view, View::Input | View::Taken { .. }) {
+            self.view = View::Idle;
+        }
+    }
+
+    fn clear_queue(&mut self) {
+        if let Some(l) = &mut self.listen {
+            l.queue.clear();
+        }
+    }
+
+    /// Take what the microphone heard, then start the next waiting command.
+    fn poll_live(&mut self, ctx: &egui::Context) {
+        let mut failed = None;
+        let mut stop = false;
+        let Some(l) = &mut self.listen else { return };
+        while let Ok(ev) = l.ears.events.try_recv() {
+            match ev {
+                listen::Ev::Ready => l.ready = true,
+                listen::Ev::Partial(t) if !l.ears.muted() => l.heard = t,
+                listen::Ev::Partial(_) => {}
+                listen::Ev::Failed(e) => failed = Some(e),
+                listen::Ev::Log(t, info) => {
+                    let said = crate::actionlog::heard(&t);
+                    crate::actionlog::note(&format!("transcript: {said}"), &info);
+                }
+                listen::Ev::Heard(t) => {
+                    l.heard.clone_from(&t);
+                    match listen::route(&t) {
+                        listen::Said::Stop => {
+                            l.queue.clear();
+                            stop = true;
+                        }
+                        listen::Said::Ignore => {}
+                        listen::Said::Run(line) => {
+                            let apps: Vec<String> = glint_win::apps::installed_apps(false)
+                                .into_iter()
+                                .map(|a| a.name)
+                                .collect();
+                            let line = listen::fix_app(&line, &apps);
+                            // a question of the agent takes the next words as its answer
+                            if let View::Ask(_, tx) = &mut self.view
+                                && let Some(tx) = tx.take()
+                            {
+                                let _ = tx.send(line);
+                                self.view =
+                                    View::Busy(s(&lock(&self.cfg).language, "pill.thinking"));
+                            } else if !overheard_is_order(&line, &lock(&self.cfg).extra) {
+                                let said = crate::actionlog::heard(&line);
+                                crate::actionlog::note(&format!("heard: {said}"), "ignored");
+                            } else if l.queue.len() < QUEUE_MAX {
+                                l.queue.push_back(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let busy = self.job.is_some() || self.watch.watching().is_some();
+        if stop && (busy || matches!(self.view, View::Approval(..))) {
+            self.stop();
+        }
+        if let Some(e) = failed {
+            self.listen = None;
+            self.view = View::Reply {
+                text: e,
+                need_settings: true,
+                can_save: false,
+            };
+            return;
+        }
+        let waiting = matches!(self.view, View::Approval(..) | View::Ask(..));
+        if self.job.is_none()
+            && !waiting
+            && let Some(line) = self.listen.as_mut().and_then(|l| l.queue.pop_front())
+        {
+            let typed = std::mem::replace(&mut self.text, line);
+            self.submit(ctx);
+            self.text = typed;
+        }
+    }
+
     fn run(&mut self, ctx: &egui::Context, job: Job) {
+        self.watch_ran(&job);
         if self.job.is_some() {
             self.view = View::Busy(s(&self.lang(), "busy"));
             return;
@@ -557,7 +802,9 @@ impl Pill {
             glint_win::shell::set_foreground(target);
         }
         let cfg = lock(&self.cfg).clone();
-        let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
+        let mut hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
+        // the user's choice: with Autonomous on, live voice never asks
+        hooks.yes = cfg.autonomous && self.listen.is_some();
         self.view = View::Busy(s(&cfg.language, "pill.thinking"));
         self.job = Some(hooks.clone());
         self.started = Instant::now();
@@ -582,6 +829,7 @@ impl Pill {
             voice.stop();
         }
         self.dict = None;
+        self.clear_queue();
         self.desktop.overlay.clear();
         // dropping a waiting sender answers "no"
         self.view = if self.job.is_some() {
@@ -589,6 +837,7 @@ impl Pill {
         } else {
             View::Idle
         };
+        self.watch_end();
     }
 
     fn start_voice(&mut self, ctx: &egui::Context) {
@@ -654,6 +903,7 @@ impl Pill {
     }
 
     fn cleanup(&mut self) {
+        self.listen = None;
         self.stop();
         self.view = View::Idle;
         self.runner.quit();
@@ -674,15 +924,18 @@ impl Pill {
             Cmd::ToggleBar => {
                 let (view, hide) = toggled(std::mem::replace(&mut self.view, View::Idle));
                 self.view = view;
-                if hide {
+                // the recording indicator cannot be hidden
+                if hide && self.watch.watching().is_none() {
                     hide_pill();
                 } else {
                     self.focus_text = true;
                 }
             }
+            Cmd::ToggleLive => self.toggle_live(ctx),
             Cmd::ToggleDictate => {
                 show_pill(false);
                 self.note = None;
+                self.listen = None;
                 self.dict = match self.dict {
                     Some(_) => None,
                     None => {
@@ -692,7 +945,10 @@ impl Pill {
                 };
             }
             Cmd::Settings => self.open_settings(ctx, false),
-            Cmd::Voice => self.start_voice(ctx),
+            Cmd::Voice => {
+                self.listen = None;
+                self.start_voice(ctx);
+            }
             Cmd::Autonomous => self.toggle_autonomous(ctx),
             Cmd::KeepAutonomous => {
                 let mut c = lock(&self.cfg);
@@ -743,12 +999,29 @@ impl Pill {
                 self.focus_text = true;
                 show_pill(false);
             }
+            UiEv::Alert(text) => {
+                if matches!(self.view, View::Approval(..) | View::Ask(..)) {
+                    self.alert = Some(text);
+                } else {
+                    self.view = View::Reply {
+                        text,
+                        need_settings: false,
+                        can_save: false,
+                    };
+                }
+                show_pill(false);
+            }
             UiEv::Done {
                 text,
                 outcome,
                 need_settings,
                 failed,
             } => {
+                self.last_answer = Some(text.clone());
+                let text = match self.alert.take() {
+                    Some(alert) => format!("{alert}\n\n{text}"),
+                    None => text,
+                };
                 let text = if self.job.is_some() && self.steps > 0 {
                     let secs = self.started.elapsed().as_secs();
                     format!("{text}\n\n{}", after_summary(&self.history, secs, failed))
@@ -813,6 +1086,20 @@ impl Pill {
                 show_pill(true);
             }
             Act::Settings => self.open_settings(ctx, false),
+            Act::Mute => {
+                if let Some(l) = &mut self.listen {
+                    l.ears.toggle_mute();
+                    l.heard.clear();
+                }
+            }
+            Act::EndLive => self.listen = None,
+            Act::SaveWorkflow if self.watch.has_pending() => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                self.watch_save(&format!("task-{}", secs % 100_000));
+            }
+            Act::StopWatching => self.watch_end(),
             Act::SaveWorkflow => {
                 // name from the clock: the user can say "run workflow <name>"
                 let secs = std::time::SystemTime::now()
@@ -866,6 +1153,13 @@ impl Pill {
     /// Header label, body text, text box and buttons of the current view.
     fn content(&self, lang: &str) -> Content {
         let mut c = Content::default();
+        // the indicator stays for as long as anything is recorded
+        if let Some(n) = self.watch.watching() {
+            c.label = "Watching you".into();
+            c.body = Some(format!("{n} steps. Say \"stop watching\" when done."));
+            c.buttons.push(("Stop watching".into(), Act::StopWatching));
+            return c;
+        }
         if let Some(d) = &self.dict {
             let text = d.text();
             c.label = if d.starting() {
@@ -952,6 +1246,8 @@ impl Pill {
                 c.buttons.push((s(lang, "approve.deny"), Act::Deny));
                 c.buttons.push((s(lang, "pill.stop"), Act::Stop));
             }
+            // filled below, together with its keycaps
+            View::Taken { .. } => {}
             View::Ask(q, _) => {
                 c.label = s(lang, "asks");
                 c.body = Some(q.clone());
@@ -959,6 +1255,44 @@ impl Pill {
                 c.buttons.push((s(lang, "skip"), Act::Skip));
                 c.buttons.push((s(lang, "pill.stop"), Act::Stop));
             }
+        }
+        if let View::Taken { keys, fallback } = &self.view {
+            c.label = "Hotkey already in use".into();
+            c.body = Some("Another app has it. Pick a new one in Settings.".into());
+            c.keys = keys.iter().map(|k| (k.clone(), "taken")).collect();
+            if let Some(key) = fallback {
+                c.keys.push((key.to_string(), "starts dictation for now"));
+            }
+            c.buttons.push((s(lang, "open_settings"), Act::Settings));
+            c.buttons.push((s(lang, "dismiss"), Act::Dismiss));
+        }
+        if let Some(l) = &self.listen
+            && !matches!(self.view, View::Approval(..) | View::Ask(..))
+        {
+            let muted = l.ears.muted();
+            c.label = match (l.ready, muted) {
+                (false, _) => "Starting live mode",
+                (true, true) => "Muted",
+                (true, false) => "Listening",
+            }
+            .into();
+            if !l.ready {
+                c.progress = Some(None);
+            }
+            let mut lines = Vec::new();
+            if !l.heard.is_empty() {
+                lines.push(format!("Heard: {}", l.heard));
+            }
+            if !l.queue.is_empty() {
+                lines.push(format!("Waiting: {}", l.queue.len()));
+            }
+            lines.extend(c.body.take());
+            c.body = (!lines.is_empty()).then(|| lines.join("\n"));
+            c.buttons
+                .retain(|(_, a)| matches!(a, Act::Stop | Act::Settings));
+            c.buttons
+                .push((if muted { "Unmute" } else { "Mute" }.into(), Act::Mute));
+            c.buttons.push(("End live".into(), Act::EndLive));
         }
         // a note takes over the header only, so it never hides buttons; a question keeps its title
         if let Some((n, _)) = self
@@ -1004,7 +1338,7 @@ fn live_summary(history: &[String], total: Option<u32>, secs: u64, acting: bool)
 fn after_summary(history: &[String], secs: u64, failed: bool) -> String {
     let n = history.len();
     let (head, newest) = if failed {
-        ("Did not finish", "Failed at")
+        ("Not finished", "Failed at")
     } else {
         ("Finished", "Done")
     };
@@ -1030,6 +1364,8 @@ struct Content {
     buttons: Vec<(String, Act)>,
     /// A bar under the header. The inner value is the done share, when known.
     progress: Option<Option<f32>>,
+    /// Hotkeys drawn as keycaps, each with a short caption.
+    keys: Vec<(String, &'static str)>,
 }
 
 impl eframe::App for Pill {
@@ -1049,7 +1385,9 @@ impl eframe::App for Pill {
             self.note = None;
         }
         // remember where the user was, so actions go there and not to Glint
-        if let Some(w) = glint_win::apps::foreground().filter(|w| w.pid != std::process::id()) {
+        if let Some(w) = glint_win::apps::foreground()
+            .filter(|w| w.pid != std::process::id() && !desktop::is_flyout(&w.process_name))
+        {
             self.desktop.target.store(w.hwnd, Ordering::Relaxed);
         }
         self.bind_hotkeys(ctx);
@@ -1088,6 +1426,8 @@ impl eframe::App for Pill {
             self.note = why.map(|w| (w, now + 6.0));
         }
         if glint_win::keyboard::take_double_esc() {
+            // the panic key also closes the microphone
+            self.listen = None;
             self.stop();
             // the panic key also ends a screen recording
             self.desktop.overlay.stop_recording();
@@ -1099,11 +1439,15 @@ impl eframe::App for Pill {
         {
             self.note = Some((sf(&self.lang(), "update", &[("version", &v)]), now + 8.0));
         }
-        let working = self.job.is_some() || self.live.is_some();
+        self.poll_live(ctx);
+        self.watch_poll();
+        let working = self.job.is_some() || self.live.is_some() || self.listen.is_some();
         if working != self.working {
             self.working = working;
             if let Some(t) = &self.tray {
-                let tip = if working {
+                let tip = if self.listen.is_some() {
+                    "Glint is listening".into()
+                } else if working {
                     s(&self.lang(), "working")
                 } else {
                     "Glint".into()
@@ -1141,8 +1485,13 @@ impl eframe::App for Pill {
         };
         let content = self.content(&lang);
         let dict_on = self.dict.is_some();
-        let listening = dict_on || matches!(self.view, View::Voice(_));
-        let thinking = !dict_on && matches!(self.view, View::Busy(_)) && self.job.is_some();
+        let hearing = self
+            .listen
+            .as_ref()
+            .is_some_and(|l| l.ready && !l.ears.muted());
+        let listening = dict_on || hearing || matches!(self.view, View::Voice(_));
+        let thinking =
+            !listening && !dict_on && matches!(self.view, View::Busy(_)) && self.job.is_some();
 
         // measure
         let pal = Palette::of(&ctx);
@@ -1201,6 +1550,7 @@ impl eframe::App for Pill {
         let extra: f32 = [
             if content.progress.is_some() { 4.0 } else { 0.0 },
             body_h,
+            content.keys.len() as f32 * (theme::KEYCAP_H + 6.0),
             if content.input { 36.0 } else { 0.0 },
             if content.buttons.is_empty() {
                 0.0
@@ -1239,8 +1589,8 @@ impl eframe::App for Pill {
             10.0
         };
         paint::draw_pill(&painter, rect, radius, &pal);
-        // autonomous mode is always marked in yellow
-        if auto {
+        // autonomous mode and watching are always marked in yellow
+        if auto || self.watch.watching().is_some() {
             painter.rect_stroke(
                 rect,
                 radius,
@@ -1265,13 +1615,27 @@ impl eframe::App for Pill {
         let close =
             Rect::from_center_size(o + Vec2::new(size.x - 10.0 - 16.0, cy), Vec2::splat(32.0));
         let mic = close.translate(Vec2::new(-36.0, 0.0));
+        let muted = self.listen.as_ref().map(|l| l.ears.muted());
+        let (mic_icon, mic_tip, mic_on) = match muted {
+            Some(true) => (Icon::MicOff, "Unmute", false),
+            Some(false) => (Icon::Mic, "Mute", true),
+            None => (Icon::Mic, "Dictate", dict_on),
+        };
         let mic_r = theme::icon_button_at(
             ui,
             mic,
             ui.scope_id().with("mic"),
-            Icon::Mic,
-            "Dictate",
-            dict_on,
+            mic_icon,
+            mic_tip,
+            mic_on,
+        );
+        let live_r = theme::icon_button_at(
+            ui,
+            mic.translate(Vec2::new(-36.0, 0.0)),
+            ui.scope_id().with("live"),
+            Icon::Voice,
+            "Live mode (Ctrl+Alt+L)",
+            muted.is_some(),
         );
         let close_r = theme::icon_button_at(
             ui,
@@ -1349,6 +1713,21 @@ impl eframe::App for Pill {
                 });
             y += body_h + 8.0;
         }
+        for (hotkey, caption) in &content.keys {
+            let at = o + Vec2::new(EDGE, y);
+            let w = theme::keycaps_at(&painter, at, hotkey, &pal);
+            painter.text(
+                at + Vec2::new(w + 8.0, theme::KEYCAP_H / 2.0),
+                egui::Align2::LEFT_CENTER,
+                caption,
+                FontId::proportional(12.0),
+                pal.muted,
+            );
+            y += theme::KEYCAP_H + 6.0;
+        }
+        if !content.keys.is_empty() {
+            y += 2.0;
+        }
         let mut act = None;
         if content.input {
             let r = Rect::from_min_size(
@@ -1394,6 +1773,10 @@ impl eframe::App for Pill {
                 Act::NewTask => Icon::Plus,
                 Act::Settings => Icon::Settings,
                 Act::SaveWorkflow => Icon::Download,
+                Act::StopWatching => Icon::Stop,
+                Act::Mute if muted == Some(true) => Icon::Mic,
+                Act::Mute => Icon::MicOff,
+                Act::EndLive => Icon::Cancel,
             };
             // with a text box the Send button is the primary one
             let kind = if i == 0 && !content.input {
@@ -1415,7 +1798,14 @@ impl eframe::App for Pill {
             }
         }
         if mic_r.clicked() {
-            self.handle(&ctx, Cmd::ToggleDictate);
+            if self.listen.is_some() {
+                self.act(&ctx, Act::Mute);
+            } else {
+                self.handle(&ctx, Cmd::ToggleDictate);
+            }
+        }
+        if live_r.clicked() {
+            self.handle(&ctx, Cmd::ToggleLive);
         }
         if close_r.clicked() {
             // a running task goes on; leaving Input makes the next Ctrl+Space open it again
@@ -1436,6 +1826,8 @@ impl eframe::App for Pill {
             && let Some(h) = pill_window()
         {
             glint_win::shell::remove_dwm_frame(h);
+            // screenshots for the model must not show the pill and its Allow button
+            let _ = glint_win::window::exclude_from_capture(h);
         }
         // eframe shows the window after its first frames, so hide after that
         if self.frames == 4 && self.minimized {
@@ -1469,6 +1861,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routines_ask_first() {
+        use glint_core::cmd_tools::Tool;
+        let save = Tool::SaveRoutine("work".into(), vec!["open notepad".into()]);
+        assert!(routine_question(&save).unwrap().contains("open notepad"));
+        assert!(routine_question(&Tool::DeleteRoutine("work".into())).is_some());
+        assert!(routine_question(&Tool::ListRoutines).is_none());
+    }
+
+    #[test]
     fn summaries_and_paste_feature() {
         let h: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
         assert_eq!(live_summary(&[], None, 2, false), "2 s");
@@ -1482,7 +1883,7 @@ mod tests {
         );
         assert_eq!(
             after_summary(&h[..2], 7, true),
-            "Did not finish: 2 steps, 7 s\nDone: a\nFailed at: b"
+            "Not finished: 2 steps, 7 s\nDone: a\nFailed at: b"
         );
         // without this feature Ctrl+V does nothing in every text box
         assert!(

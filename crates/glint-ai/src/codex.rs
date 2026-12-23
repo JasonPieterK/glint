@@ -47,9 +47,12 @@ pub struct CodexModel {
 
 /// Accept the sign-in URL only when its origin is exactly `https://auth.openai.com`.
 pub fn check_auth_url(raw: &str) -> Result<Url> {
-    let url = Url::parse(raw).map_err(|_| Error::Auth("Unexpected sign-in location.".into()))?;
+    let url = Url::parse(raw)
+        .map_err(|_| Error::Auth("The sign-in link points to an unknown site.".into()))?;
     if url.origin().ascii_serialization() != LOGIN_ORIGIN {
-        return Err(Error::Auth("Unexpected sign-in location.".into()));
+        return Err(Error::Auth(
+            "The sign-in link points to an unknown site.".into(),
+        ));
     }
     Ok(url)
 }
@@ -171,7 +174,7 @@ impl CodexServer {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = cmd.spawn().map_err(|_| {
-            Error::Process("Could not launch Codex. Check the CLI installation.".into())
+            Error::Process("Codex did not start. Is the Codex CLI installed correctly?".into())
         })?;
         let stdin = child
             .stdin
@@ -213,7 +216,7 @@ impl CodexServer {
             .await
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| Error::Process("Lost the connection to Codex.".into()))
+            .map_err(|_| Error::Process("The link to Codex dropped.".into()))
     }
 
     /// Send a request and wait for its result.
@@ -232,11 +235,13 @@ impl CodexServer {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(msg))) => Err(Error::Auth(msg)),
             Ok(Err(_)) => Err(Error::Process(
-                "Codex stopped. Update the Codex CLI and retry.".into(),
+                "Codex exited. Install the newest Codex CLI, then retry.".into(),
             )),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(Error::Process(format!("Codex timed out during {method}.")))
+                Err(Error::Process(format!(
+                    "Codex gave no reply to {method} in time."
+                )))
             }
         }
     }
@@ -287,8 +292,8 @@ impl CodexServer {
         };
         match tokio::time::timeout(timeout, wait).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err(Error::Auth("Sign-in was cancelled.".into())),
-            Err(_) => Err(Error::Auth("Sign-in timed out. Try again.".into())),
+            Ok(false) => Err(Error::Auth("You cancelled the sign-in.".into())),
+            Err(_) => Err(Error::Auth("Sign-in took too long. Start it again.".into())),
         }
     }
 
@@ -336,7 +341,7 @@ async fn read_loop(
                         match msg.pointer("/error/message").and_then(Value::as_str) {
                             Some(e) => Err(e.to_string()),
                             None if msg.get("error").is_some() => {
-                                Err("Codex request failed.".into())
+                                Err("Codex returned an error.".into())
                             }
                             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                         },
@@ -383,7 +388,7 @@ impl CodexProvider {
         let models = server.models().await?;
         let picked = match model.filter(|m| !m.is_empty()) {
             Some(m) => models.iter().find(|x| x.id == m).ok_or_else(|| {
-                Error::Config("Select an available ChatGPT vision model in Settings.".into())
+                Error::Config("Open Settings and pick a ChatGPT model that reads images.".into())
             })?,
             None => models
                 .first()
@@ -512,7 +517,7 @@ impl Provider for CodexProvider {
                             json!({"model": self.model, "modelProvider": "openai", "ephemeral": true,
                                    "cwd": std::env::temp_dir(), "sandbox": "read-only", "approvalPolicy": "never",
                                    "environments": [],
-                                   "baseInstructions": format!("{system} Only use the provided functions. Do not use shell, filesystem, other tools or agents."),
+                                   "baseInstructions": format!("{system} The listed functions are your only tools: no shell, no files, no sub-agents."),
                                    "dynamicTools": tools}),
                         )
                         .await?;
@@ -610,7 +615,7 @@ impl Provider for CodexProvider {
                             let m = p
                                 .pointer("/turn/error/message")
                                 .and_then(Value::as_str)
-                                .unwrap_or("ChatGPT request interrupted.");
+                                .unwrap_or("The ChatGPT reply was cut off.");
                             send(ChatEvent::Error(m.to_string())).await;
                         }
                         return;
@@ -620,7 +625,7 @@ impl Provider for CodexProvider {
             }
             let _ = tx
                 .send(ChatEvent::Error(
-                    "Codex stopped. Update the Codex CLI and retry.".into(),
+                    "Codex exited. Install the newest Codex CLI, then retry.".into(),
                 ))
                 .await;
         });
