@@ -1,0 +1,1 @@
+mock-held: 9/10 passed, 0 wrong actions, 26 model calls, 49373 est. input tokens, 5731929 request bytes, 148.4 ms per step

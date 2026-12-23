@@ -1,0 +1,66 @@
+<p align="center"><img src="assets/glint.png" width="96" height="96" alt="Glint logo"></p>
+
+<h1 align="center">Glint</h1>
+
+<p align="center"><b>Say or type a task. Glint does it on your Windows PC.</b><br>
+An open-source desktop agent in Rust that reads the screen, points, clicks and types.</p>
+
+<p align="center">
+  <img src="https://shieldcn.dev/badge/platform-Windows%2010%2F11-2563eb.svg" alt="Platform: Windows 10 and 11">
+  <img src="https://shieldcn.dev/badge/built%20with-Rust-d97706.svg" alt="Built with Rust">
+  <a href="LICENSE"><img src="https://shieldcn.dev/badge/license-MIT-7c3aed.svg" alt="License: MIT"></a>
+  <img src="https://shieldcn.dev/badge/status-early-ca8a04.svg" alt="Status: early">
+</p>
+
+> **Status:** early. It can click the wrong control. Watch it work, and close private windows first.
+
+## What it does
+
+- **Pill at the top of the screen:** shows the current step, the last steps and a Stop button.
+- **Text or voice:** `Ctrl+Space` opens the input, `Ctrl+Alt+Space` starts dictation. Speech to text runs on your PC.
+- **Built-in commands:** open apps, Windows settings pages and folders with no AI model. See [docs/commands.md](docs/commands.md).
+- **Your choice of model:** a ChatGPT sign-in, an API key or a local model.
+- **Approvals:** Glint asks before risky actions. Press `Esc` twice to stop.
+
+## Providers
+
+ChatGPT (sign-in), OpenAI, Google Gemini, OpenRouter, Vercel AI Gateway, DeepSeek, TrustedRouter, any OpenAI-compatible server, and a local Qwen3-VL 2B model. Details: [docs/providers.md](docs/providers.md).
+
+The local model is small. Use a cloud model for long or unfamiliar tasks.
+
+## Privacy
+
+- With a cloud provider, your task, the list of controls and screenshots go to that provider.
+- Password fields are blacked out in screenshots.
+- API keys are stored in Windows Credential Manager.
+
+## Build from source
+
+No release is published yet. You need Windows, a current Rust toolchain and [NSIS 3](https://nsis.sourceforge.io).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\fetch-vendor.ps1
+powershell -ExecutionPolicy Bypass -File scripts\fetch-redist.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+```
+
+The first script downloads large speech and vision files. The installer appears in `dist\`. It is not code signed, so Windows SmartScreen can show a warning.
+
+To run without the installer: `cargo run -p glint-app`.
+
+## Layout
+
+| Crate | Purpose |
+|---|---|
+| `glint-app` | Pill, settings, tray, setup |
+| `glint-core` | Agent loop, built-in commands, safety rules |
+| `glint-ai` | Model providers |
+| `glint-win` | Windows input, capture and UI Automation |
+| `glint-audio` | Microphone and speech |
+| `glint-vision` | On-screen text and numbering |
+| `glint-cli` | Command line and benchmark |
+| `glint-update` | Update check |
+
+## Credits and licence
+
+Glint is a Rust rewrite of [Opensky](https://github.com/saadkamal/opensky) by Saad Kamal and contributors. Icons are from [Hugeicons](https://hugeicons.com). Released under the [MIT licence](LICENSE). Bundled third-party programs keep their own licences.

@@ -1,0 +1,17 @@
+[package]
+name = "glint-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glint-win = { path = "../glint-win" }
+async-trait = "0.1.92"
+futures-util = "0.3.34"
+glint-ai = { path = "../glint-ai" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt", "macros", "time"] }

@@ -1,0 +1,28 @@
+[package]
+name = "glint-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+# eframe leaves the system clipboard out without this, so paste does nothing.
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+glint-core.workspace = true
+glint-win = { path = "../glint-win" }
+glint-audio = { path = "../glint-audio" }
+serde_json = "1.0.157"
+tray-icon = "0.28.0"
+cpal = "0.18.2"
+futures-util = "0.3.34"
+glint-ai = { path = "../glint-ai" }
+glint-update = { path = "../glint-update" }
+image = { version = "0.25.10", default-features = false, features = ["gif", "png"] }
+async-trait = "0.1.92"
+keyring = "4.2.0"
+tokio = { version = "1.55.0", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
+
+[[bin]]
+name = "glint"
+path = "src/main.rs"
