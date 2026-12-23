@@ -31,6 +31,8 @@ pub struct Config {
     pub hybrid: String,
     /// Let a local provider run multi-step tasks. Every click and key then needs approval.
     pub local_loop: bool,
+    /// A cloud model may propose one PowerShell line. Each one needs a click.
+    pub free_commands: bool,
     pub ask_before: AskBefore,
     /// en, ko, zh-Hans or zh-Hant.
     pub language: String,
@@ -42,6 +44,8 @@ pub struct Config {
     pub whisper_model: String,
     /// Dictation language: `auto` or a Whisper code. Separate from the UI language.
     pub speech_language: String,
+    /// Microphone name. Empty: the Windows default.
+    pub mic_device: String,
     pub llama_exe: String,
     pub llama_model: String,
     pub display_index: usize,
@@ -76,6 +80,7 @@ impl Default for Config {
             speed: String::new(),
             hybrid: String::new(),
             local_loop: false,
+            free_commands: true,
             ask_before: AskBefore::default(),
             language: "en".into(),
             open_at_login: false,
@@ -85,6 +90,7 @@ impl Default for Config {
             whisper_exe: String::new(),
             whisper_model: String::new(),
             speech_language: "auto".into(),
+            mic_device: String::new(),
             llama_exe: String::new(),
             llama_model: String::new(),
             display_index: 0,

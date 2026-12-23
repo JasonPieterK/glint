@@ -52,7 +52,7 @@ pub fn sse_stream(
         }
         let _ = tx
             .send(ChatEvent::Error(
-                "The response ended early. Check your connection.".into(),
+                "The reply was cut off. The network may have dropped.".into(),
             ))
             .await;
     });

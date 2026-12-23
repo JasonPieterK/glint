@@ -10,6 +10,17 @@ fn hwnd(h: isize) -> HWND {
     HWND(h as *mut _)
 }
 
+/// True when a click at this screen point lands on a window of this process.
+pub fn is_own(x: i32, y: i32) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: plain lookups; a null window leaves pid 0. pid is a valid out pointer.
+    unsafe {
+        let h = WindowFromPoint(windows::Win32::Foundation::POINT { x, y });
+        GetWindowThreadProcessId(h, Some(&mut pid));
+    }
+    pid == std::process::id()
+}
+
 /// Hide the window from screen capture (needs Windows 10 2004 or newer).
 pub fn exclude_from_capture(h: isize) -> Result<()> {
     // SAFETY: plain call on a window handle; failure comes back as Err.

@@ -2,13 +2,24 @@
 
 pub mod agent;
 pub mod catalog;
+pub mod cmd_docs;
+pub mod cmd_files;
+pub mod cmd_system;
+pub mod cmd_tools;
+pub mod cmd_window;
 pub mod commands;
 pub mod config;
 pub mod desktop;
+pub mod free;
 pub mod i18n;
+pub mod op;
+#[cfg(test)]
+mod op_tests;
 pub mod router;
 pub mod safety;
 mod small;
+mod speech;
+pub mod teach;
 pub mod tools;
 pub mod workflows;
 

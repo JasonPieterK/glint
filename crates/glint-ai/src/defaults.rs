@@ -1,4 +1,4 @@
-//! Default endpoints and models. Copied from the original app. Every value can be overridden in `ProviderConfig`.
+//! Default endpoints and models. Every value can be overridden in `ProviderConfig`.
 use crate::types::ProviderId;
 
 /// Whole-request timeout for chat calls.
@@ -73,7 +73,7 @@ pub fn defaults(id: ProviderId) -> Defaults {
             base_url: "https://api.deepseek.com",
             model: "deepseek-flash",
             key_env: Some("DEEPSEEK_API_KEY"),
-            // Thinking is on by default and would need reasoning_content round trips.
+            // DeepSeek thinks unless told not to, and then each turn must send that reasoning back.
             extra_body: Some(r#"{"thinking":{"type":"disabled"}}"#),
             ..BASE
         },

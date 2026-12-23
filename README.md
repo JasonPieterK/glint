@@ -63,4 +63,4 @@ To run without the installer: `cargo run -p glint-app`.
 
 ## Credits and licence
 
-Glint is a Rust rewrite of [Opensky](https://github.com/saadkamal/opensky) by Saad Kamal and contributors. Icons are from [Hugeicons](https://hugeicons.com). Released under the [MIT licence](LICENSE). Bundled third-party programs keep their own licences.
+Icons are from [Hugeicons](https://hugeicons.com). Released under the [MIT licence](LICENSE). Bundled third-party programs keep their own licences.

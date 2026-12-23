@@ -23,16 +23,16 @@ fn fail(msg: String) -> Error {
 
 fn refusal(label: &str, status: u16, google: bool) -> Error {
     fail(match status {
-        401 | 403 => format!("{label} didn't accept this key. Copy the whole key and try again."),
+        401 | 403 => format!("{label} rejected the key. Paste the full key, then retry."),
         400 if google => {
-            format!("{label} didn't accept this key. Copy the whole key and try again.")
+            format!("{label} rejected the key. Paste the full key, then retry.")
         }
-        404 => "This key can't use that model. Choose another one.".into(),
+        404 => "The key has no access to this model. Pick a different model.".into(),
         402 | 429 => {
-            format!("{label} accepted the key, but the account is out of credit or over its limit.")
+            format!("{label} knows the key, but the account has no credit left or hit a limit.")
         }
-        500.. => format!("{label} isn't answering. Try again soon."),
-        _ => format!("{label} didn't accept the request. Check your access or try again."),
+        500.. => format!("{label} has a server problem. Retry in a moment."),
+        _ => format!("{label} refused the request. Make sure the account has access, then retry."),
     })
 }
 
@@ -48,7 +48,7 @@ pub async fn test_connection(cfg: &ProviderConfig, key: Option<String>) -> Resul
         let list = ProviderRegistry::list_models(cfg).await?;
         return match &cfg.model {
             Some(m) if !list.iter().any(|x| &x.id == m) => Err(Error::Config(
-                "Select an available ChatGPT vision model in Settings.".into(),
+                "Open Settings and pick a ChatGPT model that reads images.".into(),
             )),
             _ => Ok(()),
         };
@@ -56,7 +56,7 @@ pub async fn test_connection(cfg: &ProviderConfig, key: Option<String>) -> Resul
     let root = normalize_base_url(cfg.base_url.as_deref().unwrap_or(d.base_url))?;
     let model = cfg.model.as_deref().unwrap_or(d.model);
     if model.is_empty() {
-        return Err(Error::Config("Choose a model first.".into()));
+        return Err(Error::Config("No model is set. Pick one.".into()));
     }
     let key = key.filter(|k| !k.is_empty());
     if id == ProviderId::Custom {
@@ -90,7 +90,7 @@ pub async fn test_connection(cfg: &ProviderConfig, key: Option<String>) -> Resul
     }
     let resp = rb.send().await.map_err(|_| {
         fail(format!(
-            "Couldn't reach {}. Check your internet connection, then try again.",
+            "No route to {}. Make sure you are online, then retry.",
             d.label
         ))
     })?;
@@ -106,7 +106,9 @@ pub async fn test_connection(cfg: &ProviderConfig, key: Option<String>) -> Resul
             .await
             .is_ok_and(|t| t.contains("location is not supported"))
     {
-        return Err(fail("Google's AI isn't available where you are.".into()));
+        return Err(fail(
+            "Google does not offer this service where you are.".into(),
+        ));
     }
     Err(refusal(d.label, status, google))
 }
@@ -118,7 +120,7 @@ async fn look(cfg: &ProviderConfig, root: &str, model: &str, key: Option<String>
     let client = http()?;
     let ask = |limit: Option<u32>| {
         let mut body = json!({"model": model, "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "This picture has two colors side by side. Name the color on the left, then the color on the right. Answer with two words."},
+            {"type": "text", "text": "The image is split into a left half and a right half. Reply with the left color and then the right color, nothing else."},
             {"type": "image_url", "image_url": {"url": TEST_PICTURE}}]}]});
         if let Some(n) = limit {
             body["max_tokens"] = json!(n);
@@ -131,7 +133,7 @@ async fn look(cfg: &ProviderConfig, root: &str, model: &str, key: Option<String>
             let resp = rb
                 .send()
                 .await
-                .map_err(|_| fail("No answer from this address.".into()))?;
+                .map_err(|_| fail("The server at this address did not reply.".into()))?;
             let status = resp.status().as_u16();
             match status {
                 200..=299 => resp
@@ -156,7 +158,7 @@ async fn look(cfg: &ProviderConfig, root: &str, model: &str, key: Option<String>
     }
     if !(200..300).contains(&status) {
         return Err(fail(format!(
-            "The server didn't accept \"{model}\". Check the name."
+            "The server rejected \"{model}\". Is the model name correct?"
         )));
     }
     let text = reply
@@ -247,13 +249,9 @@ mod tests {
     #[tokio::test]
     async fn refusals_say_why() {
         let (out, _) = run("openrouter", vec![(401, "{}")]).await;
-        assert!(
-            out.unwrap_err()
-                .to_string()
-                .contains("didn't accept this key")
-        );
+        assert!(out.unwrap_err().to_string().contains("rejected the key"));
         let (out, _) = run("deepseek", vec![(402, "{}")]).await;
-        assert!(out.unwrap_err().to_string().contains("out of credit"));
+        assert!(out.unwrap_err().to_string().contains("no credit left"));
         let body = r#"{"error":{"message":"User location is not supported"}}"#;
         let (out, _) = run("gemini", vec![(400, body)]).await;
         assert!(out.unwrap_err().to_string().contains("where you are"));

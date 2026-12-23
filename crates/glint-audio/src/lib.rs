@@ -3,6 +3,8 @@
 pub mod dictation;
 pub mod mic;
 pub mod vad;
+#[cfg(test)]
+mod wer;
 pub mod whisper;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

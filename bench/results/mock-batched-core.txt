@@ -1,1 +1,1 @@
-mock-batched-core: 20/20 passed, 0 wrong actions, 27 model calls, 51055 est. input tokens, 5949280 request bytes, 301.3 ms per step
+mock-batched-core: 20/20 passed, 0 wrong actions, 25 model calls, 47204 est. input tokens, 5507855 request bytes, 331.7 ms per step

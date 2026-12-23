@@ -12,6 +12,7 @@ use glint_core::config::{AskBefore, Config};
 use glint_core::desktop::Desktop;
 use glint_core::safety::{Risk, StopFlag, UiHooks};
 use glint_core::workflows::{Store, Workflow, WorkflowCmd, replay};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub enum UiEv {
         /// The job stopped or an error ended it.
         failed: bool,
     },
+    /// A timer ran out.
+    Alert(String),
 }
 
 pub enum Job {
@@ -36,6 +39,20 @@ pub enum Job {
     /// One built-in command, or a chain of them.
     Local(Vec<Command>),
     Workflow(WorkflowCmd, Option<Outcome>),
+    /// An instant tool, see `glint_core::cmd_tools`.
+    Tool(glint_core::cmd_tools::Tool),
+}
+
+/// Questions that wait for an answer, over all runs. Live mode must not click meanwhile.
+static OPEN_APPROVALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts down also when the waiting future is dropped.
+struct Asking;
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        OPEN_APPROVALS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -54,7 +71,7 @@ impl Hooks {
         }
     }
 
-    fn send(&self, ev: UiEv) {
+    pub(crate) fn send(&self, ev: UiEv) {
         let _ = self.tx.send(ev);
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -68,12 +85,17 @@ impl UiHooks for Hooks {
     fn status(&self, text: &str) {
         self.send(UiEv::Status(text.to_string()));
     }
+    fn approval_open(&self) -> bool {
+        OPEN_APPROVALS.load(Ordering::SeqCst) > 0
+    }
     // The pill drops the sender on Stop, which answers no.
     async fn approve(&self, question: &str, _: Risk) -> bool {
         if self.stop.is_set() {
             return false;
         }
         let (tx, rx) = oneshot::channel();
+        OPEN_APPROVALS.fetch_add(1, Ordering::SeqCst);
+        let _asking = Asking;
         self.send(UiEv::Approve(question.to_string(), tx));
         rx.await.unwrap_or(false) && !self.stop.is_set()
     }
@@ -126,7 +148,7 @@ impl Runner {
     }
 }
 
-type Cached = Option<(String, Box<dyn Provider>)>;
+pub(crate) type Cached = Option<(String, Box<dyn Provider>)>;
 /// The small model of the hybrid router, kept loaded between jobs.
 type Local = Option<(String, LazyProvider)>;
 
@@ -173,7 +195,7 @@ fn ended(text: impl Into<String>, failed: bool) -> UiEv {
     }
 }
 
-fn ask_level(cfg: &Config) -> AskBefore {
+pub(crate) fn ask_level(cfg: &Config) -> AskBefore {
     if cfg.autonomous {
         AskBefore::Nothing
     } else {
@@ -194,13 +216,17 @@ async fn run(
             Ok(text) => done(text),
             Err(e) => ended(e, true),
         },
+        Job::Tool(tool) => match crate::tools::job(tool, cfg, hooks, desktop, provider).await {
+            Ok(text) => done(text),
+            Err(e) => ended(e, true),
+        },
         Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
         Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
     }
 }
 
 /// Run built-in commands in order, each with its own approval. The first failure ends the chain.
-async fn local_commands(
+pub(crate) async fn local_commands(
     cmds: &[Command],
     cfg: &Config,
     hooks: &Hooks,
@@ -218,6 +244,7 @@ async fn local_commands(
             &cfg.language,
             cfg.skip_delete_confirm,
             cfg.autonomous,
+            false,
         )
         .await;
         text = match out {
@@ -284,6 +311,16 @@ async fn workflow(
             },
             &[("name", &name)],
         ),
+        WorkflowCmd::Next(name, item) => {
+            let Some(w) = store.load(&name) else {
+                return sf(lang, "wf_missing", &[("name", &name)]);
+            };
+            let tries = glint_core::teach::TRIES;
+            match glint_core::teach::replay(&w.taught, item, desktop, hooks, lang, tries).await {
+                Ok(()) => s(lang, "wf_done"),
+                Err(e) => e,
+            }
+        }
         WorkflowCmd::Run(name) => {
             let Some(w) = store.load(&name) else {
                 return sf(lang, "wf_missing", &[("name", &name)]);
@@ -314,7 +351,7 @@ async fn workflow(
     }
 }
 
-fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
+pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     let id = crate::settings::provider_id(&cfg.provider).ok_or("Pick a provider in Settings.")?;
     let opt = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
     let local = if id == glint_ai::ProviderId::Local {
@@ -393,6 +430,7 @@ async fn agent(
         instructions: cfg.instructions.clone(),
         hybrid,
         local_loop: cfg.local_loop,
+        free_commands: cfg.free_commands,
         skip_delete_confirm: cfg.skip_delete_confirm,
         ..Default::default()
     });

@@ -141,6 +141,24 @@ pub const SETTINGS: &[(&str, &[&str])] = &[
         &["keyboard accessibility", "aksesibilitas keyboard"],
     ),
     ("easeofaccess-mouse", &["mouse pointer", "penunjuk mouse"]),
+    ("gaming-gamedvr", &["captures", "tangkapan game"]),
+    (
+        "easeofaccess-visualeffects",
+        &["visual effects", "efek visual"],
+    ),
+    (
+        "easeofaccess-colorfilter",
+        &["color filters", "filter warna"],
+    ),
+    (
+        "easeofaccess-audio",
+        &["audio accessibility", "aksesibilitas audio"],
+    ),
+    (
+        "easeofaccess-speechrecognition",
+        &["voice access", "speech recognition", "pengenalan suara"],
+    ),
+    ("easeofaccess-cursor", &["text cursor", "kursor teks"]),
     ("search-permissions", &["search", "pencarian"]),
     ("privacy", &["privacy", "privasi"]),
     ("privacy-general", &["general privacy", "privasi umum"]),
@@ -258,7 +276,20 @@ fn find(table: &'static [(&str, &[&str])], name: &str) -> Option<&'static str> {
 }
 
 /// Apps people name most; a small typo in one still opens it.
-const COMMON: &[&str] = &["chrome", "calculator", "kalkulator"];
+const COMMON: &[&str] = &[
+    "chrome",
+    "calculator",
+    "kalkulator",
+    "notepad",
+    "spotify",
+    "firefox",
+    "whatsapp",
+    "settings",
+];
+
+pub(crate) fn is_common(name: &str) -> bool {
+    COMMON.contains(&name)
+}
 
 /// The common app a misspelt name means.
 pub fn common_typo(name: &str) -> Option<&'static str> {

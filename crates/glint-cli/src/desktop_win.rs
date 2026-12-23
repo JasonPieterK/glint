@@ -60,6 +60,9 @@ impl WinDesktop {
 }
 
 impl Desktop for WinDesktop {
+    fn winsys(&self) -> Option<&dyn glint_core::cmd_window::WinSys> {
+        Some(&glint_core::cmd_window::RealWindows)
+    }
     fn screen_rect(&self, monitor: usize) -> DResult<Rect> {
         capture::monitors()
             .get(monitor)
@@ -165,6 +168,18 @@ impl Desktop for WinDesktop {
             return Ok(());
         }
         apps::launch_app(url).map_err(e)
+    }
+    fn powershell(&self, line: &str) -> DResult<String> {
+        if self.skip(format!("powershell {line}")) {
+            return Ok(String::new());
+        }
+        glint_win::ps::run(line).map_err(e)
+    }
+    fn open_url_in(&self, browser: &str, url: &str) -> DResult<()> {
+        if self.skip(format!("open {url} in {browser}")) {
+            return Ok(());
+        }
+        apps::open_url_in(browser, url).map_err(e)
     }
     fn user_active_since(&self, ms: u64) -> bool {
         input::user_active_since(ms.min(u32::MAX as u64) as u32)

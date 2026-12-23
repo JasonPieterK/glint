@@ -1,6 +1,6 @@
 # Fetches the local speech and vision servers and their models into vendor\.
 # Resume-safe: partial files continue, valid files are skipped.
-# Hashes: models come from the old Opensky source. Zip hashes come from the
+# Hashes: model hashes are pinned below. Zip hashes come from the
 # GitHub release API (asset digest). Any entry with an empty hash is recorded
 # in scripts\vendor.sha256 after the first download and checked on later runs.
 $ErrorActionPreference = 'Stop'

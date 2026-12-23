@@ -53,7 +53,39 @@ pub fn whisper(c: &Config) -> WhisperCfg {
         model: or_vendor(&c.whisper_model, "whisper", "ggml-base-q5_1.bin"),
         gpu: whisper_gpu(c),
         language: c.speech_language.clone(),
+        preferred: preferred(&c.language),
+        prompt: prompt(),
+        mic: c.mic_device.clone(),
     }
+}
+
+/// English and Indonesian, plus the language of the app.
+fn preferred(ui: &str) -> Vec<String> {
+    let ui = ui.split('-').next().unwrap_or_default();
+    let mut out = vec!["en".to_string(), "id".to_string()];
+    if !ui.is_empty() && !out.iter().any(|c| c == ui) {
+        out.push(ui.to_string());
+    }
+    out
+}
+
+/// Names Whisper should expect. A plain list, not a sentence that noise could repeat
+/// as a command.
+fn prompt() -> String {
+    let mut names = vec!["Glint".to_string()];
+    for w in glint_win::apps::list_windows() {
+        let name = w.process_name.trim_end_matches(".exe").to_string();
+        if name.len() > 2 && !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names.truncate(16);
+    for n in ["Chrome", "Spotify", "WhatsApp", "YouTube"] {
+        if !names.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            names.push(n.to_string());
+        }
+    }
+    format!("{}.", names.join(", "))
 }
 
 /// The bundled CUDA server and large model. None when the user set a path of their

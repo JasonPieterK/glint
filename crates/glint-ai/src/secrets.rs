@@ -34,14 +34,12 @@ pub fn delete_key(id: ProviderId) -> Result<()> {
     }
 }
 
-/// Env var names that can hold the key, in order: the service's own name, then `GLINT_`, then `OPENSKY_`.
+/// Env var names that can hold the key, in order: the service's own name, then `GLINT_`.
 fn env_names(id: ProviderId) -> Vec<String> {
     match defaults(id).key_env {
         None => vec![],
-        Some(_) if id == ProviderId::Custom => ["GLINT", "OPENSKY"]
-            .map(|p| format!("{p}_CUSTOM_API_KEY"))
-            .into(),
-        Some(v) => vec![v.into(), format!("GLINT_{v}"), format!("OPENSKY_{v}")],
+        Some(v) if id == ProviderId::Custom => vec![v.into()],
+        Some(v) => vec![v.into(), format!("GLINT_{v}")],
     }
 }
 
@@ -102,13 +100,13 @@ mod tests {
     fn env_names_and_order() {
         let env = |v: &str| match v {
             "GLINT_OPENAI_API_KEY" => Some("g".to_string()),
-            "OPENSKY_OPENAI_API_KEY" => Some("o".to_string()),
-            "OPENSKY_GEMINI_API_KEY" => Some("og".to_string()),
+            "OPENAI_API_KEY" => Some("o".to_string()),
+            "GLINT_GEMINI_API_KEY" => Some("gg".to_string()),
             _ => None,
         };
         let key = |id| env_key(id, None, env).map(|k| k.1);
-        assert_eq!(key(ProviderId::Openai).as_deref(), Some("g"));
-        assert_eq!(key(ProviderId::Gemini).as_deref(), Some("og"));
+        assert_eq!(key(ProviderId::Openai).as_deref(), Some("o"));
+        assert_eq!(key(ProviderId::Gemini).as_deref(), Some("gg"));
         assert_eq!(key(ProviderId::Vercel), None);
         assert_eq!(key(ProviderId::Local), None);
     }
@@ -116,8 +114,8 @@ mod tests {
     #[test]
     fn custom_keys_stay_with_their_address() {
         let env = |v: &str| match v {
-            "OPENSKY_CUSTOM_API_KEY" => Some("k".to_string()),
-            "OPENSKY_CUSTOM_BASE_URL" => Some("https://a.example/v1/".to_string()),
+            "GLINT_CUSTOM_API_KEY" => Some("k".to_string()),
+            "GLINT_CUSTOM_BASE_URL" => Some("https://a.example/v1/".to_string()),
             _ => None,
         };
         let id = ProviderId::Custom;

@@ -639,6 +639,94 @@ const HELD: [Task; 10] = [
     ),
 ];
 
+// Held out from the built-in command round. "~" in a script address stands for "/".
+const NEW: [Task; 12] = [
+    (
+        "n-yt",
+        "search youtube for lofi beats",
+        "Home|Search%",
+        "url https:~~www.youtube.com~results?search_query=lofi+beats",
+        "url https://www.youtube.com/results?search_query=lofi+beats",
+    ),
+    (
+        "n-id-yt",
+        "cari kucing lucu di youtube",
+        "Home|Search%",
+        "url https:~~www.youtube.com~results?search_query=kucing+lucu",
+        "url https://www.youtube.com/results?search_query=kucing+lucu",
+    ),
+    (
+        "n-open-search",
+        "open youtube and search for jazz",
+        "Home|Search%",
+        "url https:~~www.youtube.com~results?search_query=jazz",
+        "url https://www.youtube.com/results?search_query=jazz",
+    ),
+    (
+        "n-wiki",
+        "search wikipedia for alan turing",
+        "Home|Search%",
+        "url https:~~en.wikipedia.org~w~index.php?search=alan+turing",
+        "url https://en.wikipedia.org/w/index.php?search=alan+turing",
+    ),
+    (
+        "n-site",
+        "open gmail",
+        "Inbox|Compose",
+        "url https:~~mail.google.com",
+        "url https://mail.google.com",
+    ),
+    (
+        "n-reopen",
+        "reopen closed tab",
+        "Home|Help",
+        "key ctrl+shift+t",
+        "press ctrl+shift+t",
+    ),
+    (
+        "n-id-next",
+        "tab berikutnya",
+        "Home|Help",
+        "key ctrl+tab",
+        "press ctrl+tab",
+    ),
+    (
+        "n-plural",
+        "show the printer queue",
+        "#70:Printers@66",
+        "click Printers",
+        "Printers",
+    ),
+    (
+        "n-id-theme",
+        "ubah tema tampilan",
+        "#70:Theme@66",
+        "click Theme",
+        "Theme",
+    ),
+    (
+        "n-section",
+        "buka halaman tagihan",
+        "Beranda|Tagihan|Akun|Bantuan|Keluar",
+        "click Tagihan",
+        "Tagihan",
+    ),
+    (
+        "n-tab",
+        "open the downloads tab",
+        "Home|Downloads|History|Settings|Help",
+        "click Downloads",
+        "Downloads",
+    ),
+    (
+        "n-shot",
+        "show the weekly reports",
+        "Overview|Weekly reports|Team|Billing|Help|Profile",
+        "click Weekly reports",
+        "Weekly reports",
+    ),
+];
+
 /// "click Save,type ok/key enter" to model replies.
 fn replies(text: &str, batched: bool) -> VecDeque<Vec<ToolCall>> {
     let one = |(i, step): (usize, &str)| {
@@ -651,6 +739,7 @@ fn replies(text: &str, batched: bool) -> VecDeque<Vec<ToolCall>> {
             "type" => ("type_text", json!({ "text": rest })),
             "key" => ("press_key", json!({ "keys": rest })),
             "scroll" => ("scroll", json!({ "direction": rest })),
+            "url" => ("open_url", json!({ "url": rest.replace('~', "/") })),
             // a harmless first call, so the click after it is a batched one
             "shot" => ("screenshot", json!({})),
             _ => ("done", json!({ "summary": "ok" })),
@@ -685,7 +774,9 @@ impl Provider for Picker {
             shown
                 .lines()
                 .filter_map(|l| l.split_once(". "))
-                .filter(|(_, rest)| rest.split(" [").next() == Some(name))
+                .filter(|(_, rest)| {
+                    rest.split(" [").next().and_then(|n| n.split(" (").next()) == Some(name)
+                })
                 .nth(nth.parse::<usize>().unwrap_or(1) - 1)
                 .and_then(|(n, _)| n.parse::<u32>().ok())
         });
@@ -1005,7 +1096,12 @@ fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
     Ok(summary)
 }
 
-const SETS: [(&str, &[Task]); 3] = [("core", &TASKS), ("tune", &TUNE), ("held", &HELD)];
+const SETS: [(&str, &[Task]); 4] = [
+    ("core", &TASKS),
+    ("tune", &TUNE),
+    ("held", &HELD),
+    ("new", &NEW),
+];
 
 /// `provider` None runs the mock suite. `fake` sends a real provider the fake screen only.
 pub async fn run(
@@ -1062,6 +1158,10 @@ mod tests {
             assert!(rows.iter().all(|r| r.wrong == 0));
             let failed: Vec<_> = rows.iter().filter(|r| !r.pass).map(|r| &r.task).collect();
             assert_eq!(failed, failing);
+            for tasks in [&NEW[..]] {
+                let rows = mock(tasks, mode, None).await;
+                assert!(rows.iter().all(|r| r.pass), "a harder task failed");
+            }
         }
     }
 }

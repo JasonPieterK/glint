@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::BOOL;
 
-// Opensky's frame: long side 1440, JPEG 0.78.
+// Live voice frame size and JPEG quality.
 pub const MAX_SIDE: u32 = 1440;
 pub const QUALITY: u8 = 78;
 /// Smaller frames for the text agent loop: fewer image tokens. Live voice keeps the sizes above.

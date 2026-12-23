@@ -3,13 +3,22 @@
 
 pub mod apps;
 pub mod capture;
+pub mod clipboard;
+pub mod folders;
 pub mod hotkey;
 pub mod input;
 pub mod job;
 pub mod keyboard;
+pub mod observe;
+pub mod programs;
+pub mod ps;
 pub mod shell;
+pub mod sys_audio;
+pub mod sys_ops;
+pub mod sys_settings;
 pub mod uia;
 pub mod window;
+pub mod winman;
 
 pub use image::RgbaImage;
 pub use windows::core::{Error, Result};

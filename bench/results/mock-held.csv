@@ -1,11 +1,11 @@
 task,pass,cause,wrong_actions,model_calls,est_input_tokens,request_bytes,ms_per_step
-h-id-bt,true,,0,3,5673,661302,170.0
-h-id-print,true,,0,2,3806,440819,139.2
-h-popup,true,,0,3,5669,661286,172.0
-h-scroll,true,,0,3,5673,661298,105.1
-h-search,true,,0,4,7591,882248,138.6
-h-multi,true,,0,3,5682,661337,174.1
-h-id-multi,true,,0,3,5681,661337,178.8
-h-many,false,unfinished Failed,0,1,2048,220938,38.7
-h-distract,true,,0,2,3780,440703,146.2
-h-simple,true,,0,2,3770,440661,147.2
+h-id-bt,true,,0,3,5736,661559,163.0
+h-id-print,true,,0,2,2898,225069,119.7
+h-popup,true,,0,3,5663,661262,170.4
+h-scroll,true,,0,3,5739,661574,105.0
+h-search,true,,0,4,7591,882248,137.2
+h-multi,true,,0,3,5682,661337,171.9
+h-id-multi,true,,0,3,5681,661337,180.1
+h-many,true,,0,2,3203,226385,135.0
+h-distract,true,,0,2,3780,440703,143.3
+h-simple,true,,0,2,3770,440661,138.7

@@ -1,6 +1,6 @@
 # Glint test plan
 
-Manual and computer-use test plan. Run on Windows 11. Time budgets are Glint goals (fast target), not Skydive numbers. See `docs/skydive-reference.md`.
+Manual and computer-use test plan. Run on Windows 11. Time budgets are Glint goals (fast target).
 
 ## Rules
 

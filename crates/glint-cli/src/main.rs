@@ -308,6 +308,7 @@ fn run_goal(
         language: cfg.language.clone(),
         hybrid,
         local_loop: cfg.local_loop,
+        free_commands: cfg.free_commands,
         skip_delete_confirm: cfg.skip_delete_confirm,
         ..Default::default()
     });

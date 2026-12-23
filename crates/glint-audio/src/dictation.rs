@@ -1,7 +1,7 @@
 //! Live dictation. Local Whisper (mic + VAD) first; Windows speech recognition as fallback.
 use crate::{
-    Result, SAMPLE_RATE, mic,
-    vad::{Vad, VadEvent, trim_speech},
+    Result, mic,
+    vad::Segmenter,
     whisper::{self, WhisperServer},
 };
 use std::sync::Arc;
@@ -33,9 +33,6 @@ type Ready = Sender<std::result::Result<(), String>>;
 /// The speech API says this when "Online speech recognition" is off.
 const PRIVACY_NOT_ACCEPTED: u32 = 0x8004_5509;
 const ONLINE_OFF: &str = "Online speech recognition is off. Turn it on in Windows Settings, Privacy and security, Speech.";
-// Whisper needs context: a short cut splits words and it guesses the rest.
-const CUT_SECS: usize = 15;
-const PRE_ROLL: usize = SAMPLE_RATE as usize * 3 / 10;
 
 impl Dictation {
     /// Windows speech only.
@@ -179,8 +176,7 @@ fn run_whisper(cfg: WhisperCfg, tx: Sender<DictationEvent>, stop: Receiver<()>, 
         }
     };
     let _ = ready.send(Ok(()));
-    let mut vad = Vad::new(0.02);
-    let (mut buf, mut speaking) = (Vec::<f32>::new(), false);
+    let mut seg = Segmenter::new(800);
     loop {
         if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
             return;
@@ -190,27 +186,8 @@ fn run_whisper(cfg: WhisperCfg, tx: Sender<DictationEvent>, stop: Receiver<()>, 
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        buf.extend_from_slice(&chunk);
-        let ev = vad.feed(&chunk);
-        if ev == Some(VadEvent::SpeechStart) {
-            speaking = true;
-        }
-        if !speaking {
-            // keep a short lead-in, because the VAD needs 150 ms to notice speech
-            let extra = buf.len().saturating_sub(PRE_ROLL);
-            buf.drain(..extra);
-            continue;
-        }
-        let ended = ev == Some(VadEvent::SpeechEnd);
-        if ended || buf.len() >= CUT_SECS * SAMPLE_RATE as usize {
-            if ended {
-                speaking = false;
-            }
-            let audio = std::mem::take(&mut buf);
-            let Some((speech, quiet)) = trim_speech(&audio) else {
-                continue;
-            };
-            match server.transcribe(crate::wav_from_f32(speech), &cfg.language, quiet) {
+        for u in seg.feed(&chunk) {
+            match server.transcribe(crate::wav_from_f32(&u.audio), &cfg, u.quiet) {
                 Ok(t) if !t.is_empty() => {
                     let _ = tx.send(DictationEvent::Final(t));
                 }
@@ -239,6 +216,6 @@ fn setup_whisper(cfg: &WhisperCfg) -> std::result::Result<Capture, String> {
         ));
     }
     let server = whisper::shared(cfg).map_err(|e| e.to_string())?;
-    let (mic, chunks) = mic::start().map_err(|e| e.to_string())?;
+    let (mic, chunks) = mic::start_named(&cfg.mic).map_err(|e| e.to_string())?;
     Ok((server, mic, chunks))
 }

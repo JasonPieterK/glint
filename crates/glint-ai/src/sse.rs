@@ -33,7 +33,7 @@ impl SseParser {
             let line: Vec<u8> = self.buf.drain(..pos).collect();
             self.skip_lf = self.buf.remove(0) == b'\r';
             let line = String::from_utf8(line)
-                .map_err(|_| Error::Stream("The model sent an invalid response.".into()))?;
+                .map_err(|_| Error::Stream("Glint could not read the model's reply.".into()))?;
             if line.is_empty() {
                 out.extend(self.data.take());
             } else if let Some(rest) = line.strip_prefix("data") {
@@ -47,11 +47,15 @@ impl SseParser {
                     None => self.data = Some(rest.to_string()),
                 }
             } else if line.trim().eq_ignore_ascii_case("event: error") {
-                return Err(Error::Stream("The model stream failed.".into()));
+                return Err(Error::Stream(
+                    "The reply stopped with a model error.".into(),
+                ));
             }
         }
         if self.buf.len() > MAX_BYTES {
-            return Err(Error::Stream("The model response was too large.".into()));
+            return Err(Error::Stream(
+                "The reply from the model is over the size limit.".into(),
+            ));
         }
         Ok(out)
     }

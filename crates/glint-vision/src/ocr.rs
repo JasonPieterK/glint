@@ -24,6 +24,16 @@ impl WindowsOcr {
         })
     }
 
+    /// All the text, one line per recognized line.
+    pub fn text(&self, image: &RgbaImage) -> windows::core::Result<String> {
+        let lines = self.words(image)?;
+        let lines = lines.iter().map(|l| {
+            let words: Vec<&str> = l.iter().map(|(w, _)| w.as_str()).collect();
+            words.join(" ")
+        });
+        Ok(lines.collect::<Vec<_>>().join("\n"))
+    }
+
     fn words(&self, image: &RgbaImage) -> windows::core::Result<Vec<Vec<(String, Rect)>>> {
         let bgra: Vec<u8> = image
             .pixels()

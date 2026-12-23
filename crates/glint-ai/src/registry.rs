@@ -153,7 +153,7 @@ impl ProviderRegistry {
             return Err(Error::Config("Enter a base URL.".into()));
         }
         if model.is_empty() {
-            return Err(Error::Config("Choose a model first.".into()));
+            return Err(Error::Config("No model is set. Pick one.".into()));
         }
         if id == ProviderId::Custom && ollama_cloud(&base_url, &model) {
             return Err(Error::Config(
@@ -220,7 +220,7 @@ impl ProviderRegistry {
     }
 }
 
-/// Opensky's local Ollama rule: no `cloud` tag on the Ollama loopback port.
+/// Local Ollama rule: no `cloud` tag on the Ollama loopback port.
 // shortcut: name check on port 11434 only; ask /api/show for `remote_host` if renamed copies matter.
 fn ollama_cloud(base_url: &str, model: &str) -> bool {
     url::Url::parse(base_url).is_ok_and(|u| {

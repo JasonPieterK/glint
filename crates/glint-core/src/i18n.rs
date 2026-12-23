@@ -51,6 +51,7 @@ const EN: Table = &[
     ("settings.skip_delete", "Do not ask before delete or close"),
     ("settings.hybrid", "Hybrid mode"),
     ("settings.local_loop", "Local multi-step tasks"),
+    ("settings.free_commands", "Free PowerShell commands"),
     (
         "settings.hk_taken",
         "Another app uses this hotkey. Pick another one.",
@@ -78,6 +79,10 @@ const EN: Table = &[
         "The local model cannot do this task. Choose a cloud provider in Settings.",
     ),
     ("error.declined", "You did not allow that action."),
+    (
+        "error.left_app",
+        "I stopped because another window came to the front. I did nothing there.",
+    ),
     ("settings.nav.provider", "Provider"),
     ("settings.nav.chatgpt", "ChatGPT sign-in"),
     ("settings.nav.local", "Local mode"),
@@ -174,6 +179,7 @@ const KO: Table = &[
     ("settings.skip_delete", "삭제나 닫기 전에 묻지 않기"),
     ("settings.hybrid", "하이브리드 모드"),
     ("settings.local_loop", "로컬 여러 단계 작업"),
+    ("settings.free_commands", "PowerShell 자유 명령"),
     (
         "settings.hk_taken",
         "다른 앱이 이 단축키를 사용 중입니다. 다른 키를 고르세요.",
@@ -204,6 +210,10 @@ const KO: Table = &[
         "로컬 모델은 이 작업을 할 수 없습니다. 설정에서 클라우드 제공자를 선택하세요.",
     ),
     ("error.declined", "해당 동작을 허용하지 않았습니다."),
+    (
+        "error.left_app",
+        "다른 창이 앞으로 나와서 멈췄습니다. 그 창에서는 아무것도 하지 않았습니다.",
+    ),
     ("settings.nav.provider", "제공업체"),
     ("settings.nav.chatgpt", "ChatGPT 로그인"),
     ("settings.nav.local", "로컬 모드"),
@@ -300,6 +310,7 @@ const ZH_HANS: Table = &[
     ("settings.skip_delete", "删除或关闭前不询问"),
     ("settings.hybrid", "混合模式"),
     ("settings.local_loop", "本地多步任务"),
+    ("settings.free_commands", "自由 PowerShell 命令"),
     ("settings.hk_taken", "其他应用已占用此快捷键。请换一个。"),
     ("settings.save", "保存"),
     ("settings.close", "关闭"),
@@ -324,6 +335,10 @@ const ZH_HANS: Table = &[
         "本地模型无法完成此任务。请在设置中选择云端提供商。",
     ),
     ("error.declined", "你没有允许该操作。"),
+    (
+        "error.left_app",
+        "另一个窗口跳到了前面，我已停止。没有在那里做任何操作。",
+    ),
     ("settings.nav.provider", "提供商"),
     ("settings.nav.chatgpt", "ChatGPT 登录"),
     ("settings.nav.local", "本地模式"),
@@ -417,6 +432,7 @@ const ZH_HANT: Table = &[
     ("settings.skip_delete", "刪除或關閉前不詢問"),
     ("settings.hybrid", "混合模式"),
     ("settings.local_loop", "本機多步驟工作"),
+    ("settings.free_commands", "自由 PowerShell 指令"),
     (
         "settings.hk_taken",
         "其他應用程式已佔用此快速鍵。請換一個。",
@@ -444,6 +460,10 @@ const ZH_HANT: Table = &[
         "本機模型無法完成這項工作。請在設定中選擇雲端供應商。",
     ),
     ("error.declined", "你沒有允許該動作。"),
+    (
+        "error.left_app",
+        "另一個視窗跳到前面，我已停止。沒有在那裡做任何操作。",
+    ),
     ("settings.nav.provider", "供應商"),
     ("settings.nav.chatgpt", "ChatGPT 登入"),
     ("settings.nav.local", "本機模式"),

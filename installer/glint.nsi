@@ -266,6 +266,11 @@ Function .onInit
     SectionSetFlags ${SecAuto} 0
   ${EndIf}
 !ifdef EMBED_MODEL
+  ; Model files beside the setup file: install them unless the user unticks.
+  ${If} ${FileExists} "$EXEDIR\Qwen3VL-2B-Instruct-Q4_K_M.gguf"
+  ${AndIf} ${FileExists} "$EXEDIR\mmproj-Qwen3VL-2B-Instruct-F16.gguf"
+    SectionSetFlags ${SecModel} ${SF_SELECTED}
+  ${EndIf}
   ClearErrors
   ${GetOptions} $R0 "/MODEL" $R1
   ${IfNot} ${Errors}
