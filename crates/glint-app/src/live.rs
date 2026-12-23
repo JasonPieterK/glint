@@ -282,8 +282,12 @@ impl LiveApi for LiveVoice {
             let c = lock(&i.cfg);
             (
                 c.provider.clone(),
-                // never autonomous: the mic and the screen can carry other people's words
-                c.ask_before,
+                // the user's choice: with Autonomous on, live voice never asks
+                if c.autonomous {
+                    AskBefore::Nothing
+                } else {
+                    c.ask_before
+                },
                 c.display_index,
                 c.instructions.clone(),
             )
@@ -620,9 +624,9 @@ async fn tool(
         Err(e) => return (format!("Error: {e}"), None),
     };
     // read first: the lock must not be held across the await
-    let (skip, lang) = {
+    let (skip, lang, autonomous) = {
         let c = crate::winhost::lock(&inner.cfg);
-        (c.skip_delete_confirm, c.language.clone())
+        (c.skip_delete_confirm, c.language.clone(), c.autonomous)
     };
     match run_gated(
         &cmd,
@@ -632,7 +636,7 @@ async fn tool(
         display,
         &lang,
         skip,
-        false,
+        autonomous,
         true,
     )
     .await
@@ -696,10 +700,11 @@ pub async fn run_gated(
                 return Err(glint_core::i18n::t(lang, "error.declined").to_string());
             }
         }
-        if (live && live_asks(cmd))
-            || cmd.always_asks()
-            || needs_approval(ask, risk)
-            || confirm_destructive(risk, skip_delete_confirm)
+        if !(live && autonomous)
+            && ((live && live_asks(cmd))
+                || cmd.always_asks()
+                || needs_approval(ask, risk)
+                || confirm_destructive(risk, skip_delete_confirm))
         {
             let q = format!(
                 "{} {}",

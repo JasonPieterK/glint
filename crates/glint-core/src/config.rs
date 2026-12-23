@@ -44,6 +44,8 @@ pub struct Config {
     pub whisper_model: String,
     /// Dictation language: `auto` or a Whisper code. Separate from the UI language.
     pub speech_language: String,
+    /// Keep the audio of the last spoken line in one local file, to measure accuracy.
+    pub save_dictation_audio: bool,
     /// Microphone name. Empty: the Windows default.
     pub mic_device: String,
     pub llama_exe: String,
@@ -70,7 +72,7 @@ pub struct Config {
     pub extra: Map<String, Value>,
 }
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 impl Default for Config {
     fn default() -> Self {
@@ -90,6 +92,7 @@ impl Default for Config {
             whisper_exe: String::new(),
             whisper_model: String::new(),
             speech_language: "auto".into(),
+            save_dictation_audio: false,
             mic_device: String::new(),
             llama_exe: String::new(),
             llama_model: String::new(),
@@ -119,6 +122,10 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // 1 -> 2: a cloud provider means cloud only, until hybrid is turned on again
+        if c.version < 2 {
+            c.hybrid.clear();
+        }
         c.version = CONFIG_VERSION;
         c
     }
@@ -163,6 +170,20 @@ mod tests {
         let back = Config::load(&path);
         assert_eq!(back, c);
         assert!(back.extra.contains_key("future"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn old_hybrid_setting_is_turned_off_once() {
+        let dir = temp("hybrid");
+        let path = dir.join("config.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"hybrid":"on","version":1}"#).unwrap();
+        let mut c = Config::load(&path);
+        assert!(!c.hybrid_on());
+        c.hybrid = "on".into();
+        c.save(&path).unwrap();
+        assert!(Config::load(&path).hybrid_on());
         std::fs::remove_dir_all(dir).ok();
     }
 

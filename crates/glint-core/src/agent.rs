@@ -580,7 +580,7 @@ pub(crate) fn off_goal(goal: &str, name: &str) -> bool {
         "minimize", "minimise", "maximize", "maximise", "restore", "close",
     ];
     const ANY: &[&str] = &[
-        "sidebar", "profile", "account", "accounts", "profil", "akun",
+        "sidebar", "profile", "account", "accounts", "profil", "akun", "guest", "tamu",
     ];
     let name = small::words(name);
     let goal = small::words(goal);

@@ -39,6 +39,8 @@ pub enum Job {
     /// One built-in command, or a chain of them.
     Local(Vec<Command>),
     Workflow(WorkflowCmd, Option<Outcome>),
+    /// Text for one person in a chat app. No model.
+    Message(glint_core::commands::Message),
     /// An instant tool, see `glint_core::cmd_tools`.
     Tool(glint_core::cmd_tools::Tool),
 }
@@ -60,6 +62,8 @@ pub struct Hooks {
     pub stop: StopFlag,
     tx: Sender<UiEv>,
     ctx: egui::Context,
+    /// Answer every question with yes.
+    pub yes: bool,
 }
 
 impl Hooks {
@@ -68,6 +72,7 @@ impl Hooks {
             stop: StopFlag::default(),
             tx,
             ctx,
+            yes: false,
         }
     }
 
@@ -93,6 +98,9 @@ impl UiHooks for Hooks {
         if self.stop.is_set() {
             return false;
         }
+        if self.yes {
+            return true;
+        }
         let (tx, rx) = oneshot::channel();
         OPEN_APPROVALS.fetch_add(1, Ordering::SeqCst);
         let _asking = Asking;
@@ -111,6 +119,8 @@ impl UiHooks for Hooks {
 
 enum Msg {
     Run(Job, Box<Config>, Hooks),
+    /// Settings changed: stop a local model that is not needed any more.
+    Trim(Box<Config>),
     Quit,
 }
 
@@ -135,6 +145,10 @@ impl Runner {
 
     pub fn run(&self, job: Job, cfg: Config, hooks: Hooks) {
         let _ = self.tx.send(Msg::Run(job, Box::new(cfg), hooks));
+    }
+
+    pub fn trim(&self, cfg: Config) {
+        let _ = self.tx.send(Msg::Trim(Box::new(cfg)));
     }
 
     /// Drop the provider (which stops llama-server). Set the stop flag of a running job first.
@@ -162,7 +176,21 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
     // Kept between jobs: a local llama-server stays loaded until quit or a settings change.
     let mut provider: Cached = None;
     let mut local: Local = None;
-    while let Ok(Msg::Run(job, cfg, hooks)) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
+        let (job, cfg, hooks) = match msg {
+            Msg::Run(job, cfg, hooks) => (job, cfg, hooks),
+            Msg::Trim(cfg) => {
+                // the server process is a child of the runtime
+                let _guard = rt.enter();
+                trim(&cfg, &mut provider, &mut local);
+                continue;
+            }
+            Msg::Quit => break,
+        };
+        {
+            let _guard = rt.enter();
+            trim(&cfg, &mut provider, &mut local);
+        }
         let done = rt.block_on(async {
             tokio::select! {
                 d = run(job, &cfg, &hooks, &desktop, &mut provider, &mut local) => d,
@@ -174,6 +202,23 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
     // the provider owns child processes; drop it inside the runtime
     let _guard = rt.enter();
     drop((provider, local));
+}
+
+/// A cloud provider without hybrid keeps no llama-server running.
+fn trim(cfg: &Config, provider: &mut Cached, local: &mut Local) {
+    if cfg.provider == "local" {
+        *local = None;
+        return;
+    }
+    if !cfg.hybrid_on() {
+        *local = None;
+    }
+    if provider
+        .as_ref()
+        .is_some_and(|(_, p)| p.id() == glint_ai::ProviderId::Local)
+    {
+        *provider = None;
+    }
 }
 
 async fn stopped(stop: &StopFlag) {
@@ -216,6 +261,18 @@ async fn run(
             Ok(text) => done(text),
             Err(e) => ended(e, true),
         },
+        Job::Message(m) => {
+            let agent = Agent::new(AgentConfig {
+                ask_before: ask_level(cfg),
+                display: cfg.display_index,
+                language: cfg.language.clone(),
+                autonomous: cfg.autonomous,
+                skip_delete_confirm: cfg.skip_delete_confirm,
+                ..Default::default()
+            });
+            let out = agent.send_message(&m, desktop, hooks).await;
+            ended(out.text, out.status != Status::Done)
+        }
         Job::Tool(tool) => match crate::tools::job(tool, cfg, hooks, desktop, provider).await {
             Ok(text) => done(text),
             Err(e) => ended(e, true),
@@ -443,7 +500,8 @@ async fn agent(
     let out = agent
         .run_with_local(&goal, p.as_ref(), small, desktop, hooks)
         .await;
-    desktop.log_tokens(out.tokens, &out.tiers);
+    let used = format!("{}{}", cfg.provider, if hybrid { "+local" } else { "" });
+    desktop.log_tokens(out.tokens, &out.tiers, &used);
     let text = out.text.clone();
     if out.status == Status::Failed {
         // a broken connection or dead local server: build the provider again next time

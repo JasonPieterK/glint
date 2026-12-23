@@ -14,6 +14,20 @@ use std::sync::{Arc, Mutex};
 /// How long a click waits for the pointer and ring. Keep under 150 ms.
 const AIM_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// The process of the quick settings and notification flyouts.
+pub fn is_flyout(app: &str) -> bool {
+    app.eq_ignore_ascii_case("ShellHost.exe")
+}
+
+/// Close a flyout that holds the focus. False when it is still in front.
+fn leave_flyout(front: impl Fn() -> String, close: impl FnOnce()) -> bool {
+    if !is_flyout(&front()) {
+        return true;
+    }
+    close();
+    !is_flyout(&front())
+}
+
 thread_local! {
     // Uia is not Send; each worker thread gets its own.
     static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
@@ -105,6 +119,25 @@ impl AppDesktop {
         }
     }
 
+    /// Escape, then back to the window the user was in (`target` never holds a flyout).
+    fn close_flyout(&self) -> bool {
+        let front = || {
+            apps::foreground()
+                .map(|w| w.process_name)
+                .unwrap_or_default()
+        };
+        leave_flyout(front, || {
+            let pause = std::time::Duration::from_millis(200);
+            let _ = input::press_chord("escape");
+            std::thread::sleep(pause);
+            let target = self.target.load(std::sync::atomic::Ordering::Relaxed);
+            if target != 0 {
+                glint_win::shell::set_foreground(target);
+                std::thread::sleep(pause);
+            }
+        })
+    }
+
     fn shot(&self, area: glint_win::Rect, max_side: u32, quality: u8) -> DResult<Vec<u8>> {
         let img = grab_masked(area)?;
         capture::encode_jpeg(&img, max_side, quality).map_err(e)
@@ -123,11 +156,11 @@ impl AppDesktop {
     }
 
     /// One log line per task with the model tokens it used.
-    pub fn log_tokens(&self, t: glint_core::agent::Tokens, tiers: &[&str]) {
+    pub fn log_tokens(&self, t: glint_core::agent::Tokens, tiers: &[&str], provider: &str) {
         let kind = if t.estimated { "estimated" } else { "reported" };
         self.log.action(
             &format!(
-                "tokens in={} out={} {kind} tiers={}",
+                "tokens in={} out={} {kind} provider={provider} tiers={}",
                 t.input,
                 t.output,
                 tiers.join(",")
@@ -286,7 +319,11 @@ impl Desktop for AppDesktop {
     }
     fn type_text(&self, text: &str) -> DResult<()> {
         // The value of a secret exists only between this line and SendInput.
-        let r = crate::vault::substitute(text).and_then(|full| input::type_text(&full).map_err(e));
+        let r = if self.close_flyout() {
+            crate::vault::substitute(text).and_then(|full| input::type_text(&full).map_err(e))
+        } else {
+            Err("A Windows panel has the focus. I typed nothing.".into())
+        };
         let app = apps::foreground()
             .map(|w| w.process_name)
             .unwrap_or_default();
@@ -297,6 +334,9 @@ impl Desktop for AppDesktop {
         )
     }
     fn press_key(&self, chord: &str) -> DResult<()> {
+        if !chord.starts_with("esc") {
+            self.close_flyout();
+        }
         let app = apps::foreground()
             .map(|w| w.process_name)
             .unwrap_or_default();
@@ -325,10 +365,12 @@ impl Desktop for AppDesktop {
     fn system(&self, cmd: &glint_core::cmd_system::SysCmd) -> DResult<String> {
         use glint_core::cmd_system::{Pc, WinPc};
         let r = WinPc.run(cmd);
+        self.close_flyout();
         let logged = r.as_ref().map(drop).map_err(Clone::clone);
         self.logged(&cmd.line(), Risk::Other, logged).and(r)
     }
     fn open_app(&self, name: &str) -> DResult<()> {
+        self.close_flyout();
         let r = apps::launch_app(name).map_err(|e| e.message());
         self.logged(&format!("open {name}"), Risk::Other, r)
     }
@@ -376,5 +418,23 @@ impl Desktop for AppDesktop {
             Risk::Record,
             r,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_flyout_is_closed_and_never_typed_into() {
+        let front = Cell::new("ShellHost.exe");
+        assert!(leave_flyout(
+            || front.get().into(),
+            || front.set("notepad.exe")
+        ));
+        assert_eq!(front.get(), "notepad.exe");
+        assert!(leave_flyout(|| front.get().into(), || panic!("no flyout")));
+        assert!(!leave_flyout(|| "shellhost.exe".into(), || {}));
     }
 }

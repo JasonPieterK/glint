@@ -18,6 +18,8 @@ pub enum DictationEvent {
     Partial(String),
     /// A finished segment.
     Final(String),
+    /// What the engine heard and details of the clip, for the log.
+    Log(String, String),
     Error(String),
 }
 
@@ -176,6 +178,7 @@ fn run_whisper(cfg: WhisperCfg, tx: Sender<DictationEvent>, stop: Receiver<()>, 
         }
     };
     let _ = ready.send(Ok(()));
+    let _ = tx.send(DictationEvent::Log("mic".into(), mic::describe(&cfg.mic)));
     let mut seg = Segmenter::new(800);
     loop {
         if !matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
@@ -187,11 +190,18 @@ fn run_whisper(cfg: WhisperCfg, tx: Sender<DictationEvent>, stop: Receiver<()>, 
             Err(RecvTimeoutError::Disconnected) => return,
         };
         for u in seg.feed(&chunk) {
-            match server.transcribe(crate::wav_from_f32(&u.audio), &cfg, u.quiet) {
-                Ok(t) if !t.is_empty() => {
-                    let _ = tx.send(DictationEvent::Final(t));
+            let wav = crate::wav_from_f32(&u.audio);
+            if let Some(path) = &cfg.save {
+                let _ = std::fs::write(path, &wav);
+            }
+            match server.transcribe(wav, &cfg, u.quiet) {
+                Ok(h) => {
+                    let info = crate::clip_info(&h.language, u.audio.len(), u.peak);
+                    let _ = tx.send(DictationEvent::Log(h.text.clone(), info));
+                    if !h.text.is_empty() {
+                        let _ = tx.send(DictationEvent::Final(h.text));
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     let _ = tx.send(DictationEvent::Error(format!("Whisper failed: {e}")));
                 }

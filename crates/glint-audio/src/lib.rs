@@ -12,6 +12,12 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 /// Sample rate of every chunk this crate emits.
 pub const SAMPLE_RATE: u32 = 16_000;
 
+/// One log line for a spoken clip: language, length and microphone level.
+pub fn clip_info(language: &str, samples: usize, peak: f32) -> String {
+    let secs = samples as f32 / SAMPLE_RATE as f32;
+    format!("language={language} secs={secs:.1} peak={peak:.3}")
+}
+
 /// Encode 16 kHz mono f32 samples as a 16-bit PCM WAV file.
 pub fn wav_from_f32(samples: &[f32]) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;

@@ -14,7 +14,7 @@
 //! Every action goes through `Agent::act`, so approval rules apply. A second try repeats the
 //! approved action. Nothing is sent when the front window is not the one the task started in.
 use crate::agent::{Agent, MOVED, Outcome, Status, Tokens, left_app, lock_front, settle};
-use crate::commands::{Command, SCROLL_END, Target};
+use crate::commands::{Command, Message, SCROLL_END, Target, parse_message};
 use crate::desktop::{Button, Control, Desktop, Dir, Rect};
 use crate::router::{self, Screen};
 use crate::safety::{Risk, StopFlag, UiHooks, classify_name};
@@ -780,6 +780,9 @@ impl Agent {
         local: bool,
     ) -> Option<Outcome> {
         let asked = parse_goal(goal)?;
+        if let Goal::Message(m) = &asked {
+            return Some(self.send_message(m, d, hooks).await);
+        }
         let mut run = Run::new(d, hooks);
         run.local = local;
         let result = match &asked {
@@ -792,8 +795,87 @@ impl Agent {
             },
             Goal::Next => self.click_next(&mut run).await,
             Goal::Described(said) => self.click_said(&mut run, said).await,
+            Goal::Message(_) => unreachable!("handled above"),
         };
         Some(self.ended(result, run.steps))
+    }
+
+    /// Open the chat of one person and type the message there. It is never sent.
+    pub async fn send_message(&self, m: &Message, d: &dyn Desktop, hooks: &dyn UiHooks) -> Outcome {
+        let mut run = Run::new(d, hooks);
+        let result = self.message(&mut run, m).await;
+        self.ended(result, run.steps)
+    }
+
+    async fn message(&self, run: &mut Run<'_>, m: &Message) -> Acted {
+        let d = run.d;
+        if let Some(app) = &m.app {
+            let before = d.foreground().ok();
+            run.lock = None;
+            let cmd = Command::Open(app.clone());
+            if let Err(e) = self.send(run, cmd.clone(), &[]).await? {
+                return Some(Err(e));
+            }
+            if let Err(e) = settle(&cmd, d, before, run.hooks.stop()).await {
+                return Some(Err(e));
+            }
+            run.lock = lock_front(d);
+        }
+        let front = d.foreground().unwrap_or_default();
+        let front = format!("{} {}", front.app, front.title).to_lowercase();
+        let chat = match &m.app {
+            Some(app) => front.contains(app.as_str()),
+            None => front.contains("whatsapp") || front.contains("telegram"),
+        };
+        if !chat {
+            return Some(Err("The chat app is not in front. I typed nothing.".into()));
+        }
+        let name = words(&m.to);
+        // the open chat: its message box names the person
+        let mut field = message_box(d).filter(|f| has_words(&f.name, &name));
+        if field.is_none() {
+            let mut hits = chats(d, &name);
+            if hits.is_empty()
+                && let Some(search) = search_box(d)
+            {
+                if let Err(e) = self.type_verified(run, Some(&search), &m.to).await? {
+                    return Some(Err(e));
+                }
+                hits = chats(d, &name);
+            }
+            let target = match hits.len() {
+                0 => {
+                    return Some(Err(format!(
+                        "I cannot find a chat named \"{}\". I typed no message.",
+                        m.to
+                    )));
+                }
+                1 => hits.remove(0),
+                _ => match choose(d, run.hooks, &hits).await {
+                    Some(c) => c,
+                    None => return Some(Err(format!("Several chats match \"{}\".", m.to))),
+                },
+            };
+            let controls = d.controls().unwrap_or_default();
+            let clicked = self.click_verified(run, &controls, &target).await?;
+            field = message_box(d);
+            // a chat that was already open shows no change
+            if let Err(e) = clicked
+                && !field.as_ref().is_some_and(|f| has_words(&f.name, &name))
+            {
+                return Some(Err(e));
+            }
+        }
+        let Some(field) = field else {
+            return Some(Err("I found no message box. I typed no message.".into()));
+        };
+        if let Err(e) = self.type_verified(run, Some(&field), &m.text).await? {
+            return Some(Err(e));
+        }
+        Some(Ok(format!(
+            "I typed the message to {}. I did not send it.",
+            m.to
+        )))
     }
 
     fn ended(&self, result: Acted, steps: Vec<String>) -> Outcome {
@@ -922,9 +1004,62 @@ enum Goal {
     ScrollTo(String),
     Next,
     Described(String),
+    Message(Message),
+}
+
+fn has_words(name: &str, want: &[String]) -> bool {
+    let have = words(name);
+    want.iter().all(|w| have.contains(w))
+}
+
+fn search_field(c: &Control) -> bool {
+    let n = c.name.to_lowercase();
+    n.contains("search") || n.contains("cari")
+}
+
+fn search_box(d: &dyn Desktop) -> Option<Control> {
+    let controls = d.controls().unwrap_or_default();
+    controls
+        .into_iter()
+        .find(|c| visible(c) && takes_text(&c.role) && search_field(c))
+}
+
+fn message_box(d: &dyn Desktop) -> Option<Control> {
+    let controls = d.controls().unwrap_or_default();
+    controls.into_iter().find(|c| {
+        let n = c.name.to_lowercase();
+        visible(c)
+            && takes_text(&c.role)
+            && !search_field(c)
+            && ["message", "pesan", "type a", "type to", "ketik"]
+                .iter()
+                .any(|w| n.contains(w))
+    })
+}
+
+/// Rows that hold every word of the name. A name that starts with it beats a mention.
+fn chats(d: &dyn Desktop, name: &[String]) -> Vec<Control> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<Control> = d
+        .controls()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| visible(c) && !takes_text(&c.role) && has_words(&c.name, name))
+        .collect();
+    let first = |c: &Control| words(&c.name).starts_with(name);
+    if hits.iter().any(first) {
+        hits.retain(first);
+    }
+    hits.sort_by_key(order);
+    hits
 }
 
 fn parse_goal(goal: &str) -> Option<Goal> {
+    if let Some(m) = parse_message(goal) {
+        return Some(Goal::Message(m));
+    }
     let g = goal.trim().trim_end_matches(['.', '!']).to_lowercase();
     const SCROLL: &[&str] = &[
         "scroll down until you see ",

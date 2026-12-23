@@ -19,6 +19,8 @@ pub struct Utterance {
     pub audio: Vec<f32>,
     /// Mostly silence: Whisper invents text for such clips.
     pub quiet: bool,
+    /// Loudest sample as the microphone gave it, before the gain.
+    pub peak: f32,
 }
 
 pub struct Segmenter {
@@ -38,8 +40,12 @@ fn rms(f: &[f32]) -> f32 {
 }
 
 /// Quiet microphones get up to 10 times gain.
+fn peak_of(audio: &[f32]) -> f32 {
+    audio.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
 fn normalize(mut audio: Vec<f32>) -> Vec<f32> {
-    let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let peak = peak_of(&audio);
     if peak > 0.0 && peak < 0.3 {
         let gain = (0.5 / peak).min(10.0);
         audio.iter_mut().for_each(|s| *s *= gain);
@@ -145,6 +151,7 @@ impl Segmenter {
         let loud = std::mem::take(&mut self.loud);
         (loud >= MIN_LOUD).then(|| Utterance {
             quiet: loud * FRAME * 4 < audio.len(),
+            peak: peak_of(&audio),
             audio: normalize(audio),
         })
     }

@@ -70,6 +70,8 @@ pub struct Pc {
     pub lost: AtomicUsize,
     /// A page where another program is in front.
     pub thief: Option<usize>,
+    /// The one program this PC runs and can open.
+    pub app: Option<&'static str>,
 }
 
 impl Pc {
@@ -138,7 +140,7 @@ impl Desktop for Pc {
         Ok(WindowInfo {
             app: match self.thief == Some(self.page()) {
                 true => "chat.exe".into(),
-                false => "app.exe".into(),
+                false => self.app.unwrap_or("app.exe").into(),
             },
             title: format!("Page {}", self.page()),
             rect: self.screen_rect(0)?,
@@ -209,6 +211,10 @@ impl Desktop for Pc {
         Ok(())
     }
     fn open_app(&self, n: &str) -> DResult<()> {
+        if self.app.is_some_and(|a| a.to_lowercase().starts_with(n)) {
+            self.note(format!("open {n}"));
+            return Ok(());
+        }
         Err(format!("No app named {n}."))
     }
     fn open_url(&self, _: &str) -> DResult<()> {
@@ -771,4 +777,34 @@ async fn a_second_click_only_when_a_readable_state_stayed_the_same() {
         .filter(|c| c.starts_with("click "))
         .count();
     assert_eq!(clicks, 1);
+}
+
+async fn whatsapp(chat: &'static str) -> (Pc, crate::agent::Outcome) {
+    let mut pc = Pc::new(vec![
+        vec![item(chat, 100).role("ListItem").to(1)],
+        vec![item("Type a message to Uncle Paulus", 900).role("Edit")],
+    ]);
+    pc.app = Some("WhatsApp.exe");
+    let said = "open WhatsApp and type to uncle paulus: I'm late";
+    let m = crate::commands::parse_message(said).unwrap();
+    let out = Agent::new(AgentConfig::default())
+        .send_message(&m, &pc, &Hooks::default())
+        .await;
+    (pc, out)
+}
+
+#[tokio::test]
+async fn a_message_goes_to_its_chat_and_is_not_sent() {
+    let (pc, out) = whatsapp("Uncle Paulus, see you").await;
+    assert_eq!(out.status, Status::Done, "{}", out.text);
+    assert_eq!(*pc.typed.lock().unwrap(), "I'm late");
+    assert!(!pc.calls().iter().any(|c| c.starts_with("press")));
+}
+
+#[tokio::test]
+async fn an_unknown_chat_gets_no_text() {
+    let (pc, out) = whatsapp("Uncle Bob").await;
+    assert_eq!(out.status, Status::Stopped);
+    assert!(out.text.contains("cannot find a chat"), "{}", out.text);
+    assert!(pc.typed.lock().unwrap().is_empty());
 }

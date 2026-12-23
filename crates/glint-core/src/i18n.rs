@@ -49,7 +49,7 @@ const EN: Table = &[
     ("settings.updates", "Check for updates every day"),
     ("settings.display", "Screen to share"),
     ("settings.skip_delete", "Do not ask before delete or close"),
-    ("settings.hybrid", "Hybrid mode"),
+    ("settings.hybrid", "Hybrid: local model picks actions"),
     ("settings.local_loop", "Local multi-step tasks"),
     ("settings.free_commands", "Free PowerShell commands"),
     (
@@ -177,7 +177,7 @@ const KO: Table = &[
     ("settings.updates", "매일 업데이트 확인"),
     ("settings.display", "공유할 화면"),
     ("settings.skip_delete", "삭제나 닫기 전에 묻지 않기"),
-    ("settings.hybrid", "하이브리드 모드"),
+    ("settings.hybrid", "하이브리드: 로컬 모델이 동작 선택"),
     ("settings.local_loop", "로컬 여러 단계 작업"),
     ("settings.free_commands", "PowerShell 자유 명령"),
     (
@@ -308,7 +308,7 @@ const ZH_HANS: Table = &[
     ("settings.updates", "每天检查更新"),
     ("settings.display", "共享的屏幕"),
     ("settings.skip_delete", "删除或关闭前不询问"),
-    ("settings.hybrid", "混合模式"),
+    ("settings.hybrid", "混合：由本地模型选择操作"),
     ("settings.local_loop", "本地多步任务"),
     ("settings.free_commands", "自由 PowerShell 命令"),
     ("settings.hk_taken", "其他应用已占用此快捷键。请换一个。"),
@@ -430,7 +430,7 @@ const ZH_HANT: Table = &[
     ("settings.updates", "每天檢查更新"),
     ("settings.display", "分享的螢幕"),
     ("settings.skip_delete", "刪除或關閉前不詢問"),
-    ("settings.hybrid", "混合模式"),
+    ("settings.hybrid", "混合：由本機模型選擇操作"),
     ("settings.local_loop", "本機多步驟工作"),
     ("settings.free_commands", "自由 PowerShell 指令"),
     (

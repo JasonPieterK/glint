@@ -25,7 +25,7 @@ mod winhost;
 use apis::{LiveApi, OverlayApi};
 use eframe::egui::{self, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glint_core::agent::{Outcome, Status};
-use glint_core::commands::{local, parse_chain};
+use glint_core::commands::{for_glint, local, parse_chain, parse_message};
 use glint_core::safety::{UiHooks, is_stop_phrase};
 use glint_core::workflows::parse_workflow_cmd;
 use icons::Icon;
@@ -277,6 +277,15 @@ enum View {
         keys: Vec<String>,
         fallback: Option<&'static str>,
     },
+}
+
+/// The open microphone hears the whole room. Only an order for Glint goes on.
+fn overheard_is_order(line: &str, extra: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let low = line.to_lowercase();
+    for_glint(line, &glint_win::apps::is_app)
+        || glint_core::cmd_tools::parse(line, extra).is_some()
+        || parse_workflow_cmd(line).is_some()
+        || matches!(low.as_str(), "voice mode" | "start voice" | "settings")
 }
 
 /// Live mode: the open microphone and what it heard.
@@ -545,6 +554,8 @@ impl Pill {
         {
             self.settings = None;
             glint_win::keyboard::record(false);
+            let cfg = lock(&self.cfg).clone();
+            self.runner.trim(cfg);
         }
         let Some(v) = &self.settings else { return };
         let (app, closed) = (v.app.clone(), v.closed.clone());
@@ -621,6 +632,8 @@ impl Pill {
             Job::Tool(tool)
         } else if let Some(wf) = parse_workflow_cmd(&line) {
             Job::Workflow(wf, self.last_outcome.clone())
+        } else if let Some(m) = parse_message(&line) {
+            Job::Message(m)
         } else if let Some(cmd) = local(&line, &glint_win::apps::is_app) {
             Job::Local(vec![cmd])
         } else if let Some(cmds) = parse_chain(&line, &glint_win::apps::is_app) {
@@ -637,6 +650,7 @@ impl Pill {
                 .join("+"),
             Job::Tool(tool) => crate::actionlog::kind(tool),
             Job::Workflow(..) => "routine".to_string(),
+            Job::Message(_) => "message".to_string(),
         };
         crate::actionlog::note(&format!("heard: {said}"), &chosen);
         self.run(ctx, job);
@@ -716,6 +730,10 @@ impl Pill {
                 listen::Ev::Partial(t) if !l.ears.muted() => l.heard = t,
                 listen::Ev::Partial(_) => {}
                 listen::Ev::Failed(e) => failed = Some(e),
+                listen::Ev::Log(t, info) => {
+                    let said = crate::actionlog::heard(&t);
+                    crate::actionlog::note(&format!("transcript: {said}"), &info);
+                }
                 listen::Ev::Heard(t) => {
                     l.heard.clone_from(&t);
                     match listen::route(&t) {
@@ -737,6 +755,9 @@ impl Pill {
                                 let _ = tx.send(line);
                                 self.view =
                                     View::Busy(s(&lock(&self.cfg).language, "pill.thinking"));
+                            } else if !overheard_is_order(&line, &lock(&self.cfg).extra) {
+                                let said = crate::actionlog::heard(&line);
+                                crate::actionlog::note(&format!("heard: {said}"), "ignored");
                             } else if l.queue.len() < QUEUE_MAX {
                                 l.queue.push_back(line);
                             }
@@ -780,10 +801,10 @@ impl Pill {
         if target != 0 {
             glint_win::shell::set_foreground(target);
         }
-        let mut cfg = lock(&self.cfg).clone();
-        // an open microphone hears other people too: live mode always asks
-        cfg.autonomous &= self.listen.is_none();
-        let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
+        let cfg = lock(&self.cfg).clone();
+        let mut hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
+        // the user's choice: with Autonomous on, live voice never asks
+        hooks.yes = cfg.autonomous && self.listen.is_some();
         self.view = View::Busy(s(&cfg.language, "pill.thinking"));
         self.job = Some(hooks.clone());
         self.started = Instant::now();
@@ -1364,7 +1385,9 @@ impl eframe::App for Pill {
             self.note = None;
         }
         // remember where the user was, so actions go there and not to Glint
-        if let Some(w) = glint_win::apps::foreground().filter(|w| w.pid != std::process::id()) {
+        if let Some(w) = glint_win::apps::foreground()
+            .filter(|w| w.pid != std::process::id() && !desktop::is_flyout(&w.process_name))
+        {
             self.desktop.target.store(w.hwnd, Ordering::Relaxed);
         }
         self.bind_hotkeys(ctx);

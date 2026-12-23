@@ -52,6 +52,17 @@ pub enum Command {
 pub const DEFAULT_SCROLL: i32 = 3;
 /// Wheel notches that reach the top or the bottom. The wheel never moves a text caret.
 pub const SCROLL_END: i32 = 5000;
+// shortcut: the wheel does not know the page length, so "halfway" is a fixed distance. Use the
+// UI Automation scroll percent when a page needs the true middle.
+const SCROLL_HALF: i32 = 10;
+const HALFWAY: [&str; 6] = [
+    "scroll halfway",
+    "scroll half way",
+    "scroll down halfway",
+    "scroll to the middle",
+    "scroll to halfway",
+    "gulir ke tengah",
+];
 
 const ENDS: [(Dir, &str, &[&str]); 2] = [
     (
@@ -528,9 +539,17 @@ fn parse_web(input: &str) -> Option<Command> {
     if let Some(q) = query {
         return search_url("https://www.google.com/search?q=", q);
     }
-    ["go to ", "buka ", "open "]
+    // Whisper can glue the verb: "OpenApple.com". The case keeps "openai.com" and "OpenAI.com".
+    let glued = input.strip_prefix("Open").filter(|r| {
+        let mut c = r.chars();
+        c.next().is_some_and(|c| c.is_ascii_uppercase())
+            && c.next().is_some_and(|c| c.is_ascii_lowercase())
+    });
+    ["go to ", "go into ", "enter ", "visit ", "buka ", "open "]
         .iter()
         .find_map(|p| rest_of(input, p))
+        .map(|a| rest_of(a, "the ").unwrap_or(a))
+        .or(glued)
         // "google.com dong": the shell would run "google.com" as a DOS program
         .map(|a| {
             strip_tails(
@@ -579,6 +598,10 @@ fn typed(input: &str) -> Option<(&str, &str)> {
 pub fn parse(input: &str) -> Option<Command> {
     let input = clean(input);
     let input = input.as_str();
+    // A message to a person is not one command: see `parse_message`.
+    if parse_message(input).is_some() {
+        return None;
+    }
     // Before everything else: the typed text is never read as a command.
     if type_body(input).is_some() {
         return typed(input)
@@ -639,6 +662,12 @@ pub fn parse(input: &str) -> Option<Command> {
         return Some(Command::Scroll {
             dir: e.0,
             amount: SCROLL_END,
+        });
+    }
+    if HALFWAY.contains(&text.as_str()) {
+        return Some(Command::Scroll {
+            dir: Dir::Down,
+            amount: SCROLL_HALF,
         });
     }
     if let Some(a) = text.strip_prefix("scroll ") {
@@ -757,7 +786,7 @@ fn chain_words(input: &str) -> Vec<&str> {
 /// built-in command. The longest part wins, so names that contain "and" stay whole.
 /// An unquoted "type X" takes the rest of the line, so it is always the last step.
 pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Command>> {
-    if local(input, is_app).is_some() {
+    if local(input, is_app).is_some() || parse_message(input).is_some() {
         return None;
     }
     let words = chain_words(input);
@@ -801,7 +830,12 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
                 .unwrap_or(words.len());
             let (end, cmd) = (start + 1..=limit).rev().find_map(|end| {
                 // "open paint and" is not a name: the join belongs to the gap.
-                let cut = end == words.len() || is_join(words[end]) || ends(words[end - 1]);
+                let cut = end == words.len()
+                    || is_join(words[end])
+                    || ends(words[end - 1])
+                    // speech drops the join: "go to example.com scroll halfway"
+                    || ["scroll", "gulir"].iter().any(|s| words[end].eq_ignore_ascii_case(s))
+                        && address(words[end - 1]).is_some();
                 if !cut || is_join(words[end - 1]) {
                     return None;
                 }
@@ -853,6 +887,162 @@ pub fn parse_lead<'a>(input: &'a str, is_app: &dyn Fn(&str) -> bool) -> Option<(
         let next = words[end..].iter().find(|w| !is_join(w))?;
         known.then(|| (cmd, &input[at(next)..]))
     })
+}
+
+/// Text for one person in a chat app. It is typed and never sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// None: the chat app that is in front.
+    pub app: Option<String>,
+    pub to: String,
+    pub text: String,
+}
+
+const CHAT_APPS: [&str; 2] = ["whatsapp", "telegram"];
+
+/// "open WhatsApp and type to NAME: TEXT", "ketik ke NAME: TEXT".
+pub fn parse_message(input: &str) -> Option<Message> {
+    let input = clean(input);
+    // same byte length, so an index in one fits the other
+    let low = input.to_ascii_lowercase();
+    let (app, start) = if low.starts_with("type ") || low.starts_with("ketik ") {
+        (None, 0)
+    } else {
+        let head = ["open ", "buka "].iter().find(|p| low.starts_with(**p))?;
+        let at = [" type ", " ketik "]
+            .iter()
+            .filter_map(|v| low.find(v))
+            .min()?;
+        let mut app = low.get(head.len()..at)?.trim();
+        for join in [" and", " then", " lalu", " dan", " terus", ","] {
+            app = app.strip_suffix(join).unwrap_or(app).trim();
+        }
+        (Some(*CHAT_APPS.iter().find(|a| **a == app)?), at + 1)
+    };
+    let (_verb, rest) = input[start..].split_once(' ')?;
+    let rest = ["to ", "ke ", "kepada "]
+        .iter()
+        .find_map(|p| rest_of(rest, p))?;
+    // Without a chat app a comma is normal text, for example "to be, or not to be".
+    let marks: &[char] = if app.is_some() { &[':', ','] } else { &[':'] };
+    let (to, text) = rest.split_once(marks)?;
+    let (to, text) = (to.trim(), text.trim());
+    // a line break would press Enter and send
+    let bad = to.is_empty()
+        || to.split_whitespace().count() > 4
+        || text.is_empty()
+        || text.contains(char::is_control);
+    (!bad).then(|| Message {
+        app: app.map(String::from),
+        to: to.to_string(),
+        text: text.to_string(),
+    })
+}
+
+/// First words that make a spoken line an order to Glint.
+const ACTIONS: &[&str] = &[
+    "open",
+    "buka",
+    "click",
+    "klik",
+    "press",
+    "tekan",
+    "type",
+    "ketik",
+    "write",
+    "tulis",
+    "scroll",
+    "gulir",
+    "search",
+    "cari",
+    "find",
+    "go",
+    "visit",
+    "enter",
+    "close",
+    "tutup",
+    "start",
+    "run",
+    "jalankan",
+    "launch",
+    "play",
+    "putar",
+    "pause",
+    "turn",
+    "nyalakan",
+    "matikan",
+    "set",
+    "atur",
+    "change",
+    "ubah",
+    "show",
+    "tampilkan",
+    "hide",
+    "switch",
+    "send",
+    "kirim",
+    "take",
+    "ambil",
+    "create",
+    "buat",
+    "make",
+    "delete",
+    "hapus",
+    "select",
+    "pilih",
+    "copy",
+    "paste",
+    "save",
+    "simpan",
+    "move",
+    "drag",
+    "rename",
+    "download",
+    "install",
+    "enable",
+    "disable",
+    "increase",
+    "decrease",
+    "lower",
+    "raise",
+    "mute",
+    "unmute",
+    "minimize",
+    "maximize",
+    "draw",
+    "gambar",
+    "check",
+    "read",
+    "watch",
+    "wait",
+    "remind",
+];
+
+/// The line starts with an action verb and says more, or with the wake word "Glint".
+fn addressed(line: &str) -> bool {
+    let words: Vec<String> = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let wake = |i: usize| words.get(i).is_some_and(|w| w == "glint");
+    if wake(0) || wake(1) && ["hey", "hi", "ok", "okay", "oke", "halo"].contains(&&*words[0]) {
+        return true;
+    }
+    let said = clean(line).to_lowercase();
+    let mut said = said
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    said.next().is_some_and(|w| ACTIONS.contains(&w)) && said.next().is_some()
+}
+
+/// Speech from an open microphone: a built-in command, or words clearly meant for Glint.
+/// Anything else is talk in the room.
+pub fn for_glint(line: &str, is_app: &dyn Fn(&str) -> bool) -> bool {
+    local(line, is_app).is_some()
+        || parse_chain(line, is_app).is_some()
+        || parse_message(line).is_some()
+        || addressed(line)
 }
 
 /// Like `parse`, plus the lines a saved workflow holds: click NAME, type TEXT, press KEY, wait MS.
@@ -1277,6 +1467,101 @@ mod tests {
         );
         assert_eq!(parse_lead("open the report and email it", &paint), None);
         assert_eq!(parse_lead("shut down then open paint", &paint), None);
+    }
+
+    #[test]
+    fn room_talk_is_not_for_glint() {
+        let no = |_: &str| false;
+        for noise in [
+            "Yes, this is the video. See you later",
+            "Amen",
+            "Kalau dia terbang, udah jahat itu juga",
+            "You're going to make a move, then I'm going to make a move",
+            "Yes, I do",
+            "There's much about it",
+            "open",
+        ] {
+            assert!(!for_glint(noise, &no), "{noise}");
+        }
+        for order in [
+            "Can you open code?",
+            "Glint, what is on my screen",
+            "hey glint what time is it",
+            "scroll down",
+            "buka kalkulator",
+            "tolong matikan lampu malam",
+            "open chrome and go to cloveai.app scroll halfway",
+        ] {
+            assert!(for_glint(order, &no), "{order}");
+        }
+    }
+
+    #[test]
+    fn spoken_addresses() {
+        let no = |_: &str| false;
+        for (said, url) in [
+            ("Go into the apple.com", "https://apple.com"),
+            ("Please enter Apple.com", "https://Apple.com"),
+            ("OpenApple.com", "https://Apple.com"),
+            ("go to apple.com", "https://apple.com"),
+        ] {
+            assert_eq!(
+                local(said, &no),
+                Some(Command::OpenUrl(url.into())),
+                "{said}"
+            );
+        }
+        assert_eq!(parse("OpenAI.com"), None);
+        assert_eq!(parse("openai.com"), None);
+    }
+
+    #[test]
+    fn browser_address_and_scroll_need_no_model() {
+        let go = Command::OpenIn("chrome".into(), "https://cloveai.app".into());
+        for (end, amount) in [("halfway", SCROLL_HALF), ("bottom", SCROLL_END)] {
+            let said = format!("open chrome and go to cloveai.app scroll {end}");
+            assert_eq!(
+                parse_chain(&said, &|_| false),
+                Some(vec![
+                    go.clone(),
+                    Command::Scroll {
+                        dir: Dir::Down,
+                        amount
+                    }
+                ]),
+                "{said}"
+            );
+        }
+        let top = parse_chain("open chrome and go to cloveai.app scroll top", &|_| false);
+        assert_eq!(
+            top.unwrap()[1],
+            Command::Scroll {
+                dir: Dir::Up,
+                amount: SCROLL_END
+            }
+        );
+    }
+
+    #[test]
+    fn messages_are_not_typed_whole() {
+        let said = "open WhatsApp and type to uncle paulus: I'm late";
+        let m = parse_message(said).unwrap();
+        assert_eq!(m.app.as_deref(), Some("whatsapp"));
+        assert_eq!(
+            (m.to.as_str(), m.text.as_str()),
+            ("uncle paulus", "I'm late")
+        );
+        let id = parse_message("ketik ke Budi: aku telat").unwrap();
+        assert_eq!(
+            (id.app, id.to.as_str(), id.text.as_str()),
+            (None, "Budi", "aku telat")
+        );
+        for line in [said, "ketik ke Budi: aku telat"] {
+            assert_eq!(local(line, &|_| false), None);
+            assert_eq!(parse_chain(line, &|_| false), None);
+        }
+        assert_eq!(parse_message("type to be, or not to be"), None);
+        assert_eq!(parse_message("open notepad and type to Sam: hi"), None);
     }
 
     #[test]

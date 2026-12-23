@@ -86,6 +86,32 @@ pub fn names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Name and format of the microphone `start_named` opens, for the log.
+pub fn describe(name: &str) -> String {
+    let Some(device) = pick(name) else {
+        return "no microphone".into();
+    };
+    let called = name_of(&device).unwrap_or_default();
+    match device.default_input_config() {
+        Ok(c) => format!(
+            "{called}, {} Hz, {} channels, {:?}",
+            c.sample_rate(),
+            c.channels(),
+            c.sample_format()
+        ),
+        Err(e) => format!("{called}, {e}"),
+    }
+}
+
+fn pick(name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    let picked = (!name.is_empty())
+        .then(|| host.input_devices().ok())
+        .flatten()
+        .and_then(|mut all| all.find(|d| name_of(d).as_deref() == Some(name)));
+    picked.or_else(|| host.default_input_device())
+}
+
 /// Open the default microphone. Chunks arrive on the returned channel.
 pub fn start() -> Result<(Mic, Receiver<Vec<f32>>)> {
     start_named("")
@@ -93,14 +119,7 @@ pub fn start() -> Result<(Mic, Receiver<Vec<f32>>)> {
 
 /// Open the microphone called `name`. An empty or unplugged name gives the default one.
 pub fn start_named(name: &str) -> Result<(Mic, Receiver<Vec<f32>>)> {
-    let host = cpal::default_host();
-    let picked = (!name.is_empty())
-        .then(|| host.input_devices().ok())
-        .flatten()
-        .and_then(|mut all| all.find(|d| name_of(d).as_deref() == Some(name)));
-    let device = picked
-        .or_else(|| host.default_input_device())
-        .ok_or("no microphone")?;
+    let device = pick(name).ok_or("no microphone")?;
     let config = device.default_input_config()?;
     let (channels, rate) = (config.channels() as usize, config.sample_rate());
     let (tx, rx) = channel();

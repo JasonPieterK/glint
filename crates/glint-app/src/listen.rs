@@ -19,6 +19,8 @@ pub enum Ev {
     /// A guess while the user speaks. Never run it.
     Partial(String),
     Heard(String),
+    /// What the engine heard and details of the clip, for the log.
+    Log(String, String),
     /// Live mode ended with this reason.
     Failed(String),
 }
@@ -79,6 +81,7 @@ fn run(
     let mut seg = Segmenter::new(PAUSE_MS);
     let mut guessed = Instant::now();
     let _ = tx.send(Ev::Ready);
+    let _ = tx.send(Ev::Log("mic".into(), glint_audio::mic::describe(&cfg.mic)));
     loop {
         if !matches!(stopped.try_recv(), Err(TryRecvError::Empty)) {
             return Ok(());
@@ -108,7 +111,12 @@ fn run(
                 {
                     guessed = Instant::now();
                     busy.store(true, Ordering::SeqCst);
-                    let _ = work.send((Utterance { audio, quiet: true }, true));
+                    let guess = Utterance {
+                        audio,
+                        quiet: true,
+                        peak: 0.0,
+                    };
+                    let _ = work.send((guess, true));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -127,7 +135,17 @@ fn transcribe(
 ) {
     while let Ok((u, partial)) = jobs.recv() {
         let wav = glint_audio::wav_from_f32(&u.audio);
-        match server.transcribe(wav, cfg, u.quiet) {
+        if let Some(path) = cfg.save.as_ref().filter(|_| !partial) {
+            let _ = std::fs::write(path, &wav);
+        }
+        let heard = server.transcribe(wav, cfg, u.quiet);
+        if let Ok(h) = &heard
+            && !partial
+        {
+            let info = glint_audio::clip_info(&h.language, u.audio.len(), u.peak);
+            let _ = tx.send(Ev::Log(h.text.clone(), info));
+        }
+        match heard.map(|h| h.text) {
             Ok(text) if !whisper::is_invented(&text) => {
                 let ev = if partial {
                     Ev::Partial(text)
@@ -196,6 +214,20 @@ pub fn fix_app(line: &str, apps: &[String]) -> String {
         return line.into();
     }
     let low = name.trim().to_lowercase();
+    let known = |n: &str| apps.iter().any(|a| a.to_lowercase() == n);
+    // speech noise before the name: "open 10 file explorer"
+    if let Some((first, rest)) = low.split_once(' ')
+        && (first == "the" || first.chars().all(|c| c.is_ascii_digit()))
+        && !known(&low)
+    {
+        let fixed = fix_app(&format!("{verb} {rest}"), apps);
+        if fixed
+            .split_once(' ')
+            .is_some_and(|(_, n)| known(&n.to_lowercase()))
+        {
+            return fixed;
+        }
+    }
     // short names are too close to each other
     if low.chars().count() < 5 || apps.iter().any(|a| a.to_lowercase() == low) {
         return line.into();
@@ -239,6 +271,21 @@ mod tests {
         assert_eq!(fix_app("Close Spitify", &apps), "Close Spitify");
         assert_eq!(fix_app("Open Steak", &apps), "Open Steam");
         assert_eq!(fix_app("Open the file", &apps), "Open the file");
+    }
+
+    #[test]
+    fn drops_a_stray_word_before_an_app() {
+        let apps = ["File Explorer", "Steps Recorder"].map(String::from);
+        assert_eq!(fix_app("open 10 file expoler", &apps), "open File Explorer");
+        assert_eq!(
+            fix_app("open 20 File Explorer", &apps),
+            "open file explorer"
+        );
+        assert_eq!(
+            fix_app("open the File Explorer", &apps),
+            "open file explorer"
+        );
+        assert_eq!(fix_app("open 10 things", &apps), "open 10 things");
     }
 
     #[test]

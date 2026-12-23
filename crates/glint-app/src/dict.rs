@@ -80,13 +80,19 @@ impl Dict {
             match ev {
                 DictationEvent::Partial(p) => self.partial = p,
                 DictationEvent::Error(e) => return Poll::Stopped(Some(e)),
+                DictationEvent::Log(text, info) => {
+                    let said = crate::actionlog::heard(&text);
+                    crate::actionlog::note(&format!("dictation: {said}"), &info);
+                }
                 DictationEvent::Final(f) => {
                     self.partial.clear();
                     let (text, stop) = strip_stop(&f);
                     if let Some(t) = spoken(&text) {
                         self.shown = join(&self.shown, &t);
                         // never type into Glint itself; the text stays on the pill
-                        if self.typing && !glint_win::shell::foreground_is_self() {
+                        let flyout = glint_win::apps::foreground()
+                            .is_some_and(|w| crate::desktop::is_flyout(&w.process_name));
+                        if self.typing && !flyout && !glint_win::shell::foreground_is_self() {
                             let _ = glint_win::input::type_text(&t);
                         }
                     }

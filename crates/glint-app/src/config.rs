@@ -47,26 +47,22 @@ fn or_vendor(set: &str, sub: &str, file: &str) -> PathBuf {
         .unwrap_or_else(|| format!("REPLACE_ME_{}", file.to_uppercase()).into())
 }
 
+pub fn last_audio() -> PathBuf {
+    data_dir().join("last-dictation.wav")
+}
+
 pub fn whisper(c: &Config) -> WhisperCfg {
     WhisperCfg {
         exe: or_vendor(&c.whisper_exe, "whisper", "whisper-server.exe"),
         model: or_vendor(&c.whisper_model, "whisper", "ggml-base-q5_1.bin"),
         gpu: whisper_gpu(c),
         language: c.speech_language.clone(),
-        preferred: preferred(&c.language),
+        // `auto` picks between these two only
+        preferred: vec!["en".into(), "id".into()],
+        save: c.save_dictation_audio.then(last_audio),
         prompt: prompt(),
         mic: c.mic_device.clone(),
     }
-}
-
-/// English and Indonesian, plus the language of the app.
-fn preferred(ui: &str) -> Vec<String> {
-    let ui = ui.split('-').next().unwrap_or_default();
-    let mut out = vec!["en".to_string(), "id".to_string()];
-    if !ui.is_empty() && !out.iter().any(|c| c == ui) {
-        out.push(ui.to_string());
-    }
-    out
 }
 
 /// Names Whisper should expect. A plain list, not a sentence that noise could repeat

@@ -24,6 +24,8 @@ pub struct WhisperCfg {
     pub prompt: String,
     /// Microphone name. Empty: the Windows default.
     pub mic: String,
+    /// Where to keep the audio of the last spoken line. None keeps nothing.
+    pub save: Option<PathBuf>,
 }
 
 type Key = (PathBuf, PathBuf, Option<(PathBuf, PathBuf)>);
@@ -115,6 +117,20 @@ fn redo(json: &str, preferred: &[String], last: &str) -> Option<String> {
         .cloned()
 }
 
+/// The most likely language of a `verbose_json` reply.
+fn top_language(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let probs = v["language_probabilities"].as_object()?;
+    let p = |code: &str| probs[code].as_f64().unwrap_or(0.0);
+    probs.keys().max_by(|a, b| p(a).total_cmp(&p(b))).cloned()
+}
+
+/// What was heard, and the language it was read in.
+pub struct Heard {
+    pub text: String,
+    pub language: String,
+}
+
 /// The sure part of a `verbose_json` reply. `quiet` marks a clip that is mostly silence.
 pub(crate) fn sure_text(json: &str, quiet: bool) -> Result<String> {
     let v: serde_json::Value = serde_json::from_str(json)?;
@@ -199,14 +215,17 @@ impl WhisperServer {
     }
 
     /// Transcribe a WAV file (see [`crate::wav_from_f32`]). Unsure segments are left out.
-    pub fn transcribe(&self, wav: Vec<u8>, cfg: &WhisperCfg, quiet: bool) -> Result<String> {
+    pub fn transcribe(&self, wav: Vec<u8>, cfg: &WhisperCfg, quiet: bool) -> Result<Heard> {
         let auto = cfg.language.is_empty() || cfg.language == "auto";
         let language = if auto { "auto" } else { &cfg.language };
         let mut reply = self.infer(wav.clone(), language, &cfg.prompt)?;
+        let mut used = language.to_string();
         if auto {
+            used = top_language(&reply).unwrap_or(used);
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(code) = redo(&reply, &cfg.preferred, &last) {
                 reply = self.infer(wav, &code, &cfg.prompt)?;
+                used = code;
             } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&reply)
                 && let Some(probs) = v["language_probabilities"].as_object()
                 && let Some(code) = cfg.preferred.iter().find(|c| {
@@ -219,7 +238,10 @@ impl WhisperServer {
                 last.clone_from(code);
             }
         }
-        sure_text(&reply, quiet)
+        Ok(Heard {
+            text: sure_text(&reply, quiet)?,
+            language: used,
+        })
     }
 
     fn infer(&self, wav: Vec<u8>, language: &str, prompt: &str) -> Result<String> {

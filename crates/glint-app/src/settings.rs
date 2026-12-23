@@ -370,6 +370,9 @@ impl App {
             self.work.keep_autonomous = false;
         }
         self.work.setup_done = true;
+        if !self.work.save_dictation_audio {
+            let _ = std::fs::remove_file(crate::config::last_audio());
+        }
         {
             // the tray may have changed these while the window was open
             let now = lock(&self.shared);
@@ -745,6 +748,8 @@ impl App {
             // a model name of one service means nothing to another
             self.work.model.clear();
             self.work.speed.clear();
+            // a newly picked provider does all of the work
+            self.work.hybrid = "off".into();
             self.models.clear();
             self.key_input.clear();
             self.key_warn = None;
@@ -1061,7 +1066,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
             row(
                 ui,
                 t(lang, "settings.hybrid"),
-                "The local model picks single clicks before the cloud is asked. It failed the escalation test: docs/bench.md.",
+                "Off: a cloud provider does all of the work. On: the model on this PC picks single clicks first. It failed the escalation test: docs/bench.md.",
                 |ui| {
                     toggle(ui, &mut hybrid, t(lang, "settings.hybrid"));
                 },
@@ -1477,6 +1482,16 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                                 );
                             }
                         });
+                },
+            );
+            divider(ui);
+            let label = "Save last dictation audio";
+            row(
+                ui,
+                label,
+                "Keeps one file, last-dictation.wav in %APPDATA%\\Glint, to check accuracy. It stays on this PC.",
+                |ui| {
+                    toggle(ui, &mut self.work.save_dictation_audio, label);
                 },
             );
         });
