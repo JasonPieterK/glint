@@ -109,6 +109,9 @@ Add ''
 Add 'The setup file also contains the Microsoft Visual C++ Redistributable. Microsoft'
 Add 'licenses it under its own terms. The file is not changed.'
 Add ''
+Add 'Parts of Glint are based on earlier code under the MIT text in LICENSE:'
+Add 'Copyright (c) 2026 Saad Kamal and Opensky contributors'
+Add ''
 Add $bar; Add 'PART 1: PROGRAMS, MODELS, FONTS AND ICONS'; Add $bar
 foreach ($x in $parts) {
   Add ''; Add $x[0]; Add "Licence: $($x[1])"; Add "Source: $($x[2])"; Add ''

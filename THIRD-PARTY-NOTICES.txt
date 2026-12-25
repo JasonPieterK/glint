@@ -7,6 +7,9 @@ scripts\make-notices.ps1 writes this file. Do not edit it by hand.
 The setup file also contains the Microsoft Visual C++ Redistributable. Microsoft
 licenses it under its own terms. The file is not changed.
 
+Parts of Glint are based on earlier code under the MIT text in LICENSE:
+Copyright (c) 2026 Saad Kamal and Opensky contributors
+
 ==============================================================================
 PART 1: PROGRAMS, MODELS, FONTS AND ICONS
 ==============================================================================
@@ -1805,7 +1808,7 @@ The licence texts are in the crate section below, under epaint_default_fonts.
 ------------------------------------------------------------------------------
 
 ==============================================================================
-PART 2: RUST CRATES (394)
+PART 2: RUST CRATES (392)
 ==============================================================================
 Name and version | licence | source | authors in the crate manifest
 
@@ -1876,7 +1879,6 @@ cpal 0.18.2 | Apache-2.0 | https://github.com/RustAudio/cpal
 cpufeatures 0.2.17 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | RustCrypto Developers
 cpufeatures 0.3.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | RustCrypto Developers
 crc32fast 1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast | Sam Rijs <srijs@airpost.net>, Alex Crichton <alex@alexcrichton.com>
-crossbeam-channel 0.5.17 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam
 crossbeam-deque 0.8.8 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam
 crossbeam-epoch 0.9.21 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam
 crossbeam-utils 0.8.23 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam
@@ -1917,6 +1919,7 @@ fearless_simd 1.3.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless
 fearless_simd_macros 0.1.0 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd | Sergey "Shnatsel" Davidoff <shnatsel@gmail.com>
 find-msvc-tools 0.1.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 flate2 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs | Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>
+fnv 1.0.7 | Apache-2.0 / MIT | https://github.com/servo/rust-fnv | Alex Crichton <alex@alexcrichton.com>
 foldhash 0.2.0 | Zlib | https://github.com/orlp/foldhash | Orson Peters <orsonpeters@gmail.com>
 font-types 0.12.7 | MIT OR Apache-2.0 | https://github.com/googlefonts/fontations
 form_urlencoded 1.2.3 | MIT OR Apache-2.0 | https://github.com/servo/rust-url | The rust-url developers
@@ -1940,6 +1943,7 @@ glutin_egl_sys 0.7.1 | Apache-2.0 | https://github.com/rust-windowing/glutin | K
 glutin_wgl_sys 0.6.1 | Apache-2.0 | https://github.com/rust-windowing/glutin | Kirill Chibisov <contact@kchibisov.com>
 glutin-winit 0.5.0 | MIT | https://github.com/rust-windowing/glutin | Kirill Chibisov <contact@kchibisov.com>
 guillotiere 0.7.0 | MIT/Apache-2.0 | https://github.com/nical/guillotiere | Nicolas Silva <nical@fastmail.com>
+h2 0.4.21 | MIT | https://github.com/hyperium/h2 | Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
 half 2.7.1 | MIT OR Apache-2.0 | https://github.com/VoidStarKat/half-rs | Kathryn Long <squeeself@gmail.com>
 harfrust 0.15.0 | MIT | https://github.com/harfbuzz/harfrust
 hashbrown 0.17.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown
@@ -1972,7 +1976,6 @@ itertools 0.14.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertoo
 itertools 0.15.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools | bluss
 itoa 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa | David Tolnay <dtolnay@gmail.com>
 jobserver 0.1.36 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs | Alex Crichton <alex@alexcrichton.com>
-keyboard-types 0.8.3 | MIT OR Apache-2.0 | https://github.com/rust-windowing/keyboard-types | Pyfisch <pyfisch@posteo.org>
 keyring 4.2.0 | MIT OR Apache-2.0 | https://github.com/open-source-cooperative/keyring-rs | Daniel Brotsky <dev@brotsky.com>
 keyring-core 1.1.0 | MIT OR Apache-2.0 | https://github.com/open-source-cooperative/keyring-core.git | Daniel Brotsky <dev@brotsky.com>
 khronos_api 3.1.0 | Apache-2.0 | https://github.com/brendanzab/gl-rs/ | Brendan Zabarauskas <bjzaba@yahoo.com.au>, Corey Richardson, Arseny Kapoulkine, Pierre Krieger <pierre.krieger1708@gmail.com>
@@ -1998,7 +2001,6 @@ miniz_oxide 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_
 miniz_oxide 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide | Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com
 mio 1.2.6 | MIT | https://github.com/tokio-rs/mio | Carl Lerche <me@carllerche.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>, Tokio Contributors <team@tokio.rs>
 moxcms 0.8.2 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git | Radzivon Bartoshyk
-muda 0.22.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/muda
 multiversion 0.8.1 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion | Caleb Zulawski <caleb.zulawski@gmail.com>
 multiversion_no_op 1.0.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/multiversion_no_op | Henri Sivonen <hsivonen@hsivonen.fi>
 multiversion-macros 0.8.1 | MIT OR Apache-2.0 | https://github.com/calebzulawski/multiversion | Caleb Zulawski <caleb.zulawski@gmail.com>
@@ -2111,7 +2113,6 @@ tower-service 0.3.3 | MIT | https://github.com/tower-rs/tower | Tower Maintainer
 tracing 0.1.45 | MIT | https://github.com/tokio-rs/tracing | Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
 tracing-attributes 0.1.32 | MIT | https://github.com/tokio-rs/tracing | Tokio Contributors <team@tokio.rs>, Eliza Weisman <eliza@buoyant.io>, David Barsky <dbarsky@amazon.com>
 tracing-core 0.1.37 | MIT | https://github.com/tokio-rs/tracing | Tokio Contributors <team@tokio.rs>
-tray-icon 0.28.0 | MIT OR Apache-2.0 | https://github.com/tauri-apps/tray-icon
 try-lock 0.2.5 | MIT | https://github.com/seanmonstar/try-lock | Sean McArthur <sean@seanmonstar.com>
 ttf-parser 0.25.1 | MIT OR Apache-2.0 | https://github.com/harfbuzz/ttf-parser | Caleb Maclennan <caleb@alerque.com>, Laurenz Stampfl <laurenz.stampfl@gmail.com>, Yevhenii Reizner <razrfalcon@gmail.com>, خالد حسني (Khaled Hosny) <khaled@aliftype.com>
 tungstenite 0.30.0 | MIT OR Apache-2.0 | https://github.com/snapview/tungstenite-rs | Alexey Galakhov, Daniel Abramov
@@ -4196,7 +4197,7 @@ SOFTWARE.
 
 ------------------------------------------------------------------------------
 
-Used by: crossbeam-channel 0.5.17, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23
+Used by: crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23
 
 The MIT License (MIT)
 
@@ -5579,6 +5580,36 @@ DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 
+Used by: fnv 1.0.7
+
+Copyright (c) 2017 Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
 Used by: foldhash 0.2.0
 
 Copyright (c) 2024 Orson Peters
@@ -6119,6 +6150,36 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 
+Used by: h2 0.4.21
+
+Copyright (c) 2017 h2 authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+
 Used by: harfrust 0.15.0
 
 The MIT License (MIT)
@@ -6549,30 +6610,6 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-------------------------------------------------------------------------------
-
-Used by: keyboard-types 0.8.3
-
-Copyright (c) 2017 Pyfisch
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 
@@ -7452,32 +7489,6 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-------------------------------------------------------------------------------
-
-Used by: muda 0.22.3, tray-icon 0.28.0
-
-MIT License
-
-Copyright (c) 2022-2022 Tauri Programme within The Commons Conservancy
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ------------------------------------------------------------------------------
 
