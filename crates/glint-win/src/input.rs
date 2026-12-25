@@ -120,7 +120,7 @@ pub fn click(button: Button, double: bool) -> Result<()> {
 /// Where the pointer goes so that the wheel reaches this window. None when minimized or empty.
 pub fn scroll_anchor(r: Rect) -> Option<(i32, i32)> {
     (r.right > r.left && r.bottom > r.top && r.left > -32000)
-        .then(|| ((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+        .then_some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
 }
 
 /// Wheel deltas for `notches`. A window reads each delta as 16 bits, so a long scroll is split.
