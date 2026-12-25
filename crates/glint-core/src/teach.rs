@@ -1,8 +1,9 @@
 //! "Watch me, then repeat": turns the user's clicks and keys into steps and replays them
 //! without a model. A step names its program and element, never a screen position.
-use crate::desktop::{Button, Control, Desktop, NOT_CLICKED};
+use crate::commands::{self, Command};
+use crate::desktop::{Button, Control, Desktop, Found, NOT_CLICKED, WindowInfo};
 use crate::i18n::t;
-use crate::safety::{Risk, UiHooks, classify_key, classify_name};
+use crate::safety::{Risk, UiHooks, classify_in};
 use glint_win::observe::{Element, Event};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -278,20 +279,56 @@ impl Recorder {
     }
 }
 
-/// What a replayed step can cost. Anything but `Other` asks first, also in autonomous mode.
+/// What a replayed step can cost, as taught. Anything but `Other` asks first, also in autonomous
+/// mode.
 pub fn risk(step: &Step) -> Risk {
+    let on = step.on();
+    let found = Found {
+        name: on.name.clone(),
+        role: on.role.clone(),
+    };
+    let front = WindowInfo {
+        app: on.app.clone(),
+        ..Default::default()
+    };
+    risk_in(step, Some(&found), &front)
+}
+
+fn risk_in(step: &Step, found: Option<&Found>, front: &WindowInfo) -> Risk {
     match step {
-        Step::Click { on, .. } => classify_name(&on.name),
-        Step::Key { on, chord } => {
-            let by_key = classify_key(chord, &on.app);
-            // Enter or Space on a focused "Send" button presses it
-            if by_key == Risk::Other && (chord == "enter" || chord == "space") {
-                classify_name(&on.name)
-            } else {
-                by_key
-            }
+        Step::Click { on, .. } => {
+            let click = Command::Click(commands::Target::Name(on.name.clone()));
+            classify_in(&click, Some(&on.name), None, front)
         }
-        Step::Type { .. } | Step::Manual { .. } => Risk::Other,
+        Step::Key { chord, .. } => classify_in(&Command::Press(chord.clone()), None, found, front),
+        Step::Type { text, .. } => classify_in(&Command::Type(text.clone()), None, found, front),
+        Step::Manual { .. } => Risk::Other,
+    }
+}
+
+async fn allowed(risk: Risk, step: &Step, hooks: &dyn UiHooks, lang: &str) -> Result<(), String> {
+    let q = format!("{} {}", t(lang, risk.key()), step.describe());
+    match risk == Risk::Other || hooks.approve(&q, risk).await {
+        true => Ok(()),
+        false => Err(t(lang, "error.declined").into()),
+    }
+}
+
+/// Ask again when the screen now makes the step cost more than it did as taught: the page is a
+/// payment page, or another element has the keyboard.
+async fn recheck(
+    step: &Step,
+    d: &dyn Desktop,
+    hooks: &dyn UiHooks,
+    lang: &str,
+) -> Result<(), String> {
+    let found = matches!(step, Step::Key { .. })
+        .then(|| d.focused())
+        .flatten();
+    let now = risk_in(step, found.as_ref(), &d.foreground().unwrap_or_default());
+    match now < risk(step) {
+        true => allowed(now, step, hooks, lang).await,
+        false => Ok(()),
     }
 }
 
@@ -393,22 +430,13 @@ pub async fn replay(
     let mut at: Option<&Target> = None;
     for (i, step) in steps.iter().enumerate() {
         let fail = |e: String| format!("Step {} of {}: {e} I stopped.", i + 1, steps.len());
-        let risk = risk(step);
-        if risk != Risk::Other
-            && !hooks
-                .approve(
-                    &format!("{} {}", t(lang, risk.key()), step.describe()),
-                    risk,
-                )
-                .await
-        {
-            return Err(t(lang, "error.declined").into());
-        }
+        allowed(risk(step), step, hooks, lang).await?;
         let on = step.on();
         match step {
             Step::Click { right, double, .. } => {
                 let skip = if Some(i) == item_step { item } else { 0 };
                 let c = look(on, true, skip, d, hooks, tries).await.map_err(fail)?;
+                recheck(step, d, hooks, lang).await?;
                 if let Some(c) = c {
                     press(&c, *right, *double, d).map_err(fail)?;
                 }
@@ -426,6 +454,7 @@ pub async fn replay(
                 // Win and Alt chords change the window, so the one in front does not matter
                 if !chord.starts_with("win+") && !chord.starts_with("alt+tab") {
                     look(on, false, 0, d, hooks, tries).await.map_err(fail)?;
+                    recheck(step, d, hooks, lang).await?;
                 }
                 d.press_key(chord).map_err(fail)?;
             }

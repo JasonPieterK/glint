@@ -101,6 +101,12 @@ pub fn foreground() -> Option<WindowInfo> {
     }
 }
 
+/// True when Windows says the program does not answer.
+pub fn is_hung(h: isize) -> bool {
+    // SAFETY: read-only query that accepts any handle.
+    unsafe { IsHungAppWindow(hwnd(h)).as_bool() }
+}
+
 /// A window that can show pixels, titled or not.
 pub struct VisibleWindow {
     pub hwnd: isize,

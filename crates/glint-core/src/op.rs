@@ -17,7 +17,7 @@ use crate::agent::{Agent, MOVED, Outcome, Status, Tokens, left_app, lock_front, 
 use crate::commands::{Command, Message, SCROLL_END, Target, parse_message};
 use crate::desktop::{Button, Control, Desktop, Dir, Rect};
 use crate::router::{self, Screen};
-use crate::safety::{Risk, StopFlag, UiHooks, classify_name};
+use crate::safety::{Risk, StopFlag, UiHooks, classify_in};
 use crate::small::{self, words};
 use glint_ai::Provider;
 use std::path::{Path, PathBuf};
@@ -565,7 +565,9 @@ impl Agent {
         if on && picks {
             return Some(Ok("it was already selected".into()));
         }
-        if classify_name(&now.name) != Risk::Other {
+        let click = Command::Click(Target::Name(now.name.clone()));
+        let front = d.foreground().unwrap_or_default();
+        if classify_in(&click, Some(&now.name), None, &front) != Risk::Other {
             return Some(Err(format!(
                 "I clicked {} and saw no change. I did not click again, because it may pay, send or delete.",
                 now.name

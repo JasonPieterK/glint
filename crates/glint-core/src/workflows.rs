@@ -1,13 +1,28 @@
 //! Saved workflows: the steps of a finished run, stored as JSON and replayed without the AI.
-use crate::agent::{Outcome, Status, run_local, target_name};
-use crate::commands::parse_step;
+use crate::agent::{Outcome, Status, judge, run_local, step_text};
+use crate::commands::{Command, parse_step};
 use crate::desktop::Desktop;
 use crate::i18n::t;
-use crate::safety::{UiHooks, classify, confirm_destructive};
+use crate::safety::{Risk, UiHooks, confirm_destructive, secret_names};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const MAX_STEPS: usize = 40;
+
+/// Starts the line of an action that has no line `parse_step` can read.
+const NOT_SAVED: &str = "not saved: ";
+
+/// The line of a step that ran. None for a step that changed nothing and cannot be replayed.
+pub(crate) fn saved_line(cmd: &Command) -> Option<String> {
+    cmd.to_line().or_else(|| {
+        let what = match cmd {
+            Command::Window(w) => w.question(),
+            Command::PowerShell(line, _) => format!("powershell {line}"),
+            _ => return None,
+        };
+        Some(format!("{NOT_SAVED}{what}"))
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workflow {
@@ -126,7 +141,7 @@ impl Store {
 }
 
 /// Replay every step. Stops at the first failed step or on a stop request.
-/// Replay asks only before a delete or close step, so the app must ask once before it calls this.
+/// Every risky step asks, in every mode. The user can turn off the question for delete and close.
 pub async fn replay(
     w: &Workflow,
     d: &dyn Desktop,
@@ -143,20 +158,29 @@ pub async fn replay(
         if stop.is_set() {
             return Err("Stopped.".into());
         }
+        if let Some(what) = line.strip_prefix(NOT_SAVED) {
+            let q = format!(
+                "Step {} was not saved: {what}. Do it yourself, then allow.",
+                i + 1
+            );
+            if !hooks.approve(&q, Risk::Other).await {
+                return Err(t(lang, "error.declined").into());
+            }
+            continue;
+        }
         let cmd = parse_step(line)
             .ok_or_else(|| format!("Step {} is not a known command: {line}", i + 1))?;
         if cmd.is_input() {
             let controls = d.controls().unwrap_or_default();
-            let name = cmd
-                .target()
-                .and_then(|t| target_name(t, d, &controls, display));
-            let app = d.foreground().map(|w| w.app).unwrap_or_default();
-            let risk = classify(&cmd, name.as_deref(), &app);
-            if (cmd.always_asks() || confirm_destructive(risk, skip_delete_confirm))
-                && !hooks
-                    .approve(&format!("{} {line}", t(lang, risk.key())), risk)
-                    .await
-            {
+            let front = d.foreground().unwrap_or_default();
+            let (risk, reached) = judge(&cmd, d, &controls, display, &front);
+            let secret = matches!(&cmd, Command::Type(t) if !secret_names(t).is_empty());
+            let asks = match risk {
+                Risk::Delete | Risk::Close => confirm_destructive(risk, skip_delete_confirm),
+                _ => risk != Risk::Other,
+            };
+            let q = format!("{} {}", t(lang, risk.key()), step_text(&cmd, &reached));
+            if (cmd.always_asks() || secret || asks) && !hooks.approve(&q, risk).await {
                 return Err(t(lang, "error.declined").into());
             }
         }
@@ -257,6 +281,60 @@ mod tests {
             taught: vec![],
         };
         assert!(replay(&bad, &d, 0, &h, false, "en").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn replay_asks_before_pay_send_and_secret() {
+        let found = |role: &str, name: &str| {
+            Some(crate::desktop::Found {
+                role: role.into(),
+                name: name.into(),
+            })
+        };
+        for (app, on, line, asked) in [
+            ("chrome.exe", found("Button", "Pay now"), "press enter", 1),
+            (
+                "chrome.exe",
+                found("Button", "Bayar"),
+                "click at 500,500",
+                1,
+            ),
+            ("chrome.exe", None, "double_click at 500,500", 1),
+            ("slack.exe", found("Edit", "Message"), "type hi\n", 1),
+            (
+                "notepad.exe",
+                found("Document", ""),
+                "type {{secret:PW}}",
+                1,
+            ),
+            ("notepad.exe", None, "not saved: window command", 1),
+            ("notepad.exe", found("Document", ""), "type one\ntwo", 0),
+            ("chrome.exe", found("Edit", "Search"), "press enter", 0),
+        ] {
+            let d = MockDesktop {
+                app: app.into(),
+                on,
+                ..Default::default()
+            };
+            let w = Workflow {
+                name: "x".into(),
+                steps: vec![line.into()],
+                taught: vec![],
+            };
+            // skip_delete_confirm is on: it never covers these
+            let h = Answer(false, Default::default(), Default::default());
+            let r = replay(&w, &d, 0, &h, true, "en").await;
+            assert_eq!(*h.2.lock().unwrap(), asked, "{line:?}");
+            assert_eq!((r.is_ok(), d.calls().len()), (asked == 0, 1 - asked));
+        }
+    }
+
+    #[test]
+    fn a_step_without_a_line_is_not_dropped() {
+        let ps = Command::PowerShell("Get-Date".into(), String::new());
+        let line = saved_line(&ps).unwrap();
+        assert_eq!(line, "not saved: powershell Get-Date");
+        assert_eq!(saved_line(&Command::Screenshot), None);
     }
 
     struct Answer(bool, StopFlag, std::sync::Mutex<usize>);

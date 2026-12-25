@@ -814,7 +814,7 @@ pub struct Env<'a> {
     pub extra: &'a Map<String, Value>,
 }
 
-const BROWSER_APPS: [&str; 8] = [
+pub(crate) const BROWSER_APPS: [&str; 8] = [
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",

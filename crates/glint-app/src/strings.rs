@@ -24,13 +24,13 @@ const EN: Table = &[
     ("needs_ok", "Needs approval"),
     (
         "auto_q",
-        "Turn on Autonomous mode? Glint will act without asking, including payments, sends and deletes. Stop and pressing Esc twice still work.",
+        "Turn on Autonomous mode? Glint will act without asking, including sends. It still asks before a payment, a saved secret, a PowerShell line, a web address you did not name, and a delete or close unless you turned that off. Stop and pressing Esc twice still work.",
     ),
     ("secret_q", "Type saved secret {names} into {app}?"),
     ("saved_wf", "Saved. Say: run workflow {name}"),
     (
         "wf_q",
-        "Run workflow {name}? It has {n} steps and runs without more questions.",
+        "Run workflow {name}? It has {n} steps. It still asks before steps that can pay, send or delete.",
     ),
     ("wf_none", "Nothing to save yet. Finish a task first."),
     ("wf_missing", "No workflow named {name}."),
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(s("en", "pill.stop"), "Stop");
         assert_eq!(
             sf("en", "wf_q", &[("name", "a"), ("n", "3")]),
-            "Run workflow a? It has 3 steps and runs without more questions."
+            "Run workflow a? It has 3 steps. It still asks before steps that can pay, send or delete."
         );
     }
 }

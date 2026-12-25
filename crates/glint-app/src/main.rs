@@ -111,6 +111,11 @@ fn main() -> eframe::Result {
 /// Tried in order when the dictation hotkey belongs to another program.
 const DICTATE_FALLBACKS: [&str; 3] = ["ctrl+alt+d", "ctrl+alt+m", "ctrl+alt+shift+space"];
 
+/// A click this soon was meant for what the pill showed before.
+fn too_soon(asked: Instant) -> bool {
+    asked.elapsed() < std::time::Duration::from_millis(400)
+}
+
 /// The view after the bar hotkey, and true when the pill must hide.
 fn toggled(view: View) -> (View, bool) {
     match view {
@@ -270,7 +275,8 @@ enum View {
         need_settings: bool,
         can_save: bool,
     },
-    Approval(String, Option<oneshot::Sender<bool>>),
+    /// The time is when the question came up.
+    Approval(String, Option<oneshot::Sender<bool>>, Instant),
     Ask(String, Option<oneshot::Sender<String>>),
     Voice(String),
     /// A hotkey belongs to another program. `fallback` works for dictation meanwhile.
@@ -689,7 +695,7 @@ impl Pill {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         });
-        self.view = View::Approval(question, Some(tx));
+        self.view = View::Approval(question, Some(tx), Instant::now());
         show_pill(false);
     }
 
@@ -807,9 +813,7 @@ impl Pill {
             glint_win::shell::set_foreground(target);
         }
         let cfg = lock(&self.cfg).clone();
-        let mut hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
-        // the user's choice: with Autonomous on, live voice never asks
-        hooks.yes = cfg.autonomous && self.listen.is_some();
+        let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
         self.view = View::Busy(s(&cfg.language, "pill.thinking"));
         self.job = Some(hooks.clone());
         self.started = Instant::now();
@@ -895,7 +899,7 @@ impl Pill {
                     ctx.request_repaint();
                 }
             });
-            self.view = View::Approval(s(&lang, "auto_q"), Some(tx));
+            self.view = View::Approval(s(&lang, "auto_q"), Some(tx), Instant::now());
             show_pill(false);
         }
     }
@@ -995,7 +999,7 @@ impl Pill {
                 }
             }
             UiEv::Approve(q, tx) => {
-                self.view = View::Approval(q, Some(tx));
+                self.view = View::Approval(q, Some(tx), Instant::now());
                 show_pill(false);
             }
             UiEv::Ask(q, tx) => {
@@ -1062,8 +1066,9 @@ impl Pill {
                 }
             }
             Act::Stop => self.stop(),
+            Act::Allow if matches!(self.view, View::Approval(.., asked) if too_soon(asked)) => {}
             Act::Allow | Act::Deny => {
-                if let View::Approval(_, tx) = &mut self.view
+                if let View::Approval(_, tx, _) = &mut self.view
                     && let Some(tx) = tx.take()
                 {
                     // the click gave Glint the focus: hand it back before the action runs
@@ -1158,14 +1163,16 @@ impl Pill {
     /// Header label, body text, text box and buttons of the current view.
     fn content(&self, lang: &str) -> Content {
         let mut c = Content::default();
+        // a question that waits for an answer is never covered
+        let waiting = matches!(self.view, View::Approval(..) | View::Ask(..));
         // the indicator stays for as long as anything is recorded
-        if let Some(n) = self.watch.watching() {
+        if let Some(n) = self.watch.watching().filter(|_| !waiting) {
             c.label = "Watching you".into();
             c.body = Some(format!("{n} steps. Say \"stop watching\" when done."));
             c.buttons.push(("Stop watching".into(), Act::StopWatching));
             return c;
         }
-        if let Some(d) = &self.dict {
+        if let Some(d) = self.dict.as_ref().filter(|_| !waiting) {
             let text = d.text();
             c.label = if d.starting() {
                 "Starting dictation"
@@ -1244,11 +1251,11 @@ impl Pill {
                 }
                 c.buttons.push((s(lang, "dismiss"), Act::Dismiss));
             }
-            View::Approval(q, _) => {
+            View::Approval(q, ..) => {
                 c.label = s(lang, "needs_ok");
                 c.body = Some(q.clone());
-                c.buttons.push((s(lang, "approve.allow"), Act::Allow));
                 c.buttons.push((s(lang, "approve.deny"), Act::Deny));
+                c.buttons.push((s(lang, "approve.allow"), Act::Allow));
                 c.buttons.push((s(lang, "pill.stop"), Act::Stop));
             }
             // filled below, together with its keycaps
@@ -1272,7 +1279,7 @@ impl Pill {
             c.buttons.push((s(lang, "dismiss"), Act::Dismiss));
         }
         if let Some(l) = &self.listen
-            && !matches!(self.view, View::Approval(..) | View::Ask(..))
+            && !waiting
         {
             let muted = l.ears.muted();
             c.label = match (l.ready, muted) {
@@ -1300,11 +1307,7 @@ impl Pill {
             c.buttons.push(("End live".into(), Act::EndLive));
         }
         // a note takes over the header only, so it never hides buttons; a question keeps its title
-        if let Some((n, _)) = self
-            .note
-            .as_ref()
-            .filter(|_| !matches!(self.view, View::Approval(..) | View::Ask(..)))
-        {
+        if let Some((n, _)) = self.note.as_ref().filter(|_| !waiting) {
             c.label = n.clone();
         }
         c
@@ -1792,8 +1795,9 @@ impl eframe::App for Pill {
             } else {
                 Kind::Secondary
             };
-            if theme::button_at(ui, br, ui.scope_id().with(("btn", i)), icon, name, kind).clicked()
-            {
+            // by action: a press that began on Stop must not end as a click on Allow
+            let id = ui.scope_id().with(("btn", *a as u8));
+            if theme::button_at(ui, br, id, icon, name, kind).clicked() {
                 act = Some(*a);
             }
         }
@@ -1910,9 +1914,20 @@ mod tests {
         assert!(matches!(closed(View::Input), View::Idle));
         // closing never answers or drops a question
         let (tx, mut rx) = oneshot::channel();
-        let (view, _) = toggled(closed(View::Approval("delete?".into(), Some(tx))));
+        let (view, _) = toggled(closed(View::Approval(
+            "delete?".into(),
+            Some(tx),
+            Instant::now(),
+        )));
         assert!(matches!(view, View::Approval(..)));
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        // a click meant for the view before does not allow anything
+        let now = Instant::now();
+        assert!(too_soon(now));
+        assert!(
+            !now.checked_sub(std::time::Duration::from_millis(401))
+                .is_some_and(too_soon)
+        );
         // Stop replaces the view, and the dropped sender reads as no
         drop(view);
         assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));

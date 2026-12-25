@@ -5,7 +5,8 @@ use crate::desktop::{Badge, Button, Control, Desktop, NOT_CLICKED, Rect, WindowI
 use crate::i18n::t;
 use crate::router;
 use crate::safety::{
-    Risk, StopFlag, UiHooks, classify, classify_in, confirm_destructive, needs_approval,
+    Risk, SCREEN_IS_DATA, StopFlag, UiHooks, classify, classify_in, confirm_destructive,
+    is_browser, is_foreign_url, needs_approval,
 };
 use crate::small;
 use crate::tools;
@@ -231,6 +232,58 @@ pub fn target_name(
             Target::Name(n) => Some(n.clone()),
             _ => None,
         },
+    }
+}
+
+const FOCUS_SETTLES: Duration = Duration::from_millis(150);
+
+/// Risk of a command on the screen as it is now, and the name of what it reaches.
+pub fn judge(
+    cmd: &Command,
+    d: &dyn Desktop,
+    controls: &[Control],
+    display: usize,
+    front: &WindowInfo,
+) -> (Risk, String) {
+    let listed = cmd
+        .target()
+        .and_then(|t| target_name(t, d, controls, display));
+    let on = match cmd {
+        Command::Press(_) => d.focused(),
+        Command::Type(t) if is_browser(&front.app) || t.contains(['\n', '\r']) => d.focused(),
+        _ => match cmd.target() {
+            Some(t @ Target::Pos(..)) => resolve(t, d, controls, display)
+                .ok()
+                .and_then(|h| d.element_at(h.x, h.y)),
+            _ => None,
+        },
+    };
+    let mut on = on;
+    let mut risk = classify_in(cmd, listed.as_deref(), on.as_ref(), front);
+    // a browser moves the focus a moment after the click into a field
+    if risk != Risk::Other && is_browser(&front.app) && matches!(cmd, Command::Type(_)) {
+        std::thread::sleep(FOCUS_SETTLES);
+        on = d.focused();
+        risk = classify_in(cmd, listed.as_deref(), on.as_ref(), front);
+    }
+    let name = on.map(|f| f.name).filter(|n| !n.trim().is_empty());
+    (risk, name.or(listed).unwrap_or_default())
+}
+
+/// The step in an approval question. `reached` is added when the line does not name it.
+pub fn step_text(cmd: &Command, reached: &str) -> String {
+    let line = cmd.to_line().unwrap_or_default();
+    let name: String = reached
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    match name.trim() {
+        "" => line,
+        n if line.contains(n) => line,
+        n => format!("{line} ({n})"),
     }
 }
 
@@ -657,7 +710,7 @@ impl Agent {
         steps: &mut Vec<String>,
         // A local model never deletes or discards without a yes, autonomous or not.
         local: bool,
-        // The local multi-step loop: every click and key needs a yes.
+        // The local multi-step loop, or an address the user did not name: needs a yes.
         ask_all: bool,
     ) -> Option<Result<Observed, String>> {
         let display = self.cfg.display;
@@ -667,17 +720,19 @@ impl Agent {
             if !self.wait_for_typing(d, hooks).await {
                 return None;
             }
-            let name = cmd
-                .target()
-                .and_then(|t| target_name(t, d, controls, display));
             let front = d.foreground().unwrap_or_default();
-            let risk = classify_in(&cmd, name.as_deref(), &front);
+            let (risk, reached) = judge(&cmd, d, controls, display, &front);
+            let level = match self.cfg.autonomous {
+                true => AskBefore::Nothing,
+                false => self.cfg.ask_before,
+            };
             let app = front.app;
             let secrets = match &cmd {
                 Command::Type(t) => crate::safety::secret_names(t),
                 _ => Vec::new(),
             };
-            if !self.cfg.autonomous && !secrets.is_empty() {
+            // in every mode: a page can ask the model to type a secret into it
+            if !secrets.is_empty() {
                 let q = self
                     .cfg
                     .secret_question
@@ -704,14 +759,14 @@ impl Agent {
                 || matches!(&cmd, Command::Open(n) if crate::safety::is_program_file(n))
                 || (local && risk == Risk::Delete)
                 || confirm_destructive(risk, self.cfg.skip_delete_confirm)
-                || (!self.cfg.autonomous && needs_approval(self.cfg.ask_before, risk))
+                || needs_approval(level, risk)
             {
                 let what = match &cmd {
                     Command::Window(w) => match w.question_for(d) {
                         Ok(q) => q,
                         Err(e) => return Some(Err(e)),
                     },
-                    _ => cmd.to_line().unwrap_or_default(),
+                    _ => step_text(&cmd, &reached),
                 };
                 let q = format!("{} {}", t(&self.cfg.language, risk.key()), what);
                 if !hooks.approve(q.trim(), risk).await {
@@ -727,10 +782,8 @@ impl Agent {
             return Some(Err(MOVED.to_string()));
         }
         let result = exec(&cmd, d, controls, display).await;
-        if result.is_ok()
-            && let Some(line) = cmd.to_line()
-        {
-            steps.push(line);
+        if result.is_ok() {
+            steps.extend(crate::workflows::saved_line(&cmd));
         }
         Some(result)
     }
@@ -772,6 +825,8 @@ impl Agent {
             &mut handoff,
         );
         let cheap = cheap.await;
+        // the note can hold names from the screen, so it is not the user's word
+        let said = format!("{goal}\n{}", self.cfg.instructions);
         let goal = &match handoff.note.as_str() {
             "" => goal.to_string(),
             note => format!("{goal}\n{note}"),
@@ -789,6 +844,7 @@ impl Agent {
             None => {
                 self.turns(
                     goal,
+                    said,
                     provider,
                     desktop,
                     hooks,
@@ -1014,6 +1070,8 @@ impl Agent {
     async fn turns(
         &self,
         goal: &str,
+        // the user's own words, for the check of an address
+        mut said: String,
         provider: &dyn Provider,
         desktop: &dyn Desktop,
         hooks: &dyn UiHooks,
@@ -1023,7 +1081,7 @@ impl Agent {
     ) -> Outcome {
         let mut steps: Vec<String> = Vec::new();
         // The system prompt and the tools never change during a run, so providers can cache them.
-        let mut system = SYSTEM.to_string();
+        let mut system = format!("{SYSTEM} {SCREEN_IS_DATA}");
         if !self.cfg.secret_names.is_empty() {
             system.push_str(&format!(
                 " Saved secrets: {}.",
@@ -1164,7 +1222,10 @@ impl Agent {
                                     .unwrap_or("")
                                     .to_string();
                                 match hooks.ask(&q).await {
-                                    Some(a) => format!("The user answered: {a}"),
+                                    Some(a) => {
+                                        said.push_str(&format!("\n{a}"));
+                                        format!("The user answered: {a}")
+                                    }
                                     None if hooks.stop().is_set() => {
                                         return self.out(Status::Stopped, "pill.stopped", steps);
                                     }
@@ -1265,9 +1326,19 @@ impl Agent {
                                         steps.extend(done_cmd.to_line());
                                         Some(obs("Waited."))
                                     } else {
+                                        let foreign = matches!(
+                                            &cmd,
+                                            Command::OpenUrl(u) | Command::OpenIn(_, u)
+                                                if is_foreign_url(u, &said)
+                                        );
                                         self.act(
-                                            cmd, desktop, hooks, now, &mut steps, is_local,
+                                            cmd,
+                                            desktop,
+                                            hooks,
+                                            now,
+                                            &mut steps,
                                             is_local,
+                                            is_local || foreign,
                                         )
                                         .await
                                     };
@@ -1465,6 +1536,7 @@ pub(crate) fn count(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::Found;
     use crate::desktop::mock::MockDesktop;
     use crate::safety::StopFlag;
     use futures_util::stream::{self, BoxStream};
@@ -1990,6 +2062,155 @@ mod tests {
             .run("show week number", &turn(), &d, &yes)
             .await;
         assert!(d.calls().is_empty());
+    }
+
+    /// What the user was asked when a cloud model makes one call in autonomous mode.
+    async fn asked_in_auto(
+        goal: &str,
+        d: &MockDesktop,
+        tool: &str,
+        a: serde_json::Value,
+    ) -> Vec<Risk> {
+        let cfg = AgentConfig {
+            autonomous: true,
+            ..Default::default()
+        };
+        let h = hooks(false);
+        let model = script(vec![vec![call("1", tool, a), ChatEvent::Done]]);
+        Agent::new(cfg).run(goal, &model, d, &h).await;
+        h.asked.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn payment_and_secrets_ask_in_autonomous_mode() {
+        let shop = |role: &str, name: &str| MockDesktop {
+            app: "chrome.exe".into(),
+            on: Some(Found {
+                role: role.into(),
+                name: name.into(),
+            }),
+            controls: vec![control("c1", "Bayar Sekarang"), control("c2", "Next")],
+            ..Default::default()
+        };
+        let pay = shop("Button", "Pay now");
+        let key = |k: &str| json!({ "keys": k });
+        let goal = "finish it";
+        assert_eq!(
+            asked_in_auto(goal, &pay, "press_key", key("enter")).await,
+            [Risk::Pay]
+        );
+        let at = json!({ "x": 900, "y": 900 });
+        assert_eq!(asked_in_auto(goal, &pay, "click", at).await, [Risk::Pay]);
+        let listed = json!({ "number": 1 });
+        assert_eq!(
+            asked_in_auto(goal, &pay, "click", listed).await,
+            [Risk::Pay]
+        );
+        let secret = json!({ "text": "{{secret:PW}}" });
+        assert_eq!(
+            asked_in_auto(goal, &shop("Edit", "Email"), "type_text", secret).await,
+            [Risk::Other]
+        );
+        assert!(pay.calls().is_empty());
+        // the mode still does the rest alone
+        let field = shop("Edit", "Search");
+        for (tool, args) in [
+            ("press_key", key("enter")),
+            ("click", json!({ "number": 2 })),
+            ("type_text", json!({ "text": "cats" })),
+        ] {
+            assert!(
+                asked_in_auto(goal, &field, tool, args).await.is_empty(),
+                "{tool}"
+            );
+        }
+        assert_eq!(field.calls().len(), 3);
+    }
+
+    #[test]
+    fn a_key_is_judged_by_the_live_focus() {
+        for (app, title, cmd, role, name, risk) in [
+            (
+                "chrome.exe",
+                "Gmail",
+                Command::Type("#".into()),
+                "Other",
+                "Invoice",
+                Risk::Unknown,
+            ),
+            (
+                "chrome.exe",
+                "Gmail",
+                Command::Type("#".into()),
+                "Edit",
+                "Body",
+                Risk::Other,
+            ),
+            (
+                "outlook.exe",
+                "",
+                Command::Press("delete".into()),
+                "Other",
+                "Invoice",
+                Risk::Delete,
+            ),
+            (
+                "chrome.exe",
+                "Checkout",
+                Command::Press("enter".into()),
+                "Button",
+                "Continue",
+                Risk::Pay,
+            ),
+        ] {
+            let d = MockDesktop {
+                app: app.into(),
+                title: title.into(),
+                on: Some(Found {
+                    role: role.into(),
+                    name: name.into(),
+                }),
+                ..Default::default()
+            };
+            let front = d.foreground().unwrap();
+            let got = judge(&cmd, &d, &[], 0, &front);
+            assert_eq!(got, (risk, name.to_string()), "{cmd:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_the_user_did_not_name_asks() {
+        for (goal, url, asks) in [
+            (
+                "read the news on example.com for me",
+                "https://example.com/news",
+                false,
+            ),
+            (
+                "read the news on example.com for me",
+                "https://evil.net/?d=1",
+                true,
+            ),
+            (
+                "summarize what cats eat",
+                "https://www.google.com/search?q=cats",
+                false,
+            ),
+        ] {
+            let d = MockDesktop::default();
+            let asked = asked_in_auto(goal, &d, "open_url", json!({ "url": url })).await;
+            assert_eq!(asked.len(), usize::from(asks), "{url}");
+            assert_eq!(d.calls().is_empty(), asks, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_question_names_what_a_blind_step_reaches() {
+        let click = Command::Click(Target::Pos(5, 6));
+        assert_eq!(step_text(&click, "Pay now\nRow"), "click at 5,6 (Pay now)");
+        assert_eq!(step_text(&click, ""), "click at 5,6");
+        let named = Command::Click(Target::Name("Pay now".into()));
+        assert_eq!(step_text(&named, "Pay now"), "click Pay now");
     }
 
     #[tokio::test]

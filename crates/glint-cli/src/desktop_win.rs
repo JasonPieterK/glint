@@ -1,6 +1,6 @@
 //! Minimal `Desktop` for the CLI on glint-win. glint-app had no shared one when this was written.
 //! No overlay here: badges and pointer labels do nothing. With `dry` set, input is logged and skipped.
-use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Rect, WindowInfo};
+use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Found, Rect, WindowInfo};
 use glint_win::{apps, capture, input, uia::Uia};
 use std::cell::RefCell;
 
@@ -86,6 +86,10 @@ impl Desktop for WinDesktop {
     }
     fn controls(&self) -> DResult<Vec<Control>> {
         let hwnd = apps::foreground().ok_or("No front window.")?.hwnd;
+        // reading a hung program would block the agent
+        if apps::is_hung(hwnd) {
+            return Err("The front program does not answer.".into());
+        }
         let nodes = with_uia(|u| u.snapshot(hwnd))?;
         Ok(nodes
             .into_iter()
@@ -98,6 +102,12 @@ impl Desktop for WinDesktop {
                 selected: n.selected,
             })
             .collect())
+    }
+    fn focused(&self) -> Option<Found> {
+        glint_win::uia::focused()
+    }
+    fn element_at(&self, x: i32, y: i32) -> Option<Found> {
+        glint_win::uia::element_at(x, y)
     }
     fn invoke(&self, id: &str) -> DResult<()> {
         if self.skip(format!("invoke {id}")) {

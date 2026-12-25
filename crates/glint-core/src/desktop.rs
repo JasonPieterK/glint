@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 pub type DResult<T> = Result<T, String>;
 
+/// What `focused` and `element_at` find.
+pub use glint_win::uia::Found;
 /// `invoke` and `point_of` fail with this when a mouse click would land on something else.
 pub use glint_win::uia::NOT_CLICKED;
 
@@ -114,6 +116,14 @@ pub trait Desktop: Send + Sync {
     fn value(&self, _id: &str) -> Option<String> {
         None
     }
+    /// The element with the keyboard. None when it cannot be read in a short time.
+    fn focused(&self) -> Option<Found> {
+        None
+    }
+    /// The element under a screen point. None when it cannot be read in a short time.
+    fn element_at(&self, _x: i32, _y: i32) -> Option<Found> {
+        None
+    }
     /// A fingerprint of the pixels in a rectangle, to see whether an action changed them.
     fn pixels(&self, _rect: Rect) -> Option<u64> {
         None
@@ -189,6 +199,11 @@ pub(crate) mod mock {
         /// The screen reacts to every action, so a verified click passes.
         pub reacts: bool,
         pub looks: std::sync::atomic::AtomicU64,
+        /// The program in front. Empty means `notepad.exe`.
+        pub app: String,
+        pub title: String,
+        /// What has the keyboard and what is under every point.
+        pub on: Option<Found>,
     }
 
     impl MockDesktop {
@@ -207,6 +222,12 @@ pub(crate) mod mock {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.reacts.then_some(n)
         }
+        fn focused(&self) -> Option<Found> {
+            self.on.clone()
+        }
+        fn element_at(&self, _: i32, _: i32) -> Option<Found> {
+            self.on.clone()
+        }
         fn screen_rect(&self, _: usize) -> DResult<Rect> {
             Ok(Rect {
                 left: 0,
@@ -224,7 +245,11 @@ pub(crate) mod mock {
         }
         fn foreground(&self) -> DResult<WindowInfo> {
             Ok(WindowInfo {
-                app: "notepad.exe".into(),
+                app: match self.app.as_str() {
+                    "" => "notepad.exe".into(),
+                    app => app.into(),
+                },
+                title: self.title.clone(),
                 ..Default::default()
             })
         }

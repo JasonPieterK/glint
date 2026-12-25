@@ -30,6 +30,20 @@ pub struct Node {
     pub selected: Option<bool>,
 }
 
+/// What a key press or a mouse click reaches.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    /// Empty when the element has no name. A label inside a button gives two lines.
+    pub name: String,
+    /// See [`role_name`].
+    pub role: String,
+}
+
+/// A program that does not answer in this time counts as unreadable.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How far up from a label its button can be.
+const PROBE_PARENTS: usize = 6;
+
 /// UI Automation session. Not Send: keep it on the thread that made it.
 pub struct Uia {
     auto: IUIAutomation,
@@ -311,6 +325,69 @@ impl Uia {
         }
         Err(refused())
     }
+}
+
+/// Read on a thread of its own: a call into a hung program can block for many seconds.
+fn probe(read: impl FnOnce(&IUIAutomation) -> Option<Found> + Send + 'static) -> Option<Found> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(uia) = Uia::new() {
+            let _ = tx.send(read(&uia.auto));
+        }
+    });
+    rx.recv_timeout(PROBE_LIMIT).ok().flatten()
+}
+
+/// Name and role of an element. None for our own windows.
+fn found(el: &IUIAutomationElement) -> Option<Found> {
+    // SAFETY: COM calls on an element we own.
+    unsafe {
+        if el.CurrentProcessId().ok()? as u32 == std::process::id() {
+            return None;
+        }
+        Some(Found {
+            name: String::from_utf16_lossy(&el.CurrentName().unwrap_or_default()),
+            role: role_name(el.CurrentControlType().ok()?.0).into(),
+        })
+    }
+}
+
+/// The element with the keyboard. None when it cannot be read in time.
+pub fn focused() -> Option<Found> {
+    // SAFETY: COM call on an interface we own.
+    probe(|auto| found(&unsafe { auto.GetFocusedElement() }.ok()?))
+}
+
+/// The element under a point, with the name of the button or link around it.
+pub fn element_at(x: i32, y: i32) -> Option<Found> {
+    probe(move |auto| {
+        // SAFETY: COM calls on interfaces we own; every element is held by value.
+        unsafe {
+            let hit = auto.ElementFromPoint(POINT { x, y }).ok()?;
+            let own = found(&hit)?;
+            let walker = auto.ControlViewWalker().ok()?;
+            let mut at = hit;
+            for _ in 0..PROBE_PARENTS {
+                let f = found(&at)?;
+                if actionable(&f.role, false) {
+                    let name = match own.name.trim() {
+                        "" => f.name,
+                        n if n == f.name.trim() => f.name,
+                        n => format!("{n}\n{}", f.name),
+                    };
+                    return Some(Found { name, role: f.role });
+                }
+                if matches!(f.role.as_str(), "Document" | "Pane" | "Window") {
+                    break;
+                }
+                match walker.GetParentElement(&at) {
+                    Ok(p) => at = p,
+                    Err(_) => break,
+                }
+            }
+            Some(own)
+        }
+    })
 }
 
 /// Grab `area` with the password fields of every visible window blacked out, also of windows

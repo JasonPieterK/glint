@@ -9,7 +9,8 @@ use glint_core::commands::Command;
 use glint_core::config::AskBefore;
 use glint_core::desktop::Desktop;
 use glint_core::safety::{
-    UiHooks, classify_in, confirm_destructive, is_stop_phrase, needs_approval, secret_names,
+    Risk, SCREEN_IS_DATA, UiHooks, confirm_destructive, is_foreign_url, is_stop_phrase,
+    needs_approval, secret_names,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,7 +218,7 @@ fn live_refusal(
     }
 }
 
-/// A live model needs a yes for these, at every ask level.
+/// A live model needs a yes for these at every ask level, but not in autonomous mode.
 fn live_asks(cmd: &Command) -> bool {
     matches!(
         cmd,
@@ -227,6 +228,26 @@ fn live_asks(cmd: &Command) -> bool {
             | Command::OpenUrl(_)
             | Command::OpenIn(..)
     )
+}
+
+/// True when `cmd` must wait for a yes on the pill.
+fn needs_yes(
+    cmd: &Command,
+    risk: Risk,
+    ask: AskBefore,
+    skip_delete_confirm: bool,
+    autonomous: bool,
+    live: bool,
+) -> bool {
+    let level = if autonomous { AskBefore::Nothing } else { ask };
+    // the voice session has no text of what the user said, so only known sites pass
+    let foreign = matches!(cmd, Command::OpenUrl(u) | Command::OpenIn(_, u)
+        if live && is_foreign_url(u, ""));
+    foreign
+        || (live && !autonomous && live_asks(cmd))
+        || cmd.always_asks()
+        || needs_approval(level, risk)
+        || confirm_destructive(risk, skip_delete_confirm)
 }
 
 // ---- public handle ----
@@ -278,19 +299,9 @@ impl LiveApi for LiveVoice {
         if i.active.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let (provider, ask, display, extra) = {
+        let (provider, display, extra) = {
             let c = lock(&i.cfg);
-            (
-                c.provider.clone(),
-                // the user's choice: with Autonomous on, live voice never asks
-                if c.autonomous {
-                    AskBefore::Nothing
-                } else {
-                    c.ask_before
-                },
-                c.display_index,
-                c.instructions.clone(),
-            )
+            (c.provider.clone(), c.display_index, c.instructions.clone())
         };
         let id = match provider.as_str() {
             "openai" => ProviderId::Openai,
@@ -318,7 +329,7 @@ impl LiveApi for LiveVoice {
                     .enable_all()
                     .build();
                 let res = match rt {
-                    Ok(rt) => rt.block_on(run(&inner, id, key, ask, display, extra, kill)),
+                    Ok(rt) => rt.block_on(run(&inner, id, key, display, extra, kill)),
                     Err(e) => Err(e.to_string()),
                 };
                 if let Err(e) = res {
@@ -421,7 +432,7 @@ async fn connect(
     });
     let cfg = LiveConfig {
         api_key: key.to_string(),
-        instructions: format!("{SYSTEM} {extra}"),
+        instructions: format!("{SYSTEM} {SCREEN_IS_DATA} {extra}"),
         tools,
         audio_out,
         ..Default::default()
@@ -440,7 +451,6 @@ async fn run(
     inner: &Inner,
     id: ProviderId,
     key: String,
-    ask: AskBefore,
     display: usize,
     extra: String,
     kill: Arc<AtomicBool>,
@@ -490,7 +500,7 @@ async fn run(
                 && let Some((id, name, args)) = queue.pop_front()
             {
                 tools.push(Box::pin(async move {
-                    let (text, img) = tool(inner, &name, &args, ask, display).await;
+                    let (text, img) = tool(inner, &name, &args, display).await;
                     (id, name, text, img)
                 }));
             }
@@ -606,7 +616,6 @@ async fn tool(
     inner: &Inner,
     name: &str,
     args: &serde_json::Value,
-    ask: AskBefore,
     display: usize,
 ) -> (String, Option<Vec<u8>>) {
     match name {
@@ -624,9 +633,14 @@ async fn tool(
         Err(e) => return (format!("Error: {e}"), None),
     };
     // read first: the lock must not be held across the await
-    let (skip, lang, autonomous) = {
+    let (ask, skip, lang, autonomous) = {
         let c = crate::winhost::lock(&inner.cfg);
-        (c.skip_delete_confirm, c.language.clone(), c.autonomous)
+        (
+            c.ask_before,
+            c.skip_delete_confirm,
+            c.language.clone(),
+            c.autonomous,
+        )
     };
     match run_gated(
         &cmd,
@@ -671,11 +685,8 @@ pub async fn run_gated(
             tokio::time::sleep(Duration::from_millis(250)).await;
             waited += 250;
         }
-        let ctl_name = cmd
-            .target()
-            .and_then(|t| glint_core::agent::target_name(t, d, &controls, display));
         let front = d.foreground().unwrap_or_default();
-        let risk = classify_in(cmd, ctl_name.as_deref(), &front);
+        let (risk, reached) = glint_core::agent::judge(cmd, d, &controls, display, &front);
         let refusal = || {
             let own = cmd
                 .target()
@@ -692,7 +703,7 @@ pub async fn run_gated(
             Command::Type(t) => secret_names(t),
             _ => Vec::new(),
         };
-        if !autonomous && !secrets.is_empty() {
+        if !secrets.is_empty() {
             let q = crate::strings::s(lang, "secret_q")
                 .replace("{names}", &secrets.join(", "))
                 .replace("{app}", &front.app);
@@ -700,19 +711,14 @@ pub async fn run_gated(
                 return Err(glint_core::i18n::t(lang, "error.declined").to_string());
             }
         }
-        if !(live && autonomous)
-            && ((live && live_asks(cmd))
-                || cmd.always_asks()
-                || needs_approval(ask, risk)
-                || confirm_destructive(risk, skip_delete_confirm))
-        {
+        if needs_yes(cmd, risk, ask, skip_delete_confirm, autonomous, live) {
             let q = format!(
                 "{} {}",
                 glint_core::i18n::t(lang, risk.key()),
                 match cmd {
                     Command::Window(w) => w.question_for(d)?,
                     Command::Type(t) => format!("type {t:?}"),
-                    _ => cmd.to_line().unwrap_or_default(),
+                    _ => glint_core::agent::step_text(cmd, &reached),
                 }
             );
             if !hooks.approve(q.trim(), risk).await {
@@ -809,6 +815,29 @@ mod tests {
         assert!(g.muted(t, true));
         assert!(g.muted(t + Duration::from_millis(100), false));
         assert!(!g.muted(t + ECHO_TAIL, false));
+    }
+
+    #[test]
+    fn autonomous_live_voice_still_asks_before_a_payment() {
+        let click = Command::Press("enter".into());
+        let auto = |cmd: &Command, risk, skip| {
+            needs_yes(cmd, risk, AskBefore::Sensitive, skip, true, true)
+        };
+        assert!(auto(&click, Risk::Pay, true));
+        assert!(auto(&click, Risk::Delete, false) && !auto(&click, Risk::Delete, true));
+        assert!(!auto(&click, Risk::Send, false) && !auto(&click, Risk::Other, false));
+        let url = |u: &str| auto(&Command::OpenUrl(u.into()), Risk::Other, false);
+        assert!(url("https://evil.net/?d=1") && !url("https://www.youtube.com"));
+        // typed commands use the user's own words
+        let typed = Command::OpenUrl("https://example.com".into());
+        assert!(!needs_yes(
+            &typed,
+            Risk::Other,
+            AskBefore::Sensitive,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]

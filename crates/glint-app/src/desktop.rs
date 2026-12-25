@@ -4,7 +4,7 @@ use crate::apis::OverlayApi;
 use crate::overlay::Overlay;
 use crate::winhost::{SharedConfig, lock};
 use glint_core::commands::Command;
-use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Rect, WindowInfo};
+use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Found, Rect, WindowInfo};
 use glint_core::safety::{Risk, classify, classify_name};
 use glint_win::{apps, capture, input, keyboard, uia::Uia};
 use std::cell::RefCell;
@@ -215,6 +215,10 @@ impl Desktop for AppDesktop {
     }
     fn controls(&self) -> DResult<Vec<Control>> {
         let hwnd = apps::foreground().ok_or("No front window.")?.hwnd;
+        // reading a hung program would block the agent
+        if apps::is_hung(hwnd) {
+            return Err("The front program does not answer.".into());
+        }
         let nodes = with_uia(|u| u.snapshot(hwnd))?;
         *self.disabled.lock().unwrap_or_else(|e| e.into_inner()) = nodes
             .iter()
@@ -242,6 +246,12 @@ impl Desktop for AppDesktop {
     fn value(&self, id: &str) -> Option<String> {
         let n: usize = id.parse().ok()?;
         with_uia(|u| Ok(u.value(n))).ok().flatten()
+    }
+    fn focused(&self) -> Option<Found> {
+        glint_win::uia::focused()
+    }
+    fn element_at(&self, x: i32, y: i32) -> Option<Found> {
+        glint_win::uia::element_at(x, y)
     }
     // Only hashed or averaged here, never kept or sent, so no password mask walk is needed.
     // Glint's own windows are left out of captures.

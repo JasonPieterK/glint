@@ -315,8 +315,9 @@ impl Agent {
             }
 
             let front = d.foreground().unwrap_or_default();
+            let on = d.focused();
             // Not offered where the text could run a command, nor where Enter would send or run.
-            let harmless = |c: &Command| classify_in(c, None, &front) == Risk::Other;
+            let harmless = |c: &Command| classify_in(c, None, on.as_ref(), &front) == Risk::Other;
             let mut actions = vec!["done", "stuck"];
             if !shown.is_empty() {
                 actions.push("click");

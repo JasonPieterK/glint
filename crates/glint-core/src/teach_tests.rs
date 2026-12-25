@@ -211,3 +211,49 @@ fn phrases() {
     );
     assert_eq!(parse("stop recording"), None);
 }
+
+#[tokio::test]
+async fn the_live_screen_can_make_a_taught_step_ask() {
+    let on = |app: &str, name: &str, role: &str| Target {
+        app: app.into(),
+        name: name.into(),
+        role: role.into(),
+    };
+    // taught in a text field, but a mail in the list has the keyboard now
+    let delete = vec![Step::Key {
+        on: on("outlook.exe", "Subject", "Edit"),
+        chord: "delete".into(),
+    }];
+    assert_eq!(risk(&delete[0]), Risk::Other);
+    let confirm = vec![Step::Click {
+        on: on("chrome.exe", "Confirm", "Button"),
+        right: false,
+        double: false,
+    }];
+    assert_eq!(risk(&confirm[0]), Risk::Other);
+    for (steps, app, title, focus, asks) in [
+        (&delete, "outlook.exe", "", ("Other", "Invoice"), true),
+        (&delete, "outlook.exe", "", ("Edit", "Subject"), false),
+        (&confirm, "chrome.exe", "Checkout", ("Edit", ""), true),
+        (&confirm, "chrome.exe", "Sign up", ("Edit", ""), false),
+    ] {
+        let d = MockDesktop {
+            app: app.into(),
+            title: title.into(),
+            controls: vec![control("c1", "Confirm", "Button", 10)],
+            on: Some(Found {
+                role: focus.0.into(),
+                name: focus.1.into(),
+            }),
+            ..Default::default()
+        };
+        let done = replay(steps, 0, &d, &hooks(false), "en", 1).await;
+        assert_eq!(done.is_err(), asks, "{app} {title} {focus:?}");
+        assert_eq!(d.calls().is_empty(), asks, "{app} {title} {focus:?}");
+    }
+    let typed = Step::Type {
+        on: on("chrome.exe", "Inbox", "Document"),
+        text: "#".into(),
+    };
+    assert_eq!(risk(&typed), Risk::Unknown);
+}
