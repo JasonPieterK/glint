@@ -25,6 +25,7 @@ command line tool `glint-cli` does not ask. Glint can send these items:
 |---|---|
 | The text of your task, and your extra instructions from Settings | You start a task that needs the model |
 | Names and types of the controls in the active window | During the task |
+| The names of your saved secrets, not their values | Glint connects to the provider |
 | Screenshots | During the task, when the model needs to see the screen |
 | Text from documents, web pages, a selection or the screen | You ask Glint to use that text, for example for a summary or a translation |
 | Microphone audio and pictures of the screen | Live voice is on |

@@ -20,7 +20,7 @@ Each key variable `X` except the custom one also reads as `GLINT_X`. The order i
 A variable wins over a saved key. Settings does not save a key while a variable is active.
 
 Glint opens the connection to the provider when the user presses the hotkey, so the first step starts sooner.
-It sends no task and no screen then, and it does not connect before the user agrees to the data page.
+It sends its fixed instructions and the names of saved secrets then, but no task and no screen, and it does not connect before the user agrees to the data page.
 
 ## Model list filters
 
