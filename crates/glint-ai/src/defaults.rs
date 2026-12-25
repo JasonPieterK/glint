@@ -64,7 +64,6 @@ pub fn defaults(id: ProviderId) -> Defaults {
             extra_headers: &[("X-Title", "Glint")],
             // Keeps requests on one upstream service, which holds the prompt cache.
             extra_body: Some(r#"{"session_id":"glint"}"#),
-            ..BASE
         },
         ProviderId::Vercel => Defaults {
             label: "Vercel AI Gateway",

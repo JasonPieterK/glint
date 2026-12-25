@@ -940,6 +940,9 @@ impl Pill {
             Cmd::ToggleBar => {
                 let (view, hide) = toggled(std::mem::replace(&mut self.view, View::Idle));
                 self.view = view;
+                if matches!(self.view, View::Input) {
+                    self.runner.warm(lock(&self.cfg).clone());
+                }
                 // the recording indicator cannot be hidden
                 if hide && self.watch.watching().is_none() {
                     hide_pill();
@@ -1100,6 +1103,7 @@ impl Pill {
             Act::NewTask => {
                 self.view = View::Input;
                 self.focus_text = true;
+                self.runner.warm(lock(&self.cfg).clone());
                 show_pill(true);
             }
             Act::Settings => self.open_settings(ctx, false),
@@ -1875,6 +1879,7 @@ impl eframe::App for Pill {
         if bg.clicked() && matches!(self.view, View::Idle) && self.dict.is_none() {
             self.view = View::Input;
             self.focus_text = true;
+            self.runner.warm(lock(&self.cfg).clone());
         }
         if let Some(a) = act {
             self.act(&ctx, a);

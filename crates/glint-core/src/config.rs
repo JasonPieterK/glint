@@ -26,7 +26,7 @@ pub struct Config {
     /// A `glint_ai::ProviderId::as_str` value. A String keeps config free of provider changes.
     pub provider: String,
     pub model: String,
-    /// ChatGPT service level: empty, `priority` or `ultrafast`.
+    /// Service level. ChatGPT: empty, `priority` or `ultrafast`. OpenAI: empty or `fast`.
     pub speed: String,
     /// `on` lets a local model take single clicks and the cloud model batch steps.
     /// Anything else is off: the local model failed the escalation test, see docs/bench.md.

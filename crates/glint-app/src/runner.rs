@@ -121,6 +121,8 @@ enum Msg {
     Run(Job, Box<Config>, Hooks),
     /// Settings changed: stop a local model that is not needed any more.
     Trim(Box<Config>),
+    /// The text box is open: a task will probably follow.
+    Warm(Box<Config>),
     Quit,
 }
 
@@ -151,6 +153,10 @@ impl Runner {
         let _ = self.tx.send(Msg::Trim(Box::new(cfg)));
     }
 
+    pub fn warm(&self, cfg: Config) {
+        let _ = self.tx.send(Msg::Warm(Box::new(cfg)));
+    }
+
     /// Drop the provider (which stops llama-server). Set the stop flag of a running job first.
     pub fn quit(&self) {
         let _ = self.tx.send(Msg::Quit);
@@ -162,12 +168,15 @@ impl Runner {
     }
 }
 
-pub(crate) type Cached = Option<(String, Box<dyn Provider>)>;
+/// Shared with the task that opens its connection early.
+pub(crate) type Cached = Option<(String, Arc<dyn Provider>)>;
 /// The small model of the hybrid router, kept loaded between jobs.
 type Local = Option<(String, LazyProvider)>;
 
 fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        // the one thread keeps a connection alive while this one waits for a job
+        .worker_threads(1)
         .enable_all()
         .build()
     else {
@@ -183,6 +192,14 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
                 // the server process is a child of the runtime
                 let _guard = rt.enter();
                 trim(&cfg, &mut provider, &mut local);
+                continue;
+            }
+            Msg::Warm(cfg) => {
+                let work = std::panic::AssertUnwindSafe(|| rt.block_on(warm(&cfg, &mut provider)));
+                if std::panic::catch_unwind(work).is_err() {
+                    let _guard = rt.enter();
+                    provider = None;
+                }
                 continue;
             }
             Msg::Quit => break,
@@ -472,6 +489,48 @@ pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     })
 }
 
+/// Build the provider unless the last job left the same one.
+pub(crate) async fn connect(cfg: &ProviderConfig, provider: &mut Cached) -> glint_ai::Result<()> {
+    let key = serde_json::to_string(cfg).unwrap_or_default();
+    if provider.as_ref().is_none_or(|(k, _)| *k != key) {
+        *provider = None;
+        *provider = Some((key, ProviderRegistry::build(cfg).await?.into()));
+    }
+    Ok(())
+}
+
+fn agent_for(cfg: &Config) -> Agent {
+    Agent::new(AgentConfig {
+        ask_before: ask_level(cfg),
+        display: cfg.display_index,
+        language: cfg.language.clone(),
+        autonomous: cfg.autonomous,
+        secret_names: crate::vault::list(),
+        secret_question: s(&cfg.language, "secret_q"),
+        instructions: cfg.instructions.clone(),
+        hybrid: cfg.hybrid_on(),
+        local_loop: cfg.local_loop,
+        free_commands: cfg.free_commands,
+        skip_delete_confirm: cfg.skip_delete_confirm,
+        ..Default::default()
+    })
+}
+
+/// Open the connection to a cloud model. A failure is silent: the task reports it.
+async fn warm(cfg: &Config, provider: &mut Cached) {
+    let Ok(pcfg) = provider_config(cfg) else {
+        return;
+    };
+    if pcfg.id == glint_ai::ProviderId::Local || connect(&pcfg, provider).await.is_err() {
+        return;
+    }
+    if let Some((_, p)) = provider {
+        let (agent, p) = (agent_for(cfg), p.clone());
+        // a task that starts meanwhile does not wait for this
+        tokio::spawn(async move { agent.warm(p.as_ref()).await });
+    }
+}
+
 async fn agent(
     goal: String,
     cfg: &Config,
@@ -491,15 +550,11 @@ async fn agent(
         Ok(p) => p,
         Err(e) => return failed(e),
     };
-    let key = serde_json::to_string(&pcfg).unwrap_or_default();
-    if provider.as_ref().is_none_or(|(k, _)| *k != key) {
-        *provider = None;
-        hooks.status(&s(lang, "pill.thinking"));
-        match ProviderRegistry::build(&pcfg).await {
-            Ok(p) => *provider = Some((key, p)),
-            Err(glint_ai::Error::MissingKey(_)) => return failed(s(lang, "add_key")),
-            Err(e) => return failed(e.to_string()),
-        }
+    hooks.status(&s(lang, "pill.thinking"));
+    match connect(&pcfg, provider).await {
+        Ok(()) => {}
+        Err(glint_ai::Error::MissingKey(_)) => return failed(s(lang, "add_key")),
+        Err(e) => return failed(e.to_string()),
     }
     let Some((_, p)) = provider.as_ref() else {
         return failed(s(lang, "error.generic"));
@@ -518,24 +573,14 @@ async fn agent(
     if local.as_ref().is_none_or(|(k, _)| *k != lkey) {
         *local = lcfg.map(|c| (lkey, LazyProvider::new(c)));
     }
-    let agent = Agent::new(AgentConfig {
-        ask_before: ask_level(cfg),
-        display: cfg.display_index,
-        language: cfg.language.clone(),
-        autonomous: cfg.autonomous,
-        secret_names: crate::vault::list(),
-        secret_question: s(lang, "secret_q"),
-        instructions: cfg.instructions.clone(),
-        hybrid,
-        local_loop: cfg.local_loop,
-        free_commands: cfg.free_commands,
-        skip_delete_confirm: cfg.skip_delete_confirm,
-        ..Default::default()
-    });
+    let agent = agent_for(cfg);
     let small = local.as_ref().map(|(_, l)| l as &dyn Provider);
     let out = agent
         .run_with_local(&goal, p.as_ref(), small, desktop, hooks)
         .await;
+    for (i, turn) in p.take_turns().iter().enumerate() {
+        desktop.timing(&format!("model turn={} {turn}", i + 1));
+    }
     let used = format!("{}{}", cfg.provider, if hybrid { "+local" } else { "" });
     desktop.log_tokens(out.tokens, &out.tiers, &used);
     let text = out.text.clone();

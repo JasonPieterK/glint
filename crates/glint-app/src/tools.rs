@@ -1,8 +1,8 @@
 //! Runs `glint_core::cmd_tools` on this PC.
-use crate::runner::{Cached, Hooks, UiEv, ask_level, local_commands, provider_config};
+use crate::runner::{Cached, Hooks, UiEv, ask_level, connect, local_commands, provider_config};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use glint_ai::{ChatEvent, ChatRequest, Message, ProviderRegistry};
+use glint_ai::{ChatEvent, ChatRequest, Message};
 use glint_core::agent::settle;
 use glint_core::cmd_tools::{Dirs, Env, Host, Step, Tool, parse_one, run};
 use glint_core::config::Config;
@@ -87,16 +87,11 @@ impl Host for Pc<'_> {
     }
     async fn complete(&self, system: &str, user: &str) -> Result<String, String> {
         let pcfg = provider_config(self.cfg)?;
-        let key = serde_json::to_string(&pcfg).unwrap_or_default();
         let mut cached = self.provider.lock().await;
         // shared with the agent, so a local server stays loaded
-        if cached.as_ref().is_none_or(|(k, _)| *k != key) {
-            **cached = None;
-            let built = ProviderRegistry::build(&pcfg)
-                .await
-                .map_err(|e| e.to_string())?;
-            **cached = Some((key, built));
-        }
+        connect(&pcfg, &mut cached)
+            .await
+            .map_err(|e| e.to_string())?;
         let provider = &cached.as_ref().ok_or("No model.")?.1;
         let request = ChatRequest {
             messages: vec![Message::system(system), Message::user(user)],

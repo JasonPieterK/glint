@@ -785,20 +785,23 @@ impl App {
                                 .rect_filled(r, 4.0, Palette::of(ui.ctx()).hover);
                         }
                     }
-                    if self.work.provider == "chatgpt" {
+                    let speeds: &[(&str, &str)] = match self.work.provider.as_str() {
+                        "chatgpt" => &[
+                            ("", "Standard"),
+                            ("priority", "Priority"),
+                            ("ultrafast", "Ultrafast"),
+                        ],
+                        "openai" => &[("", "Standard"), ("fast", "Fast (double price)")],
+                        _ => &[],
+                    };
+                    if let Some((_, first)) = speeds.first() {
+                        let now = speeds.iter().find(|(v, _)| *v == self.work.speed);
                         egui::ComboBox::from_label("Speed")
-                            .selected_text(match self.work.speed.as_str() {
-                                "priority" => "Priority",
-                                "ultrafast" => "Ultrafast",
-                                _ => "Standard",
-                            })
+                            .selected_text(now.map_or(*first, |(_, name)| name))
                             .show_ui(ui, |ui| {
-                                for (value, name) in [
-                                    ("", "Standard"),
-                                    ("priority", "Priority"),
-                                    ("ultrafast", "Ultrafast"),
-                                ] {
-                                    ui.selectable_value(&mut self.work.speed, value.into(), name);
+                                for (value, name) in speeds {
+                                    let value = value.to_string();
+                                    ui.selectable_value(&mut self.work.speed, value, *name);
                                 }
                             });
                     }

@@ -1176,6 +1176,53 @@ impl Agent {
         }
     }
 
+    /// A cloud model sends several steps per reply. Each one is checked before it runs.
+    fn batches(&self, is_local: bool) -> bool {
+        !is_local || self.cfg.hybrid
+    }
+
+    fn free(&self, is_local: bool) -> bool {
+        self.cfg.free_commands && !is_local
+    }
+
+    /// The system message and the tools. They never change during a run, so providers can cache them.
+    fn opening(&self, is_local: bool) -> (Message, Vec<glint_ai::Tool>) {
+        let mut system = format!("{SYSTEM} {SCREEN_IS_DATA}");
+        if !self.cfg.secret_names.is_empty() {
+            system.push_str(&format!(
+                " Saved secrets: {}.",
+                self.cfg.secret_names.join(", ")
+            ));
+        }
+        system.push_str(if self.batches(is_local) {
+            BATCH
+        } else {
+            ONE_STEP
+        });
+        let mut tools = tools::tool_list();
+        if self.free(is_local) {
+            tools.push(crate::free::tool());
+        }
+        (Message::system(system), tools)
+    }
+
+    /// Open the connection to a cloud model before the user has sent the task.
+    pub async fn warm(&self, provider: &dyn Provider) {
+        if provider.is_local() {
+            return;
+        }
+        let (system, tools) = self.opening(false);
+        let messages = vec![system];
+        let schema = None;
+        provider
+            .warm(ChatRequest {
+                messages,
+                tools,
+                schema,
+            })
+            .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn turns(
         &self,
@@ -1190,24 +1237,10 @@ impl Agent {
         mut lock: Lock,
     ) -> Outcome {
         let mut steps: Vec<String> = Vec::new();
-        // The system prompt and the tools never change during a run, so providers can cache them.
-        let mut system = format!("{SYSTEM} {SCREEN_IS_DATA}");
-        if !self.cfg.secret_names.is_empty() {
-            system.push_str(&format!(
-                " Saved secrets: {}.",
-                self.cfg.secret_names.join(", ")
-            ));
-        }
         let is_local = provider.is_local();
-        // A cloud model sends several steps per reply. Each one is checked before it runs.
-        let batch = !is_local || self.cfg.hybrid;
-        system.push_str(if batch { BATCH } else { ONE_STEP });
-        let mut msgs = vec![Message::system(system)];
-        let mut tool_defs = tools::tool_list();
-        let free = self.cfg.free_commands && !is_local;
-        if free {
-            tool_defs.push(crate::free::tool());
-        }
+        let (batch, free) = (self.batches(is_local), self.free(is_local));
+        let (system, tool_defs) = self.opening(is_local);
+        let mut msgs = vec![system];
         let mut extra_images: Vec<Vec<u8>> = Vec::new();
         let mut last_list = String::new();
         // True when the last turn only clicked listed controls and every click worked.
