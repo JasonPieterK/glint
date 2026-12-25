@@ -187,21 +187,57 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
             }
             Msg::Quit => break,
         };
-        {
-            let _guard = rt.enter();
+        let work = async {
             trim(&cfg, &mut provider, &mut local);
-        }
-        let done = rt.block_on(async {
-            tokio::select! {
-                d = run(job, &cfg, &hooks, &desktop, &mut provider, &mut local) => d,
-                _ = stopped(&hooks.stop) => ended(s(&cfg.language, "pill.stopped"), true),
+            run(job, &cfg, &hooks, &desktop, &mut provider, &mut local).await
+        };
+        let done = match finish(&rt, &hooks.stop, &cfg.language, work) {
+            Some(done) => done,
+            None => {
+                crate::actionlog::note("ended", "panic, see crash.log");
+                // the panic may have left them half changed
+                let _guard = rt.enter();
+                (provider, local) = (None, None);
+                ended(s(&cfg.language, "error.generic"), true)
             }
-        });
+        };
         hooks.send(done);
     }
     // the provider owns child processes; drop it inside the runtime
     let _guard = rt.enter();
     drop((provider, local));
+}
+
+/// Run one job until it ends or the user stops it. None when it panicked.
+fn finish(
+    rt: &tokio::runtime::Runtime,
+    stop: &StopFlag,
+    lang: &str,
+    job: impl Future<Output = UiEv>,
+) -> Option<UiEv> {
+    // a blocking child process holds this thread, so `stopped` below cannot run meanwhile
+    let flag = stop.clone();
+    glint_win::ps::set_stop(Some(Box::new(move || flag.is_set())));
+    let text = || ended(s(lang, "pill.stopped"), true);
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            tokio::select! {
+                d = job => d,
+                _ = stopped(stop) => text(),
+            }
+        })
+    }))
+    .ok();
+    glint_win::ps::set_stop(None);
+    match done {
+        // a child process that Stop killed comes back as an error of the job
+        Some(UiEv::Done {
+            failed: true,
+            outcome: None,
+            ..
+        }) if stop.is_set() => Some(text()),
+        done => done,
+    }
 }
 
 /// A cloud provider without hybrid keeps no llama-server running.
@@ -525,6 +561,41 @@ mod tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    #[test]
+    fn a_panic_or_a_stopped_child_leaves_the_runner_ready() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let text = |ev: Option<UiEv>| match ev {
+            Some(UiEv::Done { text, failed, .. }) => Some((text, failed)),
+            _ => None,
+        };
+        let stop = StopFlag::default();
+        let bad = finish(&rt, &stop, "en", async { panic!("test panic") });
+        assert!(bad.is_none());
+        let good = || finish(&rt, &stop, "en", async { done("fine") });
+        assert_eq!(text(good()), Some(("fine".into(), false)));
+
+        let flag = stop.clone();
+        let user = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            flag.request();
+            std::time::Instant::now()
+        });
+        let blocked = finish(&rt, &stop, "en", async {
+            match glint_win::ps::run("Start-Sleep 30") {
+                Ok(t) => done(t),
+                Err(e) => ended(e.message(), true),
+            }
+        });
+        let took = user.join().unwrap().elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert_eq!(text(blocked), Some(("Stopped".into(), true)));
+        stop.clear();
+        assert_eq!(text(good()), Some(("fine".into(), false)));
     }
 
     #[test]

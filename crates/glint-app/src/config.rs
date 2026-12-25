@@ -2,6 +2,24 @@
 use glint_audio::dictation::WhisperCfg;
 use glint_core::config::Config;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Problems the pill has not shown yet.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn warn(text: impl Into<String>) {
+    let text = text.into();
+    let mut all = WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.contains(&text) {
+        all.push(text);
+    }
+}
+
+/// The new problems as one text. The pill shows it.
+pub fn take_warnings() -> Option<String> {
+    let all = std::mem::take(&mut *WARNINGS.lock().unwrap_or_else(|e| e.into_inner()));
+    (!all.is_empty()).then(|| all.join("\n"))
+}
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
@@ -16,7 +34,10 @@ pub fn path() -> PathBuf {
 
 /// Autonomous mode does not survive a restart unless the user said so.
 pub fn load() -> Config {
-    let mut c = Config::load(&path());
+    let (mut c, warning) = Config::load_checked(&path());
+    if let Some(text) = warning {
+        warn(text);
+    }
     if c.autonomous && !c.keep_autonomous {
         c.autonomous = false;
         save(&c);
@@ -25,7 +46,9 @@ pub fn load() -> Config {
 }
 
 pub fn save(c: &Config) {
-    let _ = c.save(&path());
+    if let Err(e) = c.save(&path()) {
+        warn(format!("The settings were not saved: {e}"));
+    }
 }
 
 /// The `vendor` folder next to the exe, or two levels up for a cargo build.

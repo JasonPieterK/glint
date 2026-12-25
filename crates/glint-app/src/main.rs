@@ -83,6 +83,7 @@ fn main() -> eframe::Result {
         glint_win::shell::signal(SHOW_EVENT);
         return Ok(());
     }
+    actionlog::log_panics();
     let minimized = has("--minimized");
     let viewport = egui::ViewportBuilder::default()
         .with_decorations(false)
@@ -402,7 +403,11 @@ impl Pill {
         });
         let (events_tx, events) = channel();
         let (live_tx, live_rx) = channel();
-        glint_win::keyboard::start();
+        if !glint_win::keyboard::start() {
+            config::warn(
+                "Glint cannot see the Esc key. Esc twice does not stop a task. Use the Stop button.",
+            );
+        }
         let overlay = Arc::new(overlay::Overlay::new(ctx, c.mouse_speed));
         let desktop = Arc::new(desktop::AppDesktop::new(cfg.clone(), overlay));
         let mut pill = Self {
@@ -1396,6 +1401,9 @@ impl eframe::App for Pill {
         }
         while let Ok(ev) = self.events.try_recv() {
             self.event(ev);
+        }
+        if let Some(text) = config::take_warnings() {
+            self.event(UiEv::Alert(text));
         }
         while let Ok(n) = self.live_rx.try_recv() {
             match n {

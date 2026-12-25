@@ -176,6 +176,13 @@ impl CodexServer {
         let mut child = cmd.spawn().map_err(|_| {
             Error::Process("Codex did not start. Is the Codex CLI installed correctly?".into())
         })?;
+        #[cfg(windows)]
+        if let Some(h) = child.raw_handle() {
+            // SAFETY: the handle stays open while `child` lives, which covers this call.
+            glint_win::job::kill_with_parent(unsafe {
+                std::os::windows::io::BorrowedHandle::borrow_raw(h)
+            });
+        }
         let stdin = child
             .stdin
             .take()

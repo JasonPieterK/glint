@@ -65,7 +65,10 @@ pub fn allowed_url(url: &str) -> bool {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    host == "github.com" || host == "objects.githubusercontent.com"
+    matches!(
+        host,
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
 }
 
 /// Read a SHA256SUMS file and return the hash of `name`, lowercase.
@@ -283,7 +286,8 @@ pub fn install(path: &Path) -> Result<()> {
         return err("The installer must be an .exe file.");
     }
     std::process::Command::new(path)
-        .arg("/S")
+        // /NOAUTOSTART leaves the Run key as it is, so an update keeps the user's choice, on or off
+        .args(["/S", "/NOAUTOSTART"])
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map(|_| ())
@@ -328,6 +332,18 @@ mod tests {
             "https://github.com/JasonPieterK/glint/releases/download/v1/x.exe"
         ));
         assert!(allowed_url("https://objects.githubusercontent.com/abc?x=1"));
+        assert!(allowed_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=a"
+        ));
+        assert!(!allowed_url(
+            "http://release-assets.githubusercontent.com/x"
+        ));
+        assert!(!allowed_url(
+            "https://x.release-assets.githubusercontent.com/x"
+        ));
+        assert!(!allowed_url(
+            "https://release-assets.githubusercontent.com:444/x"
+        ));
         assert!(!allowed_url("http://github.com/x"));
         assert!(!allowed_url("https://github.com.evil.com/x"));
         assert!(!allowed_url("https://evil.com/github.com/x"));

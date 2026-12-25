@@ -15,6 +15,11 @@ use std::time::{Duration, SystemTime};
 /// The text of the last write command, for "save it as".
 static DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Zipping a large folder takes minutes. Longer than this is a hang.
+const PROGRAM_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// A little more than the time limit that curl gets.
+const FETCH_LIMIT: Duration = Duration::from_secs(25);
+
 struct Pc<'a> {
     provider: tokio::sync::Mutex<&'a mut Cached>,
     cfg: &'a Config,
@@ -33,16 +38,19 @@ impl Host for Pc<'_> {
         clipboard::sequence()
     }
     fn run_program(&self, program: &str, args: &[String]) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
+        use std::os::windows::{io::AsHandle, process::CommandExt};
         // the full path: a tar.exe in the current folder must not run
         let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("No SystemRoot.")?)
             .join("System32")
             .join(program);
-        let status = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(args)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status()
+            .spawn()
             .map_err(|e| e.to_string())?;
+        glint_win::job::kill_with_parent(child.as_handle());
+        let status = glint_win::ps::wait(&mut child, PROGRAM_LIMIT, || self.hooks.stop.is_set())
+            .map_err(|e| e.message())?;
         status
             .success()
             .then_some(())
@@ -134,7 +142,8 @@ impl Host for Pc<'_> {
         Some(crate::config::data_dir())
     }
     async fn fetch(&self, url: &str) -> Result<String, String> {
-        use std::os::windows::process::CommandExt;
+        use std::io::Read;
+        use std::os::windows::{io::AsHandle, process::CommandExt};
         let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("No SystemRoot.")?)
             .join(r"System32\curl.exe");
         let mut cmd = std::process::Command::new(exe);
@@ -148,15 +157,29 @@ impl Host for Pc<'_> {
             "Glint",
             url,
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let out = tokio::task::spawn_blocking(move || cmd.output())
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err("the page did not load.".into());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let stop = self.hooks.stop.clone();
+        // Quit waits for this thread, so it must see the stop flag too
+        tokio::task::spawn_blocking(move || {
+            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            glint_win::job::kill_with_parent(child.as_handle());
+            let mut pipe = child.stdout.take().ok_or("No output.")?;
+            let reader = std::thread::spawn(move || {
+                let mut page = Vec::new();
+                pipe.read_to_end(&mut page).map(|_| page)
+            });
+            let status = glint_win::ps::wait(&mut child, FETCH_LIMIT, || stop.is_set())
+                .map_err(|e| e.message())?;
+            match reader.join() {
+                Ok(Ok(page)) if status.success() => Ok(String::from_utf8_lossy(&page).into_owned()),
+                _ => Err("the page did not load.".into()),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
