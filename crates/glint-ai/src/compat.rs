@@ -383,6 +383,14 @@ impl Provider for OpenAiCompat {
     }
     async fn chat(&self, req: ChatRequest) -> Result<BoxStream<'static, ChatEvent>> {
         let mut body = build_body(&self.model, &req, &self.extra_body);
+        // Ollama ignores `enable_thinking` for some models. A closed thinking block does stop them:
+        // 13 output tokens in place of 130 for the same answer. llama-server refuses the block.
+        if body.get("chat_template_kwargs").is_some()
+            && is_ollama(&self.ep.url)
+            && let Some(m) = body["messages"].as_array_mut()
+        {
+            m.push(json!({"role": "assistant", "content": "<think>\n\n</think>\n\n"}));
+        }
         let custom = self.id == ProviderId::Custom;
         if custom && self.plain.load(Relaxed) {
             drop_usage(&mut body);
@@ -400,6 +408,13 @@ impl Provider for OpenAiCompat {
     async fn warm(&self, _: ChatRequest) {
         self.ep.warm().await;
     }
+}
+
+/// The Ollama address on this computer.
+pub(crate) fn is_ollama(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.port() == Some(11434) && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
 }
 
 fn drop_usage(body: &mut Value) -> bool {

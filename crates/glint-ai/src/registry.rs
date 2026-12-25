@@ -246,11 +246,10 @@ impl ProviderRegistry {
 /// Local Ollama rule: no `cloud` tag on the Ollama loopback port.
 // shortcut: name check on port 11434 only; ask /api/show for `remote_host` if renamed copies matter.
 fn ollama_cloud(base_url: &str, model: &str) -> bool {
-    url::Url::parse(base_url).is_ok_and(|u| {
-        u.port() == Some(11434) && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    }) && model
-        .split(['-', ':', '/', '.'])
-        .any(|p| p.eq_ignore_ascii_case("cloud"))
+    crate::compat::is_ollama(base_url)
+        && model
+            .split(['-', ':', '/', '.'])
+            .any(|p| p.eq_ignore_ascii_case("cloud"))
 }
 
 #[cfg(test)]
