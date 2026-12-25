@@ -316,12 +316,11 @@ pub enum Kind {
 
 const ICON: f32 = 18.0;
 
-/// `rect` at the press scale: down to 0.97 and back, 100 ms each way.
+/// `rect` at the press scale: down to 0.97 and back. A quick second press bends the path.
 fn pressed(ctx: &egui::Context, r: &Response, rect: Rect) -> Rect {
-    let time = if reduce_motion() { 0.0 } else { 0.1 };
     let down = r.is_pointer_button_down_on() && !reduce_motion();
-    let t = ctx.animate_bool_with_time(r.id.with("press"), down, time);
-    Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * t))
+    let t = glide(ctx, r.id.with("press"), if down { 100.0 } else { 0.0 });
+    Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.0003 * t))
 }
 
 pub fn button_width(ui: &Ui, text: &str) -> f32 {
@@ -474,10 +473,11 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     }
     info(&r, egui::Role::CheckBox, *on, label);
     let p = Palette::of(ui.ctx());
-    let t = ui
-        .ctx()
-        .animate_bool_with_time(r.id, *on, if reduce_motion() { 0.0 } else { 0.14 });
-    let fill = if *on { p.accent } else { p.off };
+    // from side to side, in points
+    let way = track.width() - 22.0;
+    let x = glide(ui.ctx(), r.id, if *on { way } else { 0.0 });
+    let t = x / way;
+    let fill = p.off.lerp_to_gamma(p.accent, t);
     ui.painter()
         .rect_filled(track, 11.0, if ui.is_enabled() { fill } else { p.line });
     if *on && ui.is_enabled() {
@@ -485,11 +485,10 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         ui.painter()
             .rect_stroke(track, 11.0, edge, StrokeKind::Inside);
     }
-    let x = egui::lerp(track.left() + 11.0..=track.right() - 11.0, t);
     ui.painter().circle_filled(
-        Pos2::new(x, track.center().y),
+        Pos2::new(track.left() + 11.0 + x, track.center().y),
         8.0,
-        if *on { p.on_accent } else { Color32::WHITE },
+        Color32::WHITE.lerp_to_gamma(p.on_accent, t),
     );
     focus_ring(ui, &r, track, 11.0);
     r
@@ -825,6 +824,32 @@ mod tests {
     fn ratio(a: Color32, b: Color32) -> f32 {
         let (x, y) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
         (x + 0.05) / (y + 0.05)
+    }
+
+    #[test]
+    fn a_glide_slows_down_and_turns_back_without_a_jump() {
+        if reduce_motion() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("glide-test");
+        let at = |target| {
+            let mut v = 0.0;
+            let input = egui::RawInput {
+                predicted_dt: 0.01,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| v = glide(ui.ctx(), id, target))
+                .textures_delta
+                .clear();
+            v
+        };
+        let start = at(0.0);
+        let (a, b) = (at(100.0), at(100.0));
+        assert!(a > start && b > a && b < 100.0);
+        assert!(b - a < a - start, "it slows down");
+        let back = at(0.0);
+        assert!(back < b && back > 0.0, "it turns back from where it is");
     }
 
     #[test]

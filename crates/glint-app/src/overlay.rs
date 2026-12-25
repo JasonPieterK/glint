@@ -1,6 +1,7 @@
 //! Full-screen click-through overlay: Glint pointer, ring, number badges, circle and highlight.
 use crate::apis::OverlayApi;
 use crate::icons::{self, Icon};
+use crate::morph::ease_out;
 use crate::record::{self, Recording};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect as ERect, Shape, Stroke, Vec2};
@@ -23,14 +24,9 @@ const LIGHT_HOLD_MS: f32 = 150.0;
 const TAP_MS: f32 = 450.0;
 const DIP_MS: f32 = 80.0;
 /// While the overlay moves, the pill still gets a pass this often.
-const APP_TURN: Duration = Duration::from_millis(50);
+const APP_TURN: Duration = Duration::from_millis(25);
 
 // ---- pure animation math ----
-
-pub fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
-}
 
 /// Seconds for a glide of `dist` pixels. `speed` runs 0.5 to 3.
 /// The agent clicks 120 ms after it asks for the pointer, so a glide to a click stays below that.

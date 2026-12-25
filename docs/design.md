@@ -87,10 +87,10 @@ One mark for all places: a yellow (#ffd23f) mouse cursor with two click ripples,
 - ease-out `cubic-bezier(.23,1,.32,1)` for enter, exit, hover, press.
 - ease-in-out `cubic-bezier(.77,0,.175,1)` for moves on screen.
 - ease-drawer `cubic-bezier(.32,.72,0,1)` for the sidebar marker, segmented thumb and toast.
-- Press scale 0.97, 100 ms each way. Durations 60 to 320 ms, except the pill spring.
+- Press scale 0.97, about 150 ms each way. A press and a toggle slow down toward the end and turn back from where they are. The toggle color moves with its thumb. Durations 60 to 320 ms, except the pill spring.
 - Pill size: one critically damped spring moves width, height and radius (mass 1). Grow k=420 c=41, shrink k=625 c=50. A new target keeps the velocity. The path does not depend on the frame rate.
 - Pill content: the old content fades out in 80 ms. The new content fades in over 160 ms after 40 ms and rises 4 px with ease-out. It has its final width from the first frame, and a clip keeps the 12 px padding free on the left, right and bottom, so no content covers a corner. A button and the round Send button also fade with the part that is visible. Logo, mic, live and close do not fade. Old content takes no clicks. Text that streams into the same view does not fade.
 - Keyboard rule: a key never waits for motion. Ctrl+Space keeps the size morph, and the text box has the focus and accepts text from its first frame.
 - Pointer: ease-in-out, 160 to 280 ms by distance, 70 to 110 ms before a click. A higher speed setting shortens this to 60 ms at least. A lower one never goes past 280 and 110 ms. A new target keeps the velocity. The ring starts when the pointer arrives. On a click the pointer dips to 0.9 for 80 ms.
 - Reduced motion: no movement, no scale, no pulse. The pill takes its new size at once and the content fades in 120 ms. Keep opacity and color changes.
-- Repaint only while something changes. During a morph the overlay and the pill take turns, so neither stops the other.
+- Repaint only while something changes. During a morph the overlay and the pill take turns, so neither stops the other. While only the pointer moves, the busy pill gets a frame about each 50 ms, and the pointer gets the rest.
