@@ -10,7 +10,7 @@ use glint_core::agent::{Agent, AgentConfig, Outcome, Status, settle};
 use glint_core::commands::Command;
 use glint_core::config::{AskBefore, Config};
 use glint_core::desktop::Desktop;
-use glint_core::safety::{Risk, StopFlag, UiHooks};
+use glint_core::safety::{Risk, StopFlag, Told, UiHooks};
 use glint_core::workflows::{Store, Workflow, WorkflowCmd, replay};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -60,6 +60,7 @@ impl Drop for Asking {
 #[derive(Clone)]
 pub struct Hooks {
     pub stop: StopFlag,
+    pub told: Told,
     tx: Sender<UiEv>,
     ctx: egui::Context,
     /// Answer every question with yes.
@@ -70,6 +71,7 @@ impl Hooks {
     pub fn new(tx: Sender<UiEv>, ctx: egui::Context) -> Self {
         Self {
             stop: StopFlag::default(),
+            told: Told::default(),
             tx,
             ctx,
             yes: false,
@@ -89,6 +91,9 @@ impl UiHooks for Hooks {
     }
     fn status(&self, text: &str) {
         self.send(UiEv::Status(text.to_string()));
+    }
+    fn told(&self) -> Option<&Told> {
+        Some(&self.told)
     }
     fn approval_open(&self) -> bool {
         OPEN_APPROVALS.load(Ordering::SeqCst) > 0
@@ -321,6 +326,7 @@ async fn run(
                 language: cfg.language.clone(),
                 autonomous: cfg.autonomous,
                 skip_delete_confirm: cfg.skip_delete_confirm,
+                speed: cfg.action_speed,
                 ..Default::default()
             });
             let out = agent.send_message(&m, desktop, hooks).await;
@@ -359,7 +365,7 @@ pub(crate) async fn local_commands(
             &cfg.language,
             cfg.skip_delete_confirm,
             cfg.autonomous,
-            false,
+            None,
         )
         .await;
         text = match out {
@@ -373,7 +379,7 @@ pub(crate) async fn local_commands(
             Err(e) => return Err(e),
         };
         if i + 1 < cmds.len()
-            && let Err(e) = settle(cmd, desktop, before, hooks.stop()).await
+            && let Err(e) = settle(cmd, desktop, before, hooks.stop(), cfg.action_speed).await
         {
             return Err(e);
         }
@@ -512,6 +518,7 @@ fn agent_for(cfg: &Config) -> Agent {
         local_loop: cfg.local_loop,
         free_commands: cfg.free_commands,
         skip_delete_confirm: cfg.skip_delete_confirm,
+        speed: cfg.action_speed,
         ..Default::default()
     })
 }

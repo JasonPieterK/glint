@@ -20,6 +20,44 @@ pub enum AskBefore {
     Everything,
 }
 
+/// How fast Glint acts. It changes waits and the pointer only: no check and no approval reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionSpeed {
+    Deliberate,
+    #[default]
+    Balanced,
+    Fast,
+}
+
+impl ActionSpeed {
+    /// The longest wait for the effect of an action. `ms` is the wait of Balanced.
+    pub fn limit(self, ms: u64) -> u64 {
+        match self {
+            Self::Deliberate => ms * 2,
+            Self::Balanced => ms,
+            Self::Fast => ms * 2 / 3,
+        }
+    }
+
+    /// Factor for the pointer glide.
+    pub fn glide(self) -> f32 {
+        match self {
+            Self::Deliberate => 0.5,
+            Self::Balanced => 1.0,
+            Self::Fast => 2.0,
+        }
+    }
+
+    /// Deliberate only: time for the user to look at the result. The next action is checked after
+    /// it, never before.
+    pub async fn rest(self) {
+        if self == Self::Deliberate {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -57,6 +95,7 @@ pub struct Config {
     pub setup_done: bool,
     /// Pointer glide speed, 0.5 to 3.
     pub mouse_speed: f32,
+    pub action_speed: ActionSpeed,
     /// Act without asking. Cleared at start unless `keep_autonomous` is set.
     pub autonomous: bool,
     pub keep_autonomous: bool,
@@ -101,6 +140,7 @@ impl Default for Config {
             display_index: 0,
             setup_done: false,
             mouse_speed: 1.0,
+            action_speed: ActionSpeed::default(),
             autonomous: false,
             keep_autonomous: false,
             skip_delete_confirm: false,
@@ -252,6 +292,23 @@ mod tests {
         assert_eq!(back, c);
         assert!(back.extra.contains_key("future"));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn old_files_load_and_only_the_waits_follow_the_action_speed() {
+        use ActionSpeed::*;
+        let of = |text: &str| parse(text).unwrap();
+        assert_eq!(of("{}").0.action_speed, Balanced);
+        assert_eq!(of(r#"{"action_speed":"fast"}"#).0.action_speed, Fast);
+        let (c, bad) = of(r#"{"action_speed":"warp"}"#);
+        assert_eq!(
+            (c.action_speed, bad),
+            (Balanced, vec!["action_speed".into()])
+        );
+        assert_eq!(Balanced.limit(1500), 1500);
+        assert_eq!(Balanced.glide(), 1.0);
+        assert!(Fast.limit(400) < 400 && Deliberate.limit(400) > 400);
+        assert!(Fast.glide() > 1.0 && Deliberate.glide() < 1.0);
     }
 
     #[test]

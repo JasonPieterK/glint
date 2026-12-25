@@ -16,7 +16,7 @@ Important: a run controls the window in front. Start `run` from a terminal, then
 | `workflow run NAME` | Replay a workflow. Asks once; `--yes` skips, `--dry-run` only logs. | `glint-cli workflow run morning --yes` |
 | `workflow delete NAME` | Delete a workflow. | `glint-cli workflow delete morning` |
 | `config get [KEY]` | Show one setting or all. | `glint-cli config get ask_before` |
-| `config set KEY VALUE` | Change a setting. `autonomous` can only be changed in the app Settings. | `glint-cli config set update_check false` |
+| `config set KEY VALUE` | Change a setting. `action_speed` takes `deliberate`, `balanced` or `fast`. `autonomous` can only be changed in the app Settings. | `glint-cli config set action_speed fast` |
 | `--version` | Print the version. | `glint-cli --version` |
 
 ## Local model paths

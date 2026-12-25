@@ -245,7 +245,7 @@ pub async fn job(
                     let before = desktop.foreground().ok();
                     text = local_commands(std::slice::from_ref(cmd), cfg, hooks, desktop).await?;
                     if i + 1 < count || j + 1 < cmds.len() {
-                        settle(cmd, desktop, before, hooks.stop()).await?;
+                        settle(cmd, desktop, before, hooks.stop(), cfg.action_speed).await?;
                     }
                 }
             }

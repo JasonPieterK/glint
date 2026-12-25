@@ -6,7 +6,7 @@ use crate::theme::{self, Kind, Palette, button, card, divider, muted, row, stack
 use crate::winhost::{SharedConfig, lock, open_with_shell};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use glint_ai::{ProviderConfig, ProviderId, ProviderRegistry};
-use glint_core::config::{AskBefore, Config};
+use glint_core::config::{ActionSpeed, AskBefore, Config};
 use glint_core::i18n::t;
 use std::path::Path;
 use std::sync::Arc;
@@ -1551,6 +1551,24 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                     );
                 },
             );
+            divider(ui);
+            const SPEEDS: [(ActionSpeed, &str); 3] = [
+                (ActionSpeed::Deliberate, "settings.speed.deliberate"),
+                (ActionSpeed::Balanced, "settings.speed.balanced"),
+                (ActionSpeed::Fast, "settings.speed.fast"),
+            ];
+            let mut at = SPEEDS
+                .iter()
+                .position(|(l, _)| *l == self.work.action_speed)
+                .unwrap_or(1);
+            let labels = SPEEDS.map(|(_, key)| t(lang, key).to_string());
+            stack(
+                ui,
+                t(lang, "settings.action_speed"),
+                t(lang, "settings.action_speed_hint"),
+                |ui| theme::segmented(ui, "action_speed", &labels, &mut at),
+            );
+            self.work.action_speed = SPEEDS[at].0;
         });
     }
 

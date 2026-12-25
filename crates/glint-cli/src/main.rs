@@ -317,6 +317,7 @@ fn run_goal(
         local_loop: cfg.local_loop,
         free_commands: cfg.free_commands,
         skip_delete_confirm: cfg.skip_delete_confirm,
+        speed: cfg.action_speed,
         ..Default::default()
     });
     let hooks = CliHooks {

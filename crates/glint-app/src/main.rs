@@ -129,7 +129,10 @@ fn too_soon(asked: Instant) -> bool {
 fn toggled(view: View) -> (View, bool) {
     match view {
         View::Input => (View::Idle, true),
-        View::Idle | View::Reply { .. } | View::Taken { .. } => (View::Input, false),
+        // during a task the box takes a new instruction
+        View::Idle | View::Busy(_) | View::Reply { .. } | View::Taken { .. } => {
+            (View::Input, false)
+        }
         other => (other, false),
     }
 }
@@ -364,6 +367,8 @@ struct Pill {
     watch: watch::Watch,
     /// The running job. None when idle.
     job: Option<Hooks>,
+    /// Instructions that a job ended without reading. They run as new tasks.
+    late: std::collections::VecDeque<String>,
     /// Progress of the running job: start time, action count, last action in words.
     started: Instant,
     steps: u32,
@@ -423,7 +428,7 @@ impl Pill {
                 "Glint cannot see the Esc key. Esc twice does not stop a task. Use the Stop button.",
             );
         }
-        let overlay = Arc::new(overlay::Overlay::new(ctx, c.mouse_speed));
+        let overlay = Arc::new(overlay::Overlay::new(ctx));
         let desktop = Arc::new(desktop::AppDesktop::new(cfg.clone(), overlay));
         let mut pill = Self {
             view: View::Idle,
@@ -452,6 +457,7 @@ impl Pill {
             runner: Runner::start(desktop.clone()),
             desktop,
             job: None,
+            late: Default::default(),
             started: Instant::now(),
             steps: 0,
             history: Vec::new(),
@@ -621,6 +627,11 @@ impl Pill {
             self.start_voice(ctx);
             return;
         }
+        if let Some(job) = &self.job {
+            self.note = Some(tell(job, &self.lang(), line, self.now));
+            self.back_to_task();
+            return;
+        }
         let tool = glint_core::cmd_tools::parse(&line, &lock(&self.cfg).extra);
         if let Some(tool) = &tool
             && let Some(question) = routine_question(tool)
@@ -739,8 +750,8 @@ impl Pill {
         }
     }
 
-    /// Take what the microphone heard, then start the next waiting command.
-    fn poll_live(&mut self, ctx: &egui::Context) {
+    /// Take what the microphone heard.
+    fn poll_live(&mut self) {
         let mut failed = None;
         let mut stop = false;
         let Some(l) = &mut self.listen else { return };
@@ -778,6 +789,9 @@ impl Pill {
                             } else if !overheard_is_order(&line, &lock(&self.cfg).extra) {
                                 let said = crate::actionlog::heard(&line);
                                 crate::actionlog::note(&format!("heard: {said}"), "ignored");
+                            } else if let Some(job) = &self.job {
+                                let lang = lock(&self.cfg).language.clone();
+                                self.note = Some(tell(job, &lang, line, self.now));
                             } else if l.queue.len() < QUEUE_MAX {
                                 l.queue.push_back(line);
                             }
@@ -797,13 +811,17 @@ impl Pill {
                 need_settings: true,
                 can_save: false,
             };
+        }
+    }
+
+    /// Start the next line that waited for the end of a job.
+    fn start_waiting(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() || matches!(self.view, View::Approval(..) | View::Ask(..)) {
             return;
         }
-        let waiting = matches!(self.view, View::Approval(..) | View::Ask(..));
-        if self.job.is_none()
-            && !waiting
-            && let Some(line) = self.listen.as_mut().and_then(|l| l.queue.pop_front())
-        {
+        let heard = self.listen.as_mut().map(|l| &mut l.queue);
+        let next = self.late.pop_front();
+        if let Some(line) = next.or_else(|| heard.and_then(|q| q.pop_front())) {
             let typed = std::mem::replace(&mut self.text, line);
             self.submit(ctx);
             self.text = typed;
@@ -841,7 +859,9 @@ impl Pill {
     fn stop(&mut self) {
         if let Some(h) = &self.job {
             h.stop.request();
+            h.told.take();
         }
+        self.late.clear();
         if let Some((voice, flag)) = &self.live {
             flag.request();
             voice.stop();
@@ -856,6 +876,23 @@ impl Pill {
             View::Idle
         };
         self.watch_end();
+    }
+
+    /// Close the text box. A running task goes on in its app.
+    fn close_box(&mut self) {
+        let typing = matches!(self.view, View::Input);
+        self.view = closed(std::mem::replace(&mut self.view, View::Idle));
+        if typing && self.job.is_some() {
+            self.back_to_task();
+        }
+    }
+
+    fn back_to_task(&mut self) {
+        self.view = View::Busy(s(&self.lang(), "pill.thinking"));
+        let target = self.desktop.target.load(Ordering::Relaxed);
+        if target != 0 {
+            glint_win::shell::set_foreground(target);
+        }
     }
 
     fn start_voice(&mut self, ctx: &egui::Context) {
@@ -937,10 +974,13 @@ impl Pill {
                 self.minimized = false;
                 show_pill(matches!(cmd, Cmd::Reopen));
             }
+            Cmd::ToggleBar if self.job.is_some() && matches!(self.view, View::Input) => {
+                self.close_box();
+            }
             Cmd::ToggleBar => {
                 let (view, hide) = toggled(std::mem::replace(&mut self.view, View::Idle));
                 self.view = view;
-                if matches!(self.view, View::Input) {
+                if matches!(self.view, View::Input) && self.job.is_none() {
                     self.runner.warm(lock(&self.cfg).clone());
                 }
                 // the recording indicator cannot be hidden
@@ -1047,7 +1087,9 @@ impl Pill {
                 } else {
                     text
                 };
-                self.job = None;
+                if let Some(job) = self.job.take() {
+                    self.late.extend(job.told.take());
+                }
                 let can_save = outcome
                     .as_ref()
                     .is_some_and(|o| o.status == Status::Done && !o.steps.is_empty());
@@ -1081,9 +1123,9 @@ impl Pill {
                 if let View::Approval(_, tx, _) = &mut self.view
                     && let Some(tx) = tx.take()
                 {
-                    // the click gave Glint the focus: hand it back before the action runs
+                    // the click gave Glint the focus: hand it back before the task goes on
                     let target = self.desktop.target.load(Ordering::Relaxed);
-                    if act == Act::Allow && target != 0 {
+                    if (act == Act::Allow || self.job.is_some()) && target != 0 {
                         glint_win::shell::set_foreground(target);
                     }
                     let _ = tx.send(act == Act::Allow);
@@ -1156,7 +1198,10 @@ impl Pill {
                 }
             }
         }
-        self.desktop.overlay.set_speed(lock(&self.cfg).mouse_speed);
+        let c = lock(&self.cfg);
+        self.desktop
+            .overlay
+            .set_speed(c.mouse_speed, c.action_speed);
     }
 
     /// Header label, body text, text box and buttons of the current view.
@@ -1203,6 +1248,9 @@ impl Pill {
             View::Input => {
                 c.label = s(lang, "pill.idle");
                 c.input = true;
+                if self.job.is_some() {
+                    c.buttons.push((s(lang, "pill.stop"), Act::Stop));
+                }
             }
             View::Busy(step) => {
                 c.label = step.clone();
@@ -1311,6 +1359,15 @@ impl Pill {
         }
         c
     }
+}
+
+/// Hand an instruction to the running job. Gives the header note that says so.
+fn tell(job: &Hooks, lang: &str, line: String, now: f64) -> (String, f64) {
+    let said = crate::actionlog::heard(&line);
+    crate::actionlog::note(&format!("heard: {said}"), "instruction");
+    let note = sf(lang, "told", &[("text", &line)]);
+    job.told.push(line);
+    (note, now + 5.0)
 }
 
 /// The last three steps in words. The newest is "Now" while it runs.
@@ -1429,11 +1486,17 @@ impl eframe::App for Pill {
                 }
             }
         }
-        if let Some(d) = &mut self.dict
-            && let dict::Poll::Stopped(why) = d.poll()
-        {
-            self.dict = None;
-            self.note = why.map(|w| (w, now + 6.0));
+        if let Some(d) = &mut self.dict {
+            let end = d.poll();
+            let held = std::mem::take(&mut d.held);
+            if !held.is_empty() && matches!(self.view, View::Input) {
+                self.text = dict::join(&self.text, &held);
+                self.focus_text = true;
+            }
+            if let dict::Poll::Stopped(why) = end {
+                self.dict = None;
+                self.note = why.map(|w| (w, now + 6.0));
+            }
         }
         if glint_win::keyboard::take_double_esc() {
             // the panic key also closes the microphone
@@ -1449,7 +1512,13 @@ impl eframe::App for Pill {
         {
             self.note = Some((sf(&self.lang(), "update", &[("version", &v)]), now + 8.0));
         }
-        self.poll_live(ctx);
+        self.poll_live();
+        self.start_waiting(ctx);
+        if let Some(job) = &self.job {
+            let typing = matches!(self.view, View::Input);
+            job.told
+                .set_open(typing && glint_win::shell::foreground_is_self());
+        }
         self.watch_poll();
         let working = self.job.is_some() || self.live.is_some() || self.listen.is_some();
         if working != self.working {
@@ -1857,7 +1926,7 @@ impl eframe::App for Pill {
             if self.dict.is_some() {
                 self.dict = None;
             } else {
-                self.view = closed(std::mem::replace(&mut self.view, View::Idle));
+                self.close_box();
             }
         }
         if mic_r.clicked() {
@@ -1872,7 +1941,7 @@ impl eframe::App for Pill {
         }
         if close_r.clicked() {
             // a running task goes on; leaving Input makes the next Ctrl+Space open it again
-            self.view = closed(std::mem::replace(&mut self.view, View::Idle));
+            self.close_box();
             hide_pill();
         }
         // a click on the resting pill opens the text box

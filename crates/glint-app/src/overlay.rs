@@ -4,6 +4,7 @@ use crate::icons::{self, Icon};
 use crate::record::{self, Recording};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect as ERect, Shape, Stroke, Vec2};
+use glint_core::config::ActionSpeed;
 use glint_core::desktop::{Badge, Rect};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -14,7 +15,8 @@ const TITLE: &str = "Glint Overlay";
 const CIRCLE_DRAW_MS: f32 = 300.0;
 const CIRCLE_HOLD_MS: f32 = 4000.0;
 const FADE_MS: f32 = 500.0;
-const CURSOR_IDLE_MS: f32 = 6000.0;
+/// The pointer stays this long at the action speed Balanced.
+const CURSOR_IDLE_MS: u32 = 6000;
 const RING_HOLD_MS: f32 = 5000.0;
 const RING_PULSE_MS: f32 = 2800.0;
 const LIGHT_HOLD_MS: f32 = 150.0;
@@ -98,6 +100,8 @@ pub struct Overlay {
     tx: Sender<(Instant, Msg)>,
     /// Pointer speed bits, 0.5 to 3.
     speed: Arc<AtomicU32>,
+    /// Milliseconds that a resting pointer stays.
+    idle: Arc<AtomicU32>,
     /// Set by the app, used to wake it when a message arrives.
     ctx: egui::Context,
     state: Arc<Mutex<OverlayApp>>,
@@ -105,23 +109,30 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(ctx: &egui::Context, speed: f32) -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
-        let speed = Arc::new(AtomicU32::new(speed.to_bits()));
-        let area = virtual_screen();
-        let state = Arc::new(Mutex::new(OverlayApp::new(rx, speed.clone(), area)));
+        let speed = Arc::new(AtomicU32::new(1f32.to_bits()));
+        let app = OverlayApp::new(rx, speed.clone(), virtual_screen());
+        let idle = app.idle.clone();
+        let state = Arc::new(Mutex::new(app));
         Self {
             tx,
             speed,
+            idle,
             ctx: ctx.clone(),
             state,
             rec: Mutex::new(None),
         }
     }
 
-    pub fn set_speed(&self, speed: f32) {
-        self.speed
-            .store(speed.clamp(0.5, 3.0).to_bits(), Ordering::Relaxed);
+    pub fn set_speed(&self, pointer: f32, actions: ActionSpeed) {
+        let speed = (pointer * actions.glide()).clamp(0.5, 3.0);
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
+        let idle = match actions {
+            ActionSpeed::Deliberate => CURSOR_IDLE_MS * 2,
+            _ => CURSOR_IDLE_MS,
+        };
+        self.idle.store(idle, Ordering::Relaxed);
     }
 
     /// Call once per app pass: the overlay window exists only while there is something to draw.
@@ -293,6 +304,7 @@ struct Timed<T> {
 struct OverlayApp {
     rx: Receiver<(Instant, Msg)>,
     speed: Arc<AtomicU32>,
+    idle: Arc<AtomicU32>,
     area: Rect,
     /// Frames drawn since the window appeared.
     frames: u32,
@@ -319,6 +331,7 @@ impl OverlayApp {
         Self {
             rx,
             speed,
+            idle: Arc::new(AtomicU32::new(CURSOR_IDLE_MS)),
             area,
             frames: 0,
             ppp: 1.0,
@@ -334,6 +347,10 @@ impl OverlayApp {
             taps: Vec::new(),
             pal: Palette::DARK,
         }
+    }
+
+    fn idle_ms(&self) -> f32 {
+        self.idle.load(Ordering::Relaxed) as f32
     }
 
     fn local(&self, x: i32, y: i32) -> Pos2 {
@@ -404,7 +421,7 @@ impl OverlayApp {
         self.lights.retain(|c| ms(c.at) < LIGHT_HOLD_MS + FADE_MS);
         self.taps.retain(|c| ms(c.at) < TAP_MS);
         self.ring.take_if(|r| ms(r.at) >= RING_HOLD_MS + FADE_MS);
-        if ms(self.cursor_touched) >= CURSOR_IDLE_MS + FADE_MS {
+        if ms(self.cursor_touched) >= self.idle_ms() + FADE_MS {
             self.cursor = None;
         }
         changed || count(self) != before
@@ -453,7 +470,7 @@ impl OverlayApp {
             wait = if now < g.end() {
                 0.0
             } else {
-                wait_ms(ms(self.cursor_touched), 0.0, CURSOR_IDLE_MS)
+                wait_ms(ms(self.cursor_touched), 0.0, self.idle_ms())
             };
         }
         // a ring that waits for the pointer needs no check: the glide repaints until then
@@ -644,7 +661,7 @@ impl OverlayApp {
 
         if let Some(g) = &self.cursor {
             let (pos, _) = g.at(now);
-            let a = fade_alpha(ms(self.cursor_touched), CURSOR_IDLE_MS);
+            let a = fade_alpha(ms(self.cursor_touched), self.idle_ms());
             draw_cursor(p, pos / self.ppp, self.scale(pos) * size, a);
         }
     }

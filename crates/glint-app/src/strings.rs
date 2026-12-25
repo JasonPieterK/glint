@@ -43,6 +43,7 @@ const EN: Table = &[
     ("tray_keep", "Keep autonomous after restart"),
     ("busy", "Glint is busy. Stop the task first."),
     ("hk_busy", "{key} is used by another app"),
+    ("told", "Received: {text}"),
     ("hide", "Hide. Ctrl+Space shows Glint again."),
     ("working", "Glint is working"),
     ("update", "Glint {version} is available"),
@@ -69,6 +70,7 @@ const KO: Table = &[
     ("skip", "건너뛰기"),
     ("dismiss", "닫기"),
     ("needs_ok", "승인 필요"),
+    ("told", "받음: {text}"),
 ];
 
 const ZH_HANS: Table = &[
@@ -88,6 +90,7 @@ const ZH_HANS: Table = &[
     ("skip", "跳过"),
     ("dismiss", "关闭"),
     ("needs_ok", "需要确认"),
+    ("told", "已收到：{text}"),
 ];
 
 const ZH_HANT: Table = &[
@@ -107,6 +110,7 @@ const ZH_HANT: Table = &[
     ("skip", "略過"),
     ("dismiss", "關閉"),
     ("needs_ok", "需要確認"),
+    ("told", "已收到：{text}"),
 ];
 
 fn find(tb: Table, key: &str) -> Option<&'static str> {
