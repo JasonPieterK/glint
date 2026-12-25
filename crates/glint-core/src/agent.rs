@@ -1032,7 +1032,7 @@ impl Agent {
             Some(out) => out,
             None if narrow => {
                 let (tokens, tiers) = (&mut tokens, &mut tiers);
-                self.small_loop(plain, done, provider, desktop, hooks, tokens, tiers)
+                self.small_loop(plain, done, lock, provider, desktop, hooks, tokens, tiers)
                     .await
             }
             None => {
@@ -3357,7 +3357,8 @@ mod tests {
                 .await;
             assert_eq!(out.text, t("en", "error.declined"));
             assert_eq!(h.asked.lock().unwrap().len(), 1);
-            assert!(desktop.calls().is_empty());
+            // one look further down, and no text
+            assert_eq!(desktop.calls(), ["scroll down 3"]);
         }
     }
 

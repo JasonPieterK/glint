@@ -130,6 +130,36 @@ run and changed this to 26 and 31 with 9 and 3. Thus the first run is the clean 
 - The 8B model passes 32 of 40 fresh tasks and 48 of 52 others, and it is slower. The 4B model is the better choice.
 - One run for each round. Two runs can differ by one task.
 
+### Second round of the small loop, 2026-12-25
+
+The same computer. "Old" is commit `87fb5a4`. All 162 tasks: the sets above, `unseen` (30) and `last` (40).
+The time is the sum for all tasks, with the waits for the screen.
+
+| Model | Passed, old to new | Wrong actions | Model calls | Input tokens | Time |
+|---|---|---|---|---|---|
+| 2B | 110 to 140 | 48 to 16 | 243 to 141 | 32848 to 29046 | 303 s to 181 s |
+| 4B | 124 to 151 | 26 to 8 | 238 to 141 | 32176 to 29070 | 260 s to 170 s |
+| 8B | not measured, to 149 | to 10 | to 143 | to 29516 | to 177 s |
+
+These totals are not a clean check, because the rules use failures from every set. The clean check is the first run on
+`last`, before any rule used it:
+
+| Model | Passed, old to new | Wrong actions | Input tokens |
+|---|---|---|---|
+| 2B | 19/40 to 27/40 | 21 to 13 | 7873 to 7911 |
+| 4B | 26/40 to 29/40 | 13 to 13 | 7855 to 8143 |
+
+What changed: the model replies `click N`, short examples are in the prompt, the engine scrolls before the first
+question, and the engine does a step without the model when the goal names the control or the text.
+
+No local model gets to 100%:
+
+- `nopattern`, `f-devices` and `z-rec` need "Accept", "Log out of all other sessions" and "Record screen". The loop
+  does not offer a control with that risk, thus these tasks fail by design.
+- The other failures are errors of meaning, for example "Check-in" for "print this ticket". A second question with the
+  list in reverse order did not find them: the model gave the same wrong answer again for most of them.
+- The 4B model on the CPU is not measured. The Ollama file did not give valid replies in `llama-server`.
+
 ## Hard set (ChatGPT, gpt-5.6-luna)
 
 Ten long tasks over five programs of a PC that exists only in memory: mail, a budget sheet, a calendar, a shop and

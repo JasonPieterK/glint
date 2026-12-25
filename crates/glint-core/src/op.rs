@@ -474,7 +474,19 @@ pub(crate) async fn await_change(
 // ---------------------------------------------------------------- act
 
 /// The last verified click, for "do the same for the next one".
+#[cfg(not(test))]
 static LAST: Mutex<Option<(String, Control)>> = Mutex::new(None);
+// tests run at the same time, so each one gets its own
+#[cfg(test)]
+thread_local!(static LAST: Mutex<Option<(String, Control)>> = const { Mutex::new(None) });
+
+fn last<T>(f: impl FnOnce(&mut Option<(String, Control)>) -> T) -> T {
+    let run = |m: &Mutex<_>| f(&mut m.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    return LAST.with(run);
+    #[cfg(not(test))]
+    run(&LAST)
+}
 
 pub(crate) struct Run<'a> {
     pub d: &'a dyn Desktop,
@@ -583,7 +595,7 @@ impl Agent {
         // by name, so a saved workflow can replay it
         run.steps.pop();
         run.steps.push(format!("click {}", now.name));
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((app.clone(), now.clone()));
+        last(|l| *l = Some((app.clone(), now.clone())));
         if takes_text(&now.role) {
             return Some(Ok("the field has focus".into()));
         }
@@ -779,7 +791,7 @@ impl Agent {
 
     /// The same kind of control after the one clicked last.
     async fn click_next(&self, run: &mut Run<'_>) -> Acted {
-        let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let last = last(|l| l.clone());
         let Some((_, last)) = last.filter(|(app, _)| *app == crate::agent::front_app(run.d)) else {
             return Some(Err(
                 "I have no earlier click in this window to repeat.".into()

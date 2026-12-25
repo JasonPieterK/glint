@@ -737,7 +737,7 @@ async fn the_model_hears_the_result_and_done_needs_proof() {
     }
     let model = Early(Weak::default());
     let out = agent()
-        .run("go to network adapter", &model, &pc, &Hooks::default())
+        .run("go to networks adapter", &model, &pc, &Hooks::default())
         .await;
     assert_eq!(out.status, Status::Stopped);
     assert!(out.text.contains("adapter"), "{}", out.text);
