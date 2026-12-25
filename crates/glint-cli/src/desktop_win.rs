@@ -73,6 +73,21 @@ impl Desktop for WinDesktop {
     fn screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
         capture::capture_monitor(monitor).map_err(e)
     }
+    fn glance(&self) -> Option<Vec<u8>> {
+        capture::glance(apps::foreground()?.rect)
+    }
+    fn window_titles(&self) -> Vec<String> {
+        apps::list_windows()
+            .into_iter()
+            .map(|w| format!("{} {}", w.title, w.process_name))
+            .collect()
+    }
+    fn front(&self) -> Option<isize> {
+        apps::foreground().map(|w| w.hwnd)
+    }
+    fn focus(&self, window: isize) {
+        glint_win::shell::set_foreground(window);
+    }
     fn crop(&self, r: Rect) -> DResult<Vec<u8>> {
         capture::capture_crop(win_rect(r)).map_err(e)
     }

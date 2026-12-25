@@ -2,6 +2,7 @@
 mod bench;
 mod desktop_win;
 mod doctor;
+mod measure;
 
 use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -101,6 +102,11 @@ enum Cmd {
         /// Give the model at `--url` the full agent loop with screenshots.
         #[arg(long, requires = "url")]
         full: bool,
+    },
+    /// Time how long one look at the current desktop takes. Sends no input, keeps no picture.
+    Measure {
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..))]
+        runs: u16,
     },
     /// Saved workflows.
     Workflow {
@@ -704,6 +710,10 @@ fn main() -> std::process::ExitCode {
             model,
             full,
         } => bench_cmd(json, provider, out, llama_dir, url.zip(model), full),
+        Cmd::Measure { runs } => measure::run(runs.into()).map(|(text, value)| {
+            emit(json, value, text);
+            0
+        }),
         Cmd::Workflow { action } => workflow(json, action),
         Cmd::Config { action } => config_cmd(json, action),
     };

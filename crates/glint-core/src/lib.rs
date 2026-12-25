@@ -12,6 +12,8 @@ pub mod config;
 pub mod desktop;
 pub mod free;
 pub mod i18n;
+#[cfg(test)]
+mod loop_tests;
 pub mod op;
 #[cfg(test)]
 mod op_tests;

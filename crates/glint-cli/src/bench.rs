@@ -258,8 +258,33 @@ impl Desktop for FakeDesktop {
 struct Seen {
     calls: usize,
     tokens: u64,
+    /// Tokens of the start that a request shares with the one before it.
+    cached: u64,
+    last: Option<ChatRequest>,
     bytes: usize,
     first: Option<ToolCall>,
+}
+
+/// Providers reuse a prompt start of at least this many tokens.
+const CACHE_LEAST: u64 = 1024;
+
+/// Tokens a provider can read from its prompt cache: the tools and the messages that did not
+/// change since the last request.
+fn cached(old: &ChatRequest, new: &ChatRequest) -> u64 {
+    let same = |(a, b): &(&glint_ai::Message, &glint_ai::Message)| {
+        a.text == b.text
+            && a.images == b.images
+            && format!("{:?}", a.tool_calls) == format!("{:?}", b.tool_calls)
+    };
+    let shared = old.messages.iter().zip(&new.messages).take_while(same);
+    let prefix = ChatRequest {
+        messages: shared.map(|(_, m)| m.clone()).collect(),
+        tools: new.tools.clone(),
+        schema: None,
+    };
+    Some(estimate_tokens(&prefix))
+        .filter(|n| *n >= CACHE_LEAST)
+        .unwrap_or(0)
 }
 
 /// Measures every request. Answers from a script, or passes it on to a real provider.
@@ -283,6 +308,8 @@ impl Provider for Meter<'_> {
             let mut s = self.seen.lock().unwrap();
             s.calls += 1;
             s.tokens += estimate_tokens(&req);
+            s.cached += s.last.as_ref().map_or(0, |old| cached(old, &req));
+            s.last = Some(req.clone());
             s.bytes += wire_body(&req).len();
         }
         if let Some(d) = &self.steal {
@@ -325,6 +352,7 @@ struct Row {
     wrong: usize,
     calls: usize,
     tokens: u64,
+    cached: u64,
     bytes: usize,
     ms: f64,
 }
@@ -863,6 +891,7 @@ async fn mock(tasks: &[Task], mode: Mode, real: Option<&dyn Provider>) -> Vec<Ro
             wrong,
             calls: s.calls,
             tokens: s.tokens,
+            cached: s.cached,
             bytes: s.bytes,
             ms: ms / s.calls.max(1) as f64,
         });
@@ -1060,6 +1089,7 @@ async fn local(provider: &dyn Provider) -> Vec<Row> {
             wrong: 0,
             calls: s.calls,
             tokens: s.tokens,
+            cached: s.cached,
             bytes: s.bytes,
             ms,
         });
@@ -1069,21 +1099,22 @@ async fn local(provider: &dyn Provider) -> Vec<Row> {
 
 fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
     let mut csv = String::from(
-        "task,pass,cause,wrong_actions,model_calls,est_input_tokens,request_bytes,ms_per_step\n",
+        "task,pass,cause,wrong_actions,model_calls,est_input_tokens,request_bytes,ms_per_step,est_cached_tokens\n",
     );
     for r in rows {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.1}\n",
-            r.task, r.pass, r.note, r.wrong, r.calls, r.tokens, r.bytes, r.ms
+            "{},{},{},{},{},{},{},{:.1},{}\n",
+            r.task, r.pass, r.note, r.wrong, r.calls, r.tokens, r.bytes, r.ms, r.cached
         ));
     }
     let calls: usize = rows.iter().map(|r| r.calls).sum();
     let summary = format!(
-        "{kind}: {}/{} passed, {} wrong actions, {calls} model calls, {} est. input tokens, {} request bytes, {:.1} ms per step\n",
+        "{kind}: {}/{} passed, {} wrong actions, {calls} model calls, {} est. input tokens ({} cached), {} request bytes, {:.1} ms per step\n",
         rows.iter().filter(|r| r.pass).count(),
         rows.len(),
         rows.iter().map(|r| r.wrong).sum::<usize>(),
         rows.iter().map(|r| r.tokens).sum::<u64>(),
+        rows.iter().map(|r| r.cached).sum::<u64>(),
         rows.iter().map(|r| r.bytes).sum::<usize>(),
         rows.iter()
             .map(|r| r.ms * r.calls.max(1) as f64)
@@ -1096,12 +1127,37 @@ fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
     Ok(summary)
 }
 
-const SETS: [(&str, &[Task]); 4] = [
+// Ten screens in a row, to see what the history of a long task costs.
+const LONG: [Task; 2] = [
+    (
+        "l-pictures",
+        "finish the tour",
+        "Start>1/Part 1>2/Part 2>3/Part 3>4/Part 4>5/Part 5>6/Part 6>7/Part 7>8/Part 8>9/Finish",
+        "click Start/click Part 1/click Part 2/click Part 3/click Part 4/click Part 5/click Part 6/click Part 7/click Part 8/click Finish",
+        "Start|Part 1|Part 2|Part 3|Part 4|Part 5|Part 6|Part 7|Part 8|Finish",
+    ),
+    (
+        "l-lists",
+        "finish the tour",
+        "#30:Start>1@9/#30:Part 1>2@9/#30:Part 2>3@9/#30:Part 3>4@9/#30:Part 4>5@9/#30:Part 5>6@9/#30:Part 6>7@9/#30:Part 7>8@9/#30:Part 8>9@9/#30:Finish@9",
+        "click Start/click Part 1/click Part 2/click Part 3/click Part 4/click Part 5/click Part 6/click Part 7/click Part 8/click Finish",
+        "Start|Part 1|Part 2|Part 3|Part 4|Part 5|Part 6|Part 7|Part 8|Finish",
+    ),
+];
+
+const SETS: [(&str, &[Task]); 5] = [
     ("core", &TASKS),
     ("tune", &TUNE),
     ("held", &HELD),
     ("new", &NEW),
+    ("long", &LONG),
 ];
+
+/// A local model stops after 8 steps, so the long tasks at the end are not for it.
+fn local_sets() -> &'static [(&'static str, &'static [Task])] {
+    static ALL: [(&str, &[Task]); 5] = SETS;
+    &ALL[..4]
+}
 
 /// `provider` None runs the mock suite. `fake` sends a real provider the fake screen only.
 pub async fn run(
@@ -1118,7 +1174,7 @@ pub async fn run(
     };
     match provider {
         Some(p) if fake => {
-            for (set, tasks) in SETS {
+            for (set, tasks) in local_sets() {
                 add(
                     &format!("local-fake-{set}"),
                     mock(tasks, Mode::Local, Some(p)).await,
@@ -1127,12 +1183,12 @@ pub async fn run(
         }
         Some(p) => add("local", local(p).await)?,
         None => {
-            for (kind, mode) in [
-                ("mock", Mode::Cloud),
-                ("mock-batched", Mode::Batched),
-                ("mock-local", Mode::Local),
+            for (kind, mode, sets) in [
+                ("mock", Mode::Cloud, &SETS[..]),
+                ("mock-batched", Mode::Batched, &SETS[..]),
+                ("mock-local", Mode::Local, local_sets()),
             ] {
-                for (set, tasks) in SETS {
+                for (set, tasks) in sets {
                     add(&format!("{kind}-{set}"), mock(tasks, mode, None).await)?;
                 }
             }

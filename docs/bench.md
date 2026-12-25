@@ -4,6 +4,7 @@ Commands:
 
 ```
 glint-cli bench                    # mock suite, no model, no real input
+glint-cli measure --runs 20        # p50 and p95 of controls and capture; sends no input, saves no picture
 glint-cli bench --provider local-fake # llama-server on the fake desktop, or --url and --model
 glint-cli bench --provider local   # llama-server + Qwen3VL-2B, reads the screen, sends no input
 ```

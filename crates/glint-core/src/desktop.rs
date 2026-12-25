@@ -93,6 +93,9 @@ impl Dir {
     }
 }
 
+/// A picture on its way. Drop it when it is not needed.
+pub type Shot<'a> = Box<dyn FnOnce() -> DResult<Vec<u8>> + Send + 'a>;
+
 /// The error of a desktop that has no instant system commands.
 pub const NO_SYSTEM: &str = "This desktop cannot run system commands.";
 
@@ -104,6 +107,10 @@ pub trait Desktop: Send + Sync {
     /// The frame for the text agent. Override to send fewer pixels than `screenshot`.
     fn agent_screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
         self.screenshot(monitor)
+    }
+    /// Begin `agent_screenshot`. Override to take the picture while the caller does other work.
+    fn start_shot(&self, monitor: usize) -> Shot<'_> {
+        Box::new(move || self.agent_screenshot(monitor))
     }
     /// JPEG of a part of the screen.
     fn crop(&self, rect: Rect) -> DResult<Vec<u8>>;
@@ -126,6 +133,11 @@ pub trait Desktop: Send + Sync {
     }
     /// A fingerprint of the pixels in a rectangle, to see whether an action changed them.
     fn pixels(&self, _rect: Rect) -> Option<u64> {
+        None
+    }
+    /// A coarse gray picture of the front window, cheap enough to poll. Compared only, never kept
+    /// or sent. None when this desktop has no pixels.
+    fn glance(&self) -> Option<Vec<u8>> {
         None
     }
     /// Main color of a rectangle, as red, green, blue.
@@ -175,6 +187,18 @@ pub trait Desktop: Send + Sync {
     }
     /// True when the user pressed a key in the last `ms` milliseconds. Mouse moves do not count.
     fn user_active_since(&self, ms: u64) -> bool;
+    /// True when the user used the keyboard or the mouse in the last `ms` milliseconds.
+    fn user_input_since(&self, ms: u64) -> bool {
+        self.user_active_since(ms)
+    }
+    /// The front window, for `focus`.
+    fn front(&self) -> Option<isize> {
+        None
+    }
+    /// Give a window from `front` the keyboard again.
+    fn focus(&self, _window: isize) {}
+    /// One line of step times for the action log. It holds no text of the user.
+    fn timing(&self, _line: &str) {}
     /// Run an instant system command. Only a real desktop does it.
     fn system(&self, _cmd: &crate::cmd_system::SysCmd) -> DResult<String> {
         Err(NO_SYSTEM.into())

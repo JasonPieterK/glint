@@ -5,10 +5,7 @@ use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Tool};
 use serde_json::json;
 use std::time::Duration;
-
-/// How long a batched step waits for its control to show up.
-const SETTLE: Duration = Duration::from_millis(100);
-const SETTLE_TRIES: u32 = 15;
+use tokio::time::Instant;
 
 fn words(text: &str) -> String {
     let filler = ["the", "a", "an", "button", "link", "tab"];
@@ -139,7 +136,8 @@ pub async fn local_pick(
 /// Fresh controls that hold `name`, waiting a little for the screen to catch up.
 pub async fn wait_for(d: &dyn Desktop, name: &str) -> Option<Vec<Control>> {
     let name = name.to_lowercase();
-    for _ in 0..SETTLE_TRIES {
+    let limit = Instant::now() + SHOW_UP;
+    loop {
         let controls = d.controls().unwrap_or_default();
         if controls
             .iter()
@@ -147,9 +145,11 @@ pub async fn wait_for(d: &dyn Desktop, name: &str) -> Option<Vec<Control>> {
         {
             return Some(controls);
         }
-        tokio::time::sleep(SETTLE).await;
+        if Instant::now() >= limit {
+            return None;
+        }
+        tokio::time::sleep(POLL).await;
     }
-    None
 }
 
 /// What a click can change: the front window and its controls.
@@ -159,25 +159,147 @@ pub fn screen(d: &dyn Desktop) -> Screen {
     (d.foreground().ok(), d.controls().unwrap_or_default())
 }
 
+/// A screen with a coarse picture of it and the time it was read.
+#[derive(Clone, Debug)]
+pub struct Look {
+    pub screen: Screen,
+    pub(crate) glance: Option<Vec<u8>>,
+    at: Instant,
+}
+
+impl Look {
+    pub fn new(d: &dyn Desktop) -> Look {
+        // the picture first: a change while the list is read then shows as a difference
+        let look = Look::with(d, Vec::new());
+        Look {
+            screen: (look.screen.0, d.controls().unwrap_or_default()),
+            ..look
+        }
+    }
+
+    /// The screen as it is now, where the list was read a moment ago.
+    pub fn with(d: &dyn Desktop, controls: Vec<Control>) -> Look {
+        Look {
+            at: Instant::now(),
+            glance: d.glance(),
+            screen: (d.foreground().ok(), controls),
+        }
+    }
+
+    /// True while this look still shows the live screen, so its list can stand in for a new one.
+    pub fn holds(&self, d: &dyn Desktop) -> bool {
+        self.at.elapsed() < REUSE
+            && d.foreground().ok() == self.screen.0
+            && !differs(&self.glance, &d.glance())
+    }
+}
+
+/// True when two glances show a real change. A text cursor that blinks touches one or two cells
+/// a little, so that does not count.
+pub fn differs(a: &Option<Vec<u8>>, b: &Option<Vec<u8>>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return a.is_some() != b.is_some();
+    };
+    let by = |least: u8| {
+        a.iter()
+            .zip(b)
+            .filter(move |(x, y)| x.abs_diff(**y) >= least)
+            .count()
+    };
+    a.len() != b.len() || by(24) >= 1 || by(6) >= 3
+}
+
 const POLL: Duration = Duration::from_millis(100);
+/// How long a batched step waits for its control to show up.
+const SHOW_UP: Duration = Duration::from_millis(1500);
+const PIXEL_POLL: Duration = Duration::from_millis(40);
+/// Pixels show most changes. The list is read this often to find the others.
+pub(crate) const LIST_EVERY: Duration = Duration::from_millis(400);
+/// A video never holds still: after this long the control list decides.
+const RESTLESS: Duration = Duration::from_millis(400);
+/// A look older than this is never used again.
+const REUSE: Duration = Duration::from_secs(1);
 
 /// Poll until the screen differs from `before`, then until it holds still. False when nothing
-/// changed in `max_ms`.
+/// changed in `max_ms`. Reads the window and the list only, so a spinner does not end it.
 pub async fn wait_change(d: &dyn Desktop, before: &Screen, max_ms: u64) -> bool {
-    let mut last: Option<Screen> = None;
-    for _ in 0..max_ms / 100 {
+    let limit = Instant::now() + Duration::from_millis(max_ms);
+    list_change(d, before, limit).await.0
+}
+
+async fn list_change(d: &dyn Desktop, before: &Screen, limit: Instant) -> (bool, Look) {
+    let mut last: Option<Look> = None;
+    loop {
         tokio::time::sleep(POLL).await;
-        let now = screen(d);
-        if let Some(l) = &last {
-            if *l == now {
-                return true;
-            }
-            last = Some(now);
-        } else if now != *before {
+        let now = Look::new(d);
+        let still = last.as_ref().is_some_and(|l| l.screen == now.screen);
+        let changed = last.is_some() || now.screen != *before;
+        if still || Instant::now() >= limit {
+            return (changed, now);
+        }
+        if changed {
             last = Some(now);
         }
     }
-    last.is_some()
+}
+
+/// Look again until two looks in a row are equal, or until `limit`.
+pub async fn hold_still(d: &dyn Desktop, mut last: Look, limit: Instant) -> Look {
+    while Instant::now() < limit {
+        tokio::time::sleep(POLL).await;
+        let now = Look::new(d);
+        let still = now.screen == last.screen;
+        last = now;
+        if still {
+            break;
+        }
+    }
+    last
+}
+
+/// After an action: wait for its effect, then for the screen to hold still, `max_ms` in total.
+/// Gives false when nothing changed, and the last look for the next step. The pixels are watched
+/// between reads of the list, so a canvas or a video that lists no change still counts.
+pub async fn settle_after(d: &dyn Desktop, before: &Look, max_ms: u64) -> (bool, Look) {
+    let limit = Instant::now() + Duration::from_millis(max_ms);
+    if before.glance.is_none() {
+        return list_change(d, &before.screen, limit).await;
+    }
+    let mut last = before.glance.clone();
+    let mut moved: Option<Instant> = None;
+    let mut next_list = Instant::now() + LIST_EVERY;
+    loop {
+        tokio::time::sleep(PIXEL_POLL).await;
+        let glance = d.glance();
+        let now = Instant::now();
+        let calm = !differs(&last, &glance);
+        if moved.is_none()
+            && (differs(&before.glance, &glance) || d.foreground().ok() != before.screen.0)
+        {
+            moved = Some(now);
+        }
+        last = glance;
+        if let Some(since) = moved {
+            if !calm && now - since < RESTLESS && now < limit {
+                continue;
+            }
+            let found = Look::new(d);
+            if calm && found.screen != before.screen {
+                return (true, found);
+            }
+            // The list is late, still changing, or never tells. One more look at the least.
+            let limit = limit.max(Instant::now() + POLL);
+            return (true, hold_still(d, found, limit).await);
+        }
+        if now >= next_list || now >= limit {
+            let found = Look::new(d);
+            let changed = found.screen != before.screen;
+            if changed || now >= limit {
+                return (changed, found);
+            }
+            next_list = Instant::now() + LIST_EVERY;
+        }
+    }
 }
 
 /// Index in `fresh` of the control that was at `i` in `seen`. Same name, role and order among
