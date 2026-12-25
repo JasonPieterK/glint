@@ -7,17 +7,20 @@ State: 2026-12-22.
 | Service | Glint id | Default model | Reasoning or speed | Key env (Glint reads) | Key test |
 |---|---|---|---|---|---|
 | chatgpt | chatgpt | account default | effort low; speed Standard, Priority, Ultrafast | none (sign in) | model is in the account list |
-| openai | openai | gpt-6.1-terra | reasoning effort low | OPENAI_API_KEY | GET /models/{model} |
+| openai | openai | gpt-6.1-terra | reasoning effort low; speed Standard or Fast (double price) | OPENAI_API_KEY | GET /models/{model} |
 | google | gemini | gemini-4-neon | thinking level low (Gemini 3 and later) | GEMINI_API_KEY | GET /models/{model} |
 | openrouter | openrouter | openai/gpt-6.1-terra | effort low for openai/gpt-6*, gemini-3.5-flash, gemini-4-neon | OPENROUTER_API_KEY | GET /key |
 | vercel | vercel | openai/gpt-6.1-terra | none | AI_GATEWAY_API_KEY | GET /credits |
 | deepseek | deepseek | deepseek-flash | thinking disabled | DEEPSEEK_API_KEY | GET /models |
 | trustedrouter | trustedrouter | anthropic/claude-haiku-5.5 | none | TRUSTEDROUTER_API_KEY | one request with max_tokens 1 |
 | custom | custom | none | none | GLINT_CUSTOM_API_KEY | picture test (red, blue) |
-| on this PC | local | qwen3-vl-2b | thinking off, temperature 0 | none | start the server |
+| on this PC | local | qwen3-vl-2b | thinking off, temperature 0; Ollama also gets a closed thinking block | none | start the server |
 
 Each key variable `X` except the custom one also reads as `GLINT_X`. The order is `X`, `GLINT_X`.
 A variable wins over a saved key. Settings does not save a key while a variable is active.
+
+Glint opens the connection to the provider when the user presses the hotkey, so the first step starts sooner.
+It sends no task and no screen then, and it does not connect before the user agrees to the data page.
 
 ## Model list filters
 

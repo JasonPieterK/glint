@@ -17,7 +17,9 @@ Glint is a free, open-source program that runs on your Windows PC.
 
 ## Data that goes to the AI provider
 
-You select the provider in Settings and use your own account or key. Glint can send these items:
+You select the provider in Settings and use your own account or key. Before the first request to a provider, Glint shows
+what it sends and asks for your agreement. Without your agreement, the Glint app sends nothing to that provider. The
+command line tool `glint-cli` does not ask. Glint can send these items:
 
 | Item | When |
 |---|---|
