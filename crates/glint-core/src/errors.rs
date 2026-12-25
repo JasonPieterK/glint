@@ -610,7 +610,7 @@ pub static CODES: &[Code] = &[
         "next.look",
         true,
         &[
-            "The control is covered, off screen or gone. Nothing was clicked.",
+            crate::desktop::NOT_CLICKED,
             "Bad control id.",
             "No control number {}.",
             "The switch is gone.",

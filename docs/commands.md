@@ -133,7 +133,7 @@ If another program uses the dictation hotkey, Glint tries `ctrl+alt+d`, `ctrl+al
 
 ## Live mode
 
-Press `ctrl+alt+l`, use the voice button on the pill, or use the tray menu. The microphone stays open.
+Press `ctrl+alt+l`, or use the voice button on the pill. The microphone stays open.
 A pause of 0.6 s ends an utterance, and Glint runs it as a command. A new utterance waits for the running task.
 Say "stop", "berhenti" or "cancel" to stop the task. Mute stops listening only. Press Esc twice to stop all.
 Live mode asks for approval like typed commands do. With Autonomous mode on, it still asks before a payment, a saved secret, a PowerShell line, and a delete or close unless you turned that off. A spoken "yes" does not approve.
@@ -155,6 +155,7 @@ The list of refused words is a second net, not a sandbox. Read the line before y
 
 These commands move and close app windows. English and Indonesian.
 
+- `split all my windows on my first monitor`, `split all windows`, `bagi semua jendela di layar 2`. Each open window of that monitor gets a part of the screen, up to 12. Minimized windows stay minimized.
 - `split chrome and claude`, `bagi chrome dan claude`. Add `on my first monitor`, `on monitor 2`, `di layar 2`.
   `horizontally` or `side by side` puts them left and right. `vertically` or `atas bawah` puts them top and bottom.
   With neither, a portrait monitor uses top and bottom. You can name 2 to 4 apps.
@@ -182,7 +183,7 @@ The primary monitor is monitor 1. The others count from left to right.
 
 These commands use no AI model. English and Indonesian.
 
-- Theme and look: `dark mode`, `light mode` (`mode gelap`, `mode terang`). `turn on|off` `transparency`, `animations`, `night light`.
+- Theme and look: `dark mode`, `light mode` (`mode gelap`, `mode terang`), also with `turn on|off`. `turn on|off` `transparency`, `animations`, `night light`.
 - Brightness: `brightness 50`, `brightness up|down`. Only a built-in screen supports it.
 - Switches: `turn on|off` `wifi`, `bluetooth`, `do not disturb`, `airplane mode`, `hotspot`, `taskbar auto hide`.
 - Taskbar and Explorer: `center the taskbar`, `taskbar left`, `show|hide file extensions`, `show|hide hidden files`, `show|hide desktop icons`.
@@ -202,6 +203,8 @@ Night light, do not disturb, airplane mode and hotspot use the switch in the Set
 - `pause music`, `resume`, `next song`, `previous song`, `stop all media`, `what is playing`, `skip forward 30 seconds`, `rewind 10 seconds`.
 - `volume 40`, `max volume`, `spotify volume 30`, `mute chrome`, `unmute chrome`. `volume up|down` and `mute` work as before.
 - `switch output to <device name>`, `switch mic to <device name>`, `mute mic`, `unmute mic`, `mic status`.
+- `go to youtube and search for jazz` searches on YouTube. `open chrome, go to youtube, then search for jazz` does it in Chrome.
+- `open the website agoda` searches the web for the name. With an address (`agoda.com`) it opens the address.
 - `play <song> on spotify` opens the search in Spotify. Glint does not press play. `play <song> on youtube` opens the results page.
 
 ## Status

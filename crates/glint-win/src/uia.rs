@@ -26,7 +26,7 @@ const SCAN_MS: u32 = 3000;
 const ACT_MS: u32 = 20_000;
 
 /// Message of a click that was refused, so no caller retries it with a blind mouse click.
-pub const NOT_CLICKED: &str = "The control is covered, off screen or gone. Nothing was clicked.";
+pub const NOT_CLICKED: &str = "The control is covered, off screen or gone. Nothing was clicked. If a dialog covers it, answer or close the dialog first.";
 
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -458,7 +458,9 @@ impl Uia {
 }
 
 /// Read on a thread of its own: a call into a hung program can block for many seconds.
-fn probe(read: impl FnOnce(&IUIAutomation) -> Option<Found> + Send + 'static) -> Option<Found> {
+fn probe<T: Send + 'static>(
+    read: impl FnOnce(&IUIAutomation) -> Option<T> + Send + 'static,
+) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(uia) = Uia::new() {
@@ -486,6 +488,22 @@ fn found(el: &IUIAutomationElement) -> Option<Found> {
 pub fn focused() -> Option<Found> {
     // SAFETY: COM call on an interface we own.
     probe(|auto| found(&unsafe { auto.GetFocusedElement() }.ok()?))
+}
+
+/// Text of the field with the keyboard. None for a password field.
+pub fn focused_value() -> Option<String> {
+    probe(|auto| {
+        // SAFETY: COM calls on interfaces we own.
+        unsafe {
+            let el = auto.GetFocusedElement().ok()?;
+            if el.CurrentIsPassword().ok()?.as_bool() {
+                return None;
+            }
+            let p: IUIAutomationValuePattern = pattern(&el, UIA_ValuePatternId)?;
+            let v = p.CurrentValue().ok()?;
+            Some(String::from_utf16_lossy(&v))
+        }
+    })
 }
 
 /// The element under a point, with the name of the button or link around it.

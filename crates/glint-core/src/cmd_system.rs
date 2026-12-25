@@ -244,6 +244,9 @@ fn switch(text: &str) -> Option<SysCmd> {
     if ["dark mode", "mode gelap"].contains(&name) {
         return Some(SysCmd::Dark(on));
     }
+    if ["light mode", "mode terang"].contains(&name) {
+        return Some(SysCmd::Dark(!on));
+    }
     SWITCHES
         .iter()
         .find(|(_, names)| names.contains(&name))

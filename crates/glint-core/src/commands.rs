@@ -176,7 +176,7 @@ fn strip_tails<'a>(mut s: &'a str, tails: &[&str]) -> &'a str {
 /// Lowercase, no end punctuation, no polite words.
 pub(crate) fn spoken(input: &str) -> String {
     let s = clean(input).to_ascii_lowercase();
-    let mut s = s.trim_end_matches(['.', '!', '?']).trim();
+    let mut s = s.trim_end_matches(['.', '!', '?', ',', ';']).trim();
     let tails = [
         " please",
         " pls",
@@ -581,6 +581,11 @@ fn parse_web(input: &str) -> Option<Command> {
         .find_map(|p| rest_of(input, p))
         .map(|a| rest_of(a, "the ").unwrap_or(a))
         .or(glued)
+        // "open the website agoda", "go to youtube"
+        .map(|a| {
+            let named = ["website ", "web site ", "site ", "situs "];
+            named.iter().find_map(|p| rest_of(a, p)).unwrap_or(a)
+        })
         // "google.com dong": the shell would run "google.com" as a DOS program
         .map(|a| {
             strip_tails(
@@ -590,8 +595,55 @@ fn parse_web(input: &str) -> Option<Command> {
                 ],
             )
         })
-        .and_then(address)
+        .and_then(|a| address(a).or_else(|| (!input_opens(input)).then(|| home(a))?))
         .map(Command::OpenUrl)
+}
+
+/// "open X" can mean an app with the name of a site: `local` decides that with the app list.
+fn input_opens(input: &str) -> bool {
+    ["open ", "buka "]
+        .iter()
+        .any(|p| rest_of(input, p).is_some())
+}
+
+/// The home page of a site that people name without ".com".
+fn home(name: &str) -> Option<String> {
+    let site = SITES.iter().find(|s| s.0.eq_ignore_ascii_case(name))?;
+    Some(site.1.to_string())
+}
+
+/// The site of a home page: "https://youtube.com" and "https://www.youtube.com/" are the same.
+fn site_of(url: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    fn bare(u: &str) -> &str {
+        let u = u.trim_end_matches('/').trim_start_matches("https://");
+        u.trim_start_matches("www.")
+    }
+    SITES.iter().find(|s| bare(s.1) == bare(url))
+}
+
+/// "go to youtube, then search for x": the search belongs to the site that opened before it.
+/// None when that site is not in `SITES`: a web search would leave the page the user named.
+fn join_site(cmds: Vec<Command>) -> Option<Vec<Command>> {
+    const WEB: &str = "https://www.google.com/search?q=";
+    let mut out: Vec<Command> = Vec::new();
+    for cmd in cmds {
+        if let (Some(Command::OpenUrl(page)), Command::OpenUrl(next)) = (out.last(), &cmd) {
+            let site = site_of(page);
+            let url = match (site, next.strip_prefix(WEB)) {
+                (Some(s), Some(q)) => Some(format!("{}{q}", s.2)),
+                (Some(s), None) if next.starts_with(s.2) => Some(next.clone()),
+                (None, Some(_)) if !is_known_site(page) => return None,
+                _ => None,
+            };
+            if let Some(url) = url {
+                out.pop();
+                out.push(Command::OpenUrl(url));
+                continue;
+            }
+        }
+        out.push(cmd);
+    }
+    Some(out)
 }
 
 /// The text after "type" or "ketik".
@@ -662,8 +714,24 @@ pub fn parse(input: &str) -> Option<Command> {
     ) {
         return Some(Command::Screenshot);
     }
+    // the browser, not a web search for "chrome"
+    if text == "google chrome" {
+        return Some(Command::Open(text));
+    }
     if let Some(c) = parse_web(input) {
         return Some(c);
+    }
+    // "open the website agoda": without an address, a web search finds it
+    if let Some(site) = [
+        "open the website ",
+        "open website ",
+        "go to the website ",
+        "buka situs ",
+    ]
+    .iter()
+    .find_map(|p| rest_of(input, p))
+    {
+        return search_url("https://www.google.com/search?q=", site);
     }
     if text == "show numbers" || text == "show number" {
         return Some(Command::ShowNumbers);
@@ -884,6 +952,7 @@ pub fn parse_chain(input: &str, is_app: &dyn Fn(&str) -> bool) -> Option<Vec<Com
     if out.len() < 2 || out.iter().any(Command::always_asks) {
         return None;
     }
+    let mut out = join_site(out)?;
     // "open chrome and search for x": the address goes to that browser, not the default one
     let mut i = 0;
     while i + 1 < out.len() {
@@ -914,7 +983,9 @@ pub fn parse_lead<'a>(input: &'a str, is_app: &dyn Fn(&str) -> bool) -> Option<(
         }
         let part = words[..end].join(" ");
         let cmd = local(part.trim_end_matches([',', ';']), is_app)?;
-        let known = matches!(&cmd, Command::Open(n) if is_app(n) || crate::catalog::is_common(n));
+        // an address in the words of the user is as sure as an installed app
+        let known = matches!(&cmd, Command::OpenUrl(u) if !u.contains('?'))
+            || matches!(&cmd, Command::Open(n) if is_app(n) || crate::catalog::is_common(n));
         let next = words[end..].iter().find(|w| !is_join(w))?;
         known.then(|| (cmd, &input[at(next)..]))
     })
@@ -1634,5 +1705,59 @@ mod tests {
         ] {
             assert_eq!(parse_step(&c.to_line().unwrap()), Some(c));
         }
+    }
+
+    /// Lines from a real log that went to the model and failed or took a minute.
+    #[test]
+    fn lines_from_the_log_need_no_model() {
+        let app = |n: &str| ["chrome", "google chrome"].contains(&n);
+        let url = |u: &str| Command::OpenUrl(u.into());
+        let yt = |q: &str| format!("https://www.youtube.com/results?search_query={q}");
+        for (line, want) in [
+            ("go to youtube and search for jpcc", vec![url(&yt("jpcc"))]),
+            (
+                "go to youtube.com then search for jpcc",
+                vec![url(&yt("jpcc"))],
+            ),
+            (
+                "open chrome, go to youtube, then search for the top ai models on youtube",
+                vec![Command::OpenIn("chrome".into(), yt("the+top+ai+models"))],
+            ),
+            (
+                "google chrome then search for chicken",
+                vec![Command::OpenIn(
+                    "google chrome".into(),
+                    "https://www.google.com/search?q=chicken".into(),
+                )],
+            ),
+        ] {
+            assert_eq!(parse_chain(line, &app), Some(want), "{line}");
+        }
+        // a web search would leave the shop
+        assert_eq!(
+            parse_chain("go to amazon.com and search for shoes", &app),
+            None
+        );
+        assert_eq!(
+            local("go to youtube", &app),
+            Some(url("https://www.youtube.com"))
+        );
+        assert_eq!(
+            local("open the website agoda", &app),
+            Some(url("https://www.google.com/search?q=agoda"))
+        );
+        let dark = |on| Some(Command::System(crate::cmd_system::SysCmd::Dark(on)));
+        assert_eq!(local("turn off light mode,", &app), dark(true));
+        assert_eq!(local("turn on light mode", &app), dark(false));
+        assert_eq!(
+            parse_lead(
+                "go to apple.com and go to the page of the latest iphone",
+                &app
+            ),
+            Some((
+                url("https://apple.com"),
+                "go to the page of the latest iphone"
+            ))
+        );
     }
 }

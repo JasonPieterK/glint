@@ -122,6 +122,9 @@ impl Desktop for WinDesktop {
     fn focused(&self) -> Option<Found> {
         glint_win::uia::focused()
     }
+    fn focused_value(&self) -> Option<String> {
+        glint_win::uia::focused_value()
+    }
     fn element_at(&self, x: i32, y: i32) -> Option<Found> {
         glint_win::uia::element_at(x, y)
     }

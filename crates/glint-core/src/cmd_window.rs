@@ -39,6 +39,8 @@ pub enum WinCmd {
         monitor: Option<Mon>,
         stack: Option<bool>,
     },
+    /// Every open window of one monitor side by side. None is the monitor of the front window.
+    Tile(Option<Mon>),
     Place {
         app: String,
         spot: Option<Spot>,
@@ -133,6 +135,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("obs", "obs64"),
 ];
 
+/// More windows than this are too small to use.
+const MAX_TILES: usize = 12;
+
 const THIS: &[&str] = &[
     "this",
     "it",
@@ -140,6 +145,20 @@ const THIS: &[&str] = &[
     "this app",
     "ini",
     "jendela ini",
+];
+
+const ALL: &[&str] = &[
+    "all",
+    "all windows",
+    "all my windows",
+    "all the windows",
+    "all open windows",
+    "all of my windows",
+    "everything",
+    "my windows",
+    "semua",
+    "semua jendela",
+    "semua jendela saya",
 ];
 
 fn stem_of(name: &str) -> Option<&'static str> {
@@ -452,6 +471,9 @@ pub fn parse(text: &str, is_app: &dyn Fn(&str) -> bool) -> Option<WinCmd> {
             let mut words: Vec<&str> = rest.split_whitespace().collect();
             let monitor = take_monitor(&mut words);
             let mut rest = words.join(" ");
+            if ALL.contains(&rest.as_str()) {
+                return Some(WinCmd::Tile(monitor));
+            }
             let stack = take_stack(&mut rest);
             for p in ["screen ", "layar ", "between "] {
                 rest = rest.strip_prefix(p).unwrap_or(&rest).to_string();
@@ -693,6 +715,20 @@ fn parts(area: Rect, n: i32, stack: bool) -> Vec<Rect> {
         .collect()
 }
 
+/// `n` cells of about the same size: rows of columns, or columns of rows on a tall screen.
+fn grid(area: Rect, n: usize) -> Vec<Rect> {
+    let lines = (1..=n).find(|l| (l + 1) * l >= n).unwrap_or(1);
+    let tall = area.height() > area.width();
+    (0..lines)
+        .zip(parts(area, lines as i32, !tall))
+        .flat_map(|(i, line)| {
+            // the last lines take one more window when the count is uneven
+            let cells = (n + i) / lines;
+            parts(line, cells as i32, tall)
+        })
+        .collect()
+}
+
 /// Where a spot is. None for Full: that is the maximize state.
 fn spot_rect(spot: Spot, area: Rect, window: Rect) -> Option<Rect> {
     Some(match spot {
@@ -914,6 +950,25 @@ pub async fn run(cmd: &WinCmd, sys: &dyn WinSys, d: &dyn Desktop) -> DResult<Str
                 sys.place(w.hwnd, r)?;
             }
             Ok(format!("Split {}.", apps.join(", ")))
+        }
+        WinCmd::Tile(monitor) => {
+            let open: Vec<Win> = sys.windows().into_iter().filter(|w| !w.minimized).collect();
+            let i = monitor_index(*monitor, open.first().map_or(0, |w| w.monitor), mons.len())?;
+            let open: Vec<Win> = open.into_iter().filter(|w| w.monitor == i).collect();
+            match open.len() {
+                0 => return Err(format!("Monitor {} has no open window.", i + 1)),
+                n if n > MAX_TILES => {
+                    return Err(format!(
+                        "Monitor {} has {n} windows. The limit is {MAX_TILES}.",
+                        i + 1
+                    ));
+                }
+                _ => {}
+            }
+            for (w, r) in open.iter().zip(grid(area(i)?, open.len())) {
+                sys.place(w.hwnd, r)?;
+            }
+            Ok(format!("Split {} windows.", open.len()))
         }
         WinCmd::Place { app, spot, monitor } => {
             monitor_index(*monitor, 0, mons.len())?;

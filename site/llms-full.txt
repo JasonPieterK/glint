@@ -136,7 +136,7 @@ $glint = "$env:LOCALAPPDATA\Programs\Glint\glint-cli.exe"
 | `--provider` | `chatgpt`, `openai`, `gemini`, `openrouter`, `vercel`, `deepseek`, `trustedrouter`, `custom`, `local` |
 | `--model` | A model id from `models` |
 | `--ask-before` | `nothing`, `costly`, `sensitive`, `everything`. The default is the setting of the user, usually `sensitive`. |
-| `--max-steps` | The default is 25 |
+| `--max-steps` | The default is 60 |
 | `--dry-run` | Looks at the screen and writes the clicks and keys, but does not send them. Window commands give an error. With a cloud provider, the task and the screen still go to that provider. |
 | `--json` | One JSON value on standard output. Progress and questions go to standard error. |
 
@@ -212,7 +212,7 @@ The app has more: timers, notes, files, documents, status, system switches, rout
 2. If none fits, Glint reads the names and types of the controls in the active window through Windows UI Automation.
 3. It sends the task and that list to the model. It adds a screenshot when the model needs to see the screen.
 4. The model selects a tool. Glint checks the risk of the action and asks for approval if the rules say so.
-5. Glint does the action, looks at the result and goes to the next step. The limit is 25 steps.
+5. Glint does the action, looks at the result and goes to the next step. The limit is 60 steps.
 
 The model has these tools: `screenshot`, `zoom`, `click`, `point`, `double_click`, `right_click`, `type_text`, `press_key`, `scroll`, `open_app`, `open_url`, `wait`, `ask_user` and `done`. A cloud model can also propose one PowerShell line. Glint shows the line, and it runs only after the user approves it.
 
@@ -290,7 +290,7 @@ A key variable is used before a saved key. The local model is small. Use it for 
 
 | Folder | Purpose |
 |---|---|
-| `crates/glint-app` | Pill, settings, tray, setup |
+| `crates/glint-app` | Pill, settings, setup |
 | `crates/glint-core` | Agent loop, built-in commands, safety rules |
 | `crates/glint-ai` | Model providers |
 | `crates/glint-win` | Windows input, capture and UI Automation |
@@ -444,7 +444,7 @@ If another program uses the dictation hotkey, Glint tries `ctrl+alt+d`, `ctrl+al
 
 ### Live mode
 
-Press `ctrl+alt+l`, use the voice button on the pill, or use the tray menu. The microphone stays open.
+Press `ctrl+alt+l`, or use the voice button on the pill. The microphone stays open.
 A pause of 0.6 s ends an utterance, and Glint runs it as a command. A new utterance waits for the running task.
 Say "stop", "berhenti" or "cancel" to stop the task. Mute stops listening only. Press Esc twice to stop all.
 Live mode asks for approval like typed commands do. With Autonomous mode on, it still asks before a payment, a saved secret, a PowerShell line, and a delete or close unless you turned that off. A spoken "yes" does not approve.
@@ -466,6 +466,7 @@ The list of refused words is a second net, not a sandbox. Read the line before y
 
 These commands move and close app windows. English and Indonesian.
 
+- `split all my windows on my first monitor`, `split all windows`, `bagi semua jendela di layar 2`. Each open window of that monitor gets a part of the screen, up to 12. Minimized windows stay minimized.
 - `split chrome and claude`, `bagi chrome dan claude`. Add `on my first monitor`, `on monitor 2`, `di layar 2`.
   `horizontally` or `side by side` puts them left and right. `vertically` or `atas bawah` puts them top and bottom.
   With neither, a portrait monitor uses top and bottom. You can name 2 to 4 apps.
@@ -493,7 +494,7 @@ The primary monitor is monitor 1. The others count from left to right.
 
 These commands use no AI model. English and Indonesian.
 
-- Theme and look: `dark mode`, `light mode` (`mode gelap`, `mode terang`). `turn on|off` `transparency`, `animations`, `night light`.
+- Theme and look: `dark mode`, `light mode` (`mode gelap`, `mode terang`), also with `turn on|off`. `turn on|off` `transparency`, `animations`, `night light`.
 - Brightness: `brightness 50`, `brightness up|down`. Only a built-in screen supports it.
 - Switches: `turn on|off` `wifi`, `bluetooth`, `do not disturb`, `airplane mode`, `hotspot`, `taskbar auto hide`.
 - Taskbar and Explorer: `center the taskbar`, `taskbar left`, `show|hide file extensions`, `show|hide hidden files`, `show|hide desktop icons`.
@@ -513,6 +514,8 @@ Night light, do not disturb, airplane mode and hotspot use the switch in the Set
 - `pause music`, `resume`, `next song`, `previous song`, `stop all media`, `what is playing`, `skip forward 30 seconds`, `rewind 10 seconds`.
 - `volume 40`, `max volume`, `spotify volume 30`, `mute chrome`, `unmute chrome`. `volume up|down` and `mute` work as before.
 - `switch output to <device name>`, `switch mic to <device name>`, `mute mic`, `unmute mic`, `mic status`.
+- `go to youtube and search for jazz` searches on YouTube. `open chrome, go to youtube, then search for jazz` does it in Chrome.
+- `open the website agoda` searches the web for the name. With an address (`agoda.com`) it opens the address.
 - `play <song> on spotify` opens the search in Spotify. Glint does not press play. `play <song> on youtube` opens the results page.
 
 ### Status

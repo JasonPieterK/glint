@@ -136,7 +136,7 @@ $glint = "$env:LOCALAPPDATA\Programs\Glint\glint-cli.exe"
 | `--provider` | `chatgpt`, `openai`, `gemini`, `openrouter`, `vercel`, `deepseek`, `trustedrouter`, `custom`, `local` |
 | `--model` | A model id from `models` |
 | `--ask-before` | `nothing`, `costly`, `sensitive`, `everything`. The default is the setting of the user, usually `sensitive`. |
-| `--max-steps` | The default is 25 |
+| `--max-steps` | The default is 60 |
 | `--dry-run` | Looks at the screen and writes the clicks and keys, but does not send them. Window commands give an error. With a cloud provider, the task and the screen still go to that provider. |
 | `--json` | One JSON value on standard output. Progress and questions go to standard error. |
 
@@ -212,7 +212,7 @@ The app has more: timers, notes, files, documents, status, system switches, rout
 2. If none fits, Glint reads the names and types of the controls in the active window through Windows UI Automation.
 3. It sends the task and that list to the model. It adds a screenshot when the model needs to see the screen.
 4. The model selects a tool. Glint checks the risk of the action and asks for approval if the rules say so.
-5. Glint does the action, looks at the result and goes to the next step. The limit is 25 steps.
+5. Glint does the action, looks at the result and goes to the next step. The limit is 60 steps.
 
 The model has these tools: `screenshot`, `zoom`, `click`, `point`, `double_click`, `right_click`, `type_text`, `press_key`, `scroll`, `open_app`, `open_url`, `wait`, `ask_user` and `done`. A cloud model can also propose one PowerShell line. Glint shows the line, and it runs only after the user approves it.
 
@@ -290,7 +290,7 @@ A key variable is used before a saved key. The local model is small. Use it for 
 
 | Folder | Purpose |
 |---|---|
-| `crates/glint-app` | Pill, settings, tray, setup |
+| `crates/glint-app` | Pill, settings, setup |
 | `crates/glint-core` | Agent loop, built-in commands, safety rules |
 | `crates/glint-ai` | Model providers |
 | `crates/glint-win` | Windows input, capture and UI Automation |
