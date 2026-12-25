@@ -37,11 +37,19 @@ The local model is small. Use a cloud model for long or unfamiliar tasks.
 - Glint asks GitHub for a new version at most one time each day. You can turn this off in Settings.
 - API keys are stored in Windows Credential Manager. Glint has no telemetry.
 
-Details: [privacy policy](PRIVACY.md) and [terms of use](TERMS.md). Both are drafts until the owner approves them.
+Details: [privacy policy](PRIVACY.md) and [terms of use](TERMS.md).
+
+## Install
+
+1. Download `Glint-<version>-win-x64-Setup.exe` from the [newest release](https://github.com/JasonPieterK/glint/releases/latest).
+2. Open it. The file is not code signed, so Windows SmartScreen can show a warning. `SHA256SUMS` in the release lets you check the file.
+3. Press `Ctrl+Space` and type a task.
+
+For the local model, also download the two model files that the release names. Put them in the same folder as the setup file before you open it.
 
 ## Build from source
 
-No release is published yet. You need Windows, a current Rust toolchain and [NSIS 3](https://nsis.sourceforge.io).
+You need Windows, a current Rust toolchain and [NSIS 3](https://nsis.sourceforge.io).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch-vendor.ps1

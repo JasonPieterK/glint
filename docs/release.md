@@ -61,4 +61,6 @@ The VC++ runtime installer asks for administrator rights only when the runtime i
 2. Run a silent install and uninstall in a new folder.
 3. Test an upgrade while Glint runs.
 4. Test on a PC without the VC++ runtime.
-5. Publish the Setup exe, the zip, the two `.gguf` files and `SHA256SUMS` together.
+5. Publish the Setup exe, the zip, `SHA256SUMS` and `THIRD-PARTY-NOTICES.txt` together. The tag is `v<version>`.
+6. Do not upload the two `.gguf` files. The release text links to the pinned files of Qwen on Hugging Face. `SHA256SUMS` has their hashes.
+7. Change the version, the size and the download links in `site/index.html`, then deploy the site (docs/landing-page.md).

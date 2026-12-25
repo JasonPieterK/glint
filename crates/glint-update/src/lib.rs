@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The one place the repository is named.
-pub const OWNER: &str = "JasonPieterK"; // REPLACE_ME_GITHUB_OWNER
+pub const OWNER: &str = "JasonPieterK";
 pub const REPO: &str = "glint";
 const USER_AGENT: &str = "glint-updater";
 const TIMEOUT: Duration = Duration::from_secs(10);

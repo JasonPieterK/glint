@@ -15,7 +15,7 @@ The feel of tasteskill.dev, with our own code, text, pictures and colors. Do not
 
 ## Sections
 
-1. Hero: "The open-source desktop agent for Windows". Buttons: "View source", "Build it yourself". Use "Download for Windows" when a release exists.
+1. Hero: "The open-source desktop agent for Windows". Buttons: "Download for Windows", "View source".
 2. Live demo of the pill on a desktop. Tabs: Open an app, Change a setting, Fill a form, Ask first.
 3. How Glint works: steps and Stop, approvals, speak or type, choice of model.
 4. Where your data goes: one task, the local path and the cloud path.
@@ -45,5 +45,4 @@ A deploy does not delete old files from the server.
 
 ## Not done
 
-- A release, and then the download button.
 - Analytics and translations.
