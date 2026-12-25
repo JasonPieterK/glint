@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Glint: the open-source desktop agent for Windows</title>
+  <meta name="description" content="Say or type a task. Glint reads the screen, points, clicks and types on your Windows PC. Free, open source, and it asks before risky actions.">
+  <meta name="theme-color" content="#14120c">
+  <link rel="canonical" href="https://glint.360framed.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Glint">
+  <meta property="og:title" content="Glint: the open-source desktop agent for Windows">
+  <meta property="og:description" content="Say or type a task. Glint reads the screen, points, clicks and types on your Windows PC.">
+  <meta property="og:url" content="https://glint.360framed.com/">
+  <meta property="og:image" content="https://glint.360framed.com/assets/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Glint logo and the words: the open-source desktop agent for Windows">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/fonts/Onest.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script>document.documentElement.classList.add('js')</script>
+  <script src="main.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <!-- Hugeicons, MIT licence: assets/hugeicons-LICENSE.txt -->
+  <svg width="0" height="0" class="sprite" aria-hidden="true">
+    <symbol id="i-voice" viewBox="0 0 24 24" fill="none"><path d="M9 3V21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M6 7V17" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M12 6V18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M15 9L15 15" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M18 7L18 17" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M21 11L21 13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M3 11L3 13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24" fill="none"><path d="M7 6.5C7 4.01472 9.01472 2 11.5 2C13.9853 2 16 4.01472 16 6.5V11.5C16 13.9853 13.9853 16 11.5 16C9.01472 16 7 13.9853 7 11.5V6.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M11.5 19H11.0828C7.57267 19 4.57706 16.4623 4 13M11.5 19H11.9172C15.4273 19 18.4229 16.4623 19 13M11.5 19V22" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-cancel-01" viewBox="0 0 24 24" fill="none"><path d="M18.9991 19L5 5.00098" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M19 5L5.00092 18.999" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none"><path d="M21.0477 3.05293C18.8697 0.707363 2.48648 6.4532 2.50001 8.551C2.51535 10.9299 8.89809 11.6617 10.6672 12.1581C11.7311 12.4565 12.016 12.7625 12.2613 13.8781C13.3723 18.9305 13.9301 21.4435 15.2014 21.4996C17.2278 21.5892 23.1733 5.342 21.0477 3.05293Z" stroke="currentColor" stroke-width="1.5"/><path d="M11.4999 12.5L14.9999 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24" fill="none"><path d="M4 12C4 8.72077 4 7.08116 4.81382 5.91891C5.1149 5.48891 5.48891 5.1149 5.91891 4.81382C7.08116 4 8.72077 4 12 4C15.2792 4 16.9188 4 18.0811 4.81382C18.5111 5.1149 18.8851 5.48891 19.1862 5.91891C20 7.08116 20 8.72077 20 12C20 15.2792 20 16.9188 19.1862 18.0811C18.8851 18.5111 18.5111 18.8851 18.0811 19.1862C16.9188 20 15.2792 20 12 20C8.72077 20 7.08116 20 5.91891 19.1862C5.48891 18.8851 5.1149 18.5111 4.81382 18.0811C4 16.9188 4 15.2792 4 12Z" stroke="currentColor" stroke-width="1.5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none"><path d="M5 14L8.5 17.5L19 6.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24" fill="none"><path d="M13.9248 21H10.0752C5.44476 21 3.12955 21 2.27636 19.4939C1.42317 17.9879 2.60736 15.9914 4.97574 11.9985L6.90057 8.75333C9.17559 4.91778 10.3131 3 12 3C13.6869 3 14.8244 4.91777 17.0994 8.75332L19.0243 11.9985C21.3926 15.9914 22.5768 17.9879 21.7236 19.4939C20.8704 21 18.5552 21 13.9248 21Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M12 9V13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M12.125 16.75H12M12.25 16.75C12.25 16.8881 12.1381 17 12 17C11.8619 17 11.75 16.8881 11.75 16.75C11.75 16.6119 11.8619 16.5 12 16.5C12.1381 16.5 12.25 16.6119 12.25 16.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none"><path d="M12.001 4.00101V20.001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M20.001 12.001L4.00098 12.001" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24" fill="none"><path d="M13.6656 6.49446H16C18.8284 6.49446 20.2426 6.49446 21.1213 7.37314C22 8.25182 22 9.66603 22 12.4945V14.5C22 17.3284 22 18.7426 21.1213 19.6213C20.2426 20.5 18.8284 20.5 16 20.5H8C5.17157 20.5 3.75736 20.5 2.87868 19.6213C2 18.7426 2 17.3284 2 14.5V8.99183C2 6.65409 2 5.48521 2.61604 4.67881C2.7778 4.46706 2.96706 4.2778 3.17881 4.11604C3.98521 3.5 5.15409 3.5 7.49183 3.5C8.16633 3.5 8.50358 3.5 8.81392 3.60442C8.8976 3.63257 8.97932 3.66623 9.05854 3.70518C9.35239 3.84965 9.59179 4.08719 10.0706 4.56227L10.8483 5.33389C11.4254 5.9066 11.714 6.19295 12.08 6.3437C12.446 6.49446 12.8525 6.49446 13.6656 6.49446Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none"><path d="M17 17L21 21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M19 11C19 6.58172 15.4183 3 11 3C6.58172 3 3 6.58172 3 11C3 15.4183 6.58172 19 11 19C15.4183 19 19 15.4183 19 11Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-computer" viewBox="0 0 24 24" fill="none"><path d="M14 21H16M14 21C13.1716 21 12.5 20.3284 12.5 19.5V17L12 17M14 21H10M10 21H8M10 21C10.8284 21 11.5 20.3284 11.5 19.5V17L12 17M12 17V21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M16 3H8C5.17157 3 3.75736 3 2.87868 3.87868C2 4.75736 2 6.17157 2 9V11C2 13.8284 2 15.2426 2.87868 16.1213C3.75736 17 5.17157 17 8 17H16C18.8284 17 20.2426 17 21.1213 16.1213C22 15.2426 22 13.8284 22 11V9C22 6.17157 22 4.75736 21.1213 3.87868C20.2426 3 18.8284 3 16 3Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24" fill="none"><path d="M3.95631 10.5829L3.03254 9.07084C2.74505 8.60024 2.7389 8.00978 3.01652 7.5333L3.63533 6.47124C3.90953 6.00064 4.41721 5.71571 4.96162 5.7269L6.69131 5.76245C6.92616 5.76728 7.15379 5.68727 7.34333 5.54846C7.79531 5.21745 8.28334 4.93276 8.80042 4.70139C9.01191 4.60675 9.19222 4.45165 9.30469 4.24903L10.1203 2.77965C10.3847 2.30328 10.8865 2.00781 11.4312 2.00781H12.6937C13.2384 2.00781 13.7403 2.30329 14.0047 2.77966L14.8202 4.24902C14.9327 4.45165 15.113 4.60675 15.3245 4.70139C15.8416 4.93274 16.3296 5.2174 16.7815 5.54838C16.9711 5.68718 17.1987 5.76718 17.4336 5.76235L19.1634 5.72676C19.7078 5.71557 20.2155 6.00049 20.4897 6.47111L21.1085 7.53314C21.3862 8.00963 21.38 8.60009 21.0925 9.07068L20.1687 10.5828C20.0481 10.7803 20.002 11.0134 20.0235 11.2439C20.0707 11.7486 20.0707 12.267 20.0235 12.7717C20.002 13.0022 20.0481 13.2353 20.1687 13.4329L21.0924 14.9448C21.3799 15.4154 21.3861 16.0058 21.1084 16.4823L20.4896 17.5444C20.2154 18.015 19.7077 18.2999 19.1633 18.2887L17.4338 18.2531C17.1989 18.2483 16.9713 18.3283 16.7817 18.4671C16.3297 18.7982 15.8416 19.0829 15.3245 19.3142C15.113 19.4089 14.9327 19.564 14.8202 19.7666L14.0047 21.236C13.7403 21.7123 13.2384 22.0078 12.6937 22.0078H11.4312C10.8866 22.0078 10.3847 21.7123 10.1203 21.236L9.30468 19.7665C9.19222 19.5639 9.01191 19.4088 8.80042 19.3142C8.28329 19.0828 7.79519 18.798 7.34316 18.467C7.15362 18.3282 6.92597 18.2482 6.69111 18.253L4.96175 18.2886C4.41733 18.2998 3.90963 18.0148 3.63543 17.5442L3.01663 16.4822C2.739 16.0057 2.74515 15.4152 3.03264 14.9446L3.95631 13.4327C4.07699 13.2351 4.12309 13.002 4.10154 12.7715C4.05437 12.267 4.05438 11.7486 4.10154 11.244C4.12308 11.0135 4.07699 10.7805 3.95631 10.5829Z" stroke="currentColor" stroke-width="1.5"/><circle cx="12.0625" cy="12.0078" r="3.5" stroke="currentColor" stroke-width="1.5"/></symbol>
+    <symbol id="i-mouse-cursor" viewBox="0 0 24 24" fill="none"><path d="M5.10772 14.3857L5.58594 7.91256C5.61875 7.46854 5.64642 7.05187 5.67232 6.66186C5.85017 3.98379 5.94481 2.55876 7.04807 2.10979C8.15132 1.66082 9.2022 2.61969 11.1771 4.42168C11.4647 4.68413 11.772 4.96446 12.1018 5.26093L16.9102 9.58273C18.2626 10.7983 18.9389 11.4062 18.9934 11.9885C19.0309 12.3882 18.9067 12.7862 18.6489 13.0924C18.2733 13.5385 17.3734 13.6473 15.5737 13.8647C14.8156 13.9563 14.4365 14.0021 14.2073 14.2038C14.0479 14.344 13.9376 14.5321 13.8925 14.7404C13.8277 15.0399 13.9707 15.3964 14.2567 16.1095L15.7394 19.8058C15.9107 20.2328 15.9963 20.4464 15.995 20.6429C15.9932 20.9078 15.8865 21.1609 15.6986 21.3462C15.5591 21.4837 15.3471 21.57 14.9232 21.7425C14.4993 21.915 14.2873 22.0013 14.0921 22C13.8292 21.9982 13.5778 21.8907 13.3939 21.7015C13.2574 21.561 13.1717 21.3475 13.0004 20.9204L11.5177 17.2241C11.2317 16.5111 11.0887 16.1545 10.8355 15.9844C10.6595 15.8662 10.4503 15.8081 10.239 15.8187C9.935 15.834 9.63074 16.0663 9.02224 16.5308C7.57763 17.6337 6.85532 18.1851 6.27746 18.1269C5.88085 18.0871 5.51701 17.8877 5.26831 17.574C4.90595 17.1169 4.9732 16.2065 5.10772 14.3857Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24" fill="none"><path d="M12.6974 3.5H11.303C10.5884 3.5 10.2311 3.5 9.91067 3.612C9.71499 3.68039 9.53113 3.77879 9.36568 3.90367C9.09474 4.10816 8.89655 4.40544 8.50018 5L8.50017 5.00001C8.29717 5.30453 7.99794 5.75337 7.87867 5.87871C7.58314 6.18927 7.19563 6.39666 6.77329 6.47029C6.60284 6.5 6.41985 6.5 6.05387 6.5C5.07379 6.5 4.58376 6.5 4.18307 6.61342C3.18074 6.89716 2.39734 7.68055 2.1136 8.68289C2.00018 9.08357 2.00018 9.57361 2.00018 10.5537V14.5C2.00018 17.3284 2.00018 18.7426 2.87886 19.6213C3.75754 20.5 5.17176 20.5 8.00018 20.5H16.0002C18.8286 20.5 20.2428 20.5 21.1215 19.6213C22.0002 18.7426 22.0002 17.3284 22.0002 14.5V10.5537C22.0002 9.57361 22.0002 9.08357 21.8868 8.68289C21.603 7.68055 20.8196 6.89716 19.8173 6.61342C19.4166 6.5 18.9266 6.5 17.9465 6.5C17.5805 6.5 17.3975 6.5 17.2271 6.47029C16.8047 6.39666 16.4172 6.18927 16.1217 5.87871C16.0024 5.75336 15.7032 5.30451 15.5002 5C15.1038 4.40544 14.9056 4.10816 14.6347 3.90367C14.4692 3.77879 14.2854 3.68039 14.0897 3.612C13.7693 3.5 13.412 3.5 12.6974 3.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M16.0002 13C16.0002 15.2091 14.2093 17 12.0002 17C9.79104 17 8.00018 15.2091 8.00018 13C8.00018 10.7909 9.79104 9 12.0002 9C14.2093 9 16.0002 10.7909 16.0002 13Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M19.1252 9.5H19.0002M19.2502 9.5C19.2502 9.63807 19.1383 9.75 19.0002 9.75C18.8621 9.75 18.7502 9.63807 18.7502 9.5C18.7502 9.36193 18.8621 9.25 19.0002 9.25C19.1383 9.25 19.2502 9.36193 19.2502 9.5Z" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24" fill="none"><path d="M14.5 7H9.5C6.21252 7 4.56878 7 3.46243 7.90796C3.25989 8.07418 3.07418 8.25989 2.90796 8.46243C2 9.56878 2 11.2125 2 14.5C2 17.7875 2 19.4312 2.90796 20.5376C3.07418 20.7401 3.25989 20.9258 3.46243 21.092C4.56878 22 6.21252 22 9.5 22H14.5C17.7875 22 19.4312 22 20.5376 21.092C20.7401 20.9258 20.9258 20.7401 21.092 20.5376C22 19.4312 22 17.7875 22 14.5C22 11.2125 22 9.56878 21.092 8.46243C20.9258 8.25989 20.7401 8.07418 20.5376 7.90796C19.4312 7 17.7875 7 14.5 7Z" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"/><path d="M12 7V5C12 4.44772 12.4477 4 13 4C13.5523 4 14 3.55228 14 3V2" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M7 12L8 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M11.5 12L12.5 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M16 12L17 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M7 17L17 17" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24" fill="none"><path d="M15.5 14.5C18.8137 14.5 21.5 11.8137 21.5 8.5C21.5 5.18629 18.8137 2.5 15.5 2.5C12.1863 2.5 9.5 5.18629 9.5 8.5C9.5 9.38041 9.68962 10.2165 10.0303 10.9697L2.5 18.5V21.5H5.5V19.5H7.5V17.5H9.5L13.0303 13.9697C13.7835 14.3104 14.6196 14.5 15.5 14.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M17.5 6.5L16.5 7.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="none"><path d="M4 7C4 5.58579 4 4.87868 4.43934 4.43934C4.87868 4 5.58579 4 7 4C8.41421 4 9.12132 4 9.56066 4.43934C10 4.87868 10 5.58579 10 7V17C10 18.4142 10 19.1213 9.56066 19.5607C9.12132 20 8.41421 20 7 20C5.58579 20 4.87868 20 4.43934 19.5607C4 19.1213 4 18.4142 4 17V7Z" stroke="currentColor" stroke-width="1.5"/><path d="M14 7C14 5.58579 14 4.87868 14.4393 4.43934C14.8787 4 15.5858 4 17 4C18.4142 4 19.1213 4 19.5607 4.43934C20 4.87868 20 5.58579 20 7V17C20 18.4142 20 19.1213 19.5607 19.5607C19.1213 20 18.4142 20 17 20C15.5858 20 14.8787 20 14.4393 19.5607C14 19.1213 14 18.4142 14 17V7Z" stroke="currentColor" stroke-width="1.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="none"><path d="M18.8906 12.846C18.5371 14.189 16.8667 15.138 13.5257 17.0361C10.296 18.8709 8.6812 19.7884 7.37983 19.4196C6.8418 19.2671 6.35159 18.9776 5.95624 18.5787C5 17.6139 5 15.7426 5 12C5 8.2574 5 6.3861 5.95624 5.42132C6.35159 5.02245 6.8418 4.73288 7.37983 4.58042C8.6812 4.21165 10.296 5.12907 13.5257 6.96393C16.8667 8.86197 18.5371 9.811 18.8906 11.154C19.0365 11.7084 19.0365 12.2916 18.8906 12.846Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-file-log" viewBox="0 0 24 24" fill="none"><path d="M20 15.0057V10.6606C20 9.84276 20 9.43383 19.8478 9.06613C19.6955 8.69843 19.4065 8.40927 18.8284 7.83096L14.0919 3.09236C13.593 2.59325 13.3436 2.3437 13.0345 2.19583C12.9702 2.16508 12.9044 2.13778 12.8372 2.11406C12.5141 2 12.1614 2 11.4558 2C8.21082 2 6.58831 2 5.48933 2.88646C5.26731 3.06554 5.06508 3.26787 4.88607 3.48998C4 4.58943 4 6.21265 4 9.45908V14.0052C4 17.7781 4 19.6645 5.17157 20.8366C6.11466 21.7801 7.52043 21.9641 10 22M13 2.50022V3.00043C13 5.83009 13 7.24492 13.8787 8.12398C14.7574 9.00304 16.1716 9.00304 19 9.00304H19.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/><path d="M14.3267 22L13.1155 20.9142C12.3718 20.2475 12 19.9142 12 19.5C12 19.0858 12.3718 18.7525 13.1155 18.0858L14.3267 17M17.6733 22L18.8845 20.9142C19.6282 20.2475 20 19.9142 20 19.5C20 19.0858 19.6282 18.7525 18.8845 18.0858L17.6733 17" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none"><path d="M18.7088 3.49534C16.8165 2.55382 14.5009 2 12 2C9.4991 2 7.1835 2.55382 5.29116 3.49534C4.36318 3.95706 3.89919 4.18792 3.4496 4.91378C3 5.63965 3 6.34248 3 7.74814V11.2371C3 16.9205 7.54236 20.0804 10.173 21.4338C10.9067 21.8113 11.2735 22 12 22C12.7265 22 13.0933 21.8113 13.8269 21.4338C16.4576 20.0804 21 16.9205 21 11.2371L21 7.74814C21 6.34249 21 5.63966 20.5504 4.91378C20.1008 4.18791 19.6368 3.95706 18.7088 3.49534Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/></symbol>
+  </svg>
+
+  <header class="nav">
+    <a class="brand" href="#top"><img src="assets/logo.svg" width="28" height="28" alt="">Glint</a>
+    <nav id="menu" popover aria-label="Main">
+      <a href="#how">How it works</a>
+      <a href="#data">Your data</a>
+      <a href="#install">Install</a>
+      <a href="#questions">Questions</a>
+    </nav>
+    <button type="button" class="menu-b" popovertarget="menu">Menu</button>
+    <a class="btn light nav-src" href="https://github.com/JasonPieterK/glint">Source</a>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" id="top">
+      <div class="hero-t">
+        <h1>The open-source desktop <br>agent for Windows</h1>
+        <p class="lead">Say or type a task. Glint reads the screen, points, clicks and types to do it on your PC.</p>
+        <p class="cta">
+          <a class="btn get" href="https://github.com/JasonPieterK/glint">View source</a>
+          <a class="btn src" href="#install">Build it yourself</a>
+        </p>
+        <p class="early">There is no download yet. Glint is early: it can click the wrong control, so watch it work.</p>
+      </div>
+      <div class="demo">
+        <h2 class="vh">What Glint does on a desktop</h2>
+        <div class="tabs" role="tablist" aria-label="Example tasks">
+          <button type="button" role="tab" id="tab-open" aria-controls="scene-open" aria-selected="true">Open an app</button>
+          <button type="button" role="tab" id="tab-setting" aria-controls="scene-setting" aria-selected="false" tabindex="-1">Change a setting</button>
+          <button type="button" role="tab" id="tab-form" aria-controls="scene-form" aria-selected="false" tabindex="-1">Fill a form</button>
+          <button type="button" role="tab" id="tab-ask" aria-controls="scene-ask" aria-selected="false" tabindex="-1">Ask first</button>
+        </div>
+        <div class="frame">
+        <div class="scene" id="scene-open" data-scene="open" role="tabpanel" aria-labelledby="tab-open" tabindex="0">
+          <div class="stage">
+            <div class="pill-wrap" aria-hidden="true">
+              <div class="pill" data-final="Finished">
+                <div class="pill-head">
+                  <span class="ph-l"><img src="assets/logo.svg" width="24" height="24" alt=""><b class="state">Finished</b></span>
+                  <span class="ph-r"><svg class="i"><use href="#i-voice"/></svg><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-cancel-01"/></svg></span>
+                </div>
+                <div class="pill-body">
+                  <div class="v v-input" aria-hidden="true">
+                    <span class="field"><span class="typed">open notepad then type buy milk and bread</span></span><span class="sendb"><svg class="i"><use href="#i-send"/></svg></span>
+                  </div>
+                  <div class="v v-run" aria-hidden="true">
+                    <span class="bar"><i></i></span>
+                    <ul class="log"></ul>
+                    <span class="pbtn main"><svg class="i"><use href="#i-stop"/></svg>Stop</span>
+                  </div>
+                  <div class="v v-done final">
+                    <p class="answer">Notepad is open and the text is typed.</p>
+                    <div class="row" aria-hidden="true"><span class="pbtn main"><svg class="i"><use href="#i-plus"/></svg>New task</span><span class="pbtn "><svg class="i"><use href="#i-check"/></svg>Dismiss</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="win on" data-key="win" aria-hidden="true">
+              <div class="win-bar"><span>Notepad</span><i></i><i></i><i></i></div>
+              <div class="win-body note"><p data-type>buy milk and bread</p></div>
+            </div>
+            <div class="taskbar" aria-hidden="true"><svg class="i"><use href="#i-search"/></svg><svg class="i"><use href="#i-folder"/></svg><svg class="i"><use href="#i-computer"/></svg><svg class="i"><use href="#i-settings"/></svg></div>
+            <div class="pointer" aria-hidden="true"><img src="assets/logo.svg" width="46" height="46" alt=""></div>
+          </div>
+          <p class="cap"><code>open notepad then type buy milk and bread</code> <span>A built-in command. It uses no AI model.</span></p>
+        </div>
+        <div class="scene" id="scene-setting" data-scene="setting" role="tabpanel" aria-labelledby="tab-setting" tabindex="0">
+          <div class="stage">
+            <div class="pill-wrap" aria-hidden="true">
+              <div class="pill" data-final="Finished">
+                <div class="pill-head">
+                  <span class="ph-l"><img src="assets/logo.svg" width="24" height="24" alt=""><b class="state">Finished</b></span>
+                  <span class="ph-r"><svg class="i"><use href="#i-voice"/></svg><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-cancel-01"/></svg></span>
+                </div>
+                <div class="pill-body">
+                  <div class="v v-input" aria-hidden="true">
+                    <span class="field"><span class="typed">turn on night light</span></span><span class="sendb"><svg class="i"><use href="#i-send"/></svg></span>
+                  </div>
+                  <div class="v v-run" aria-hidden="true">
+                    <span class="bar"><i></i></span>
+                    <ul class="log"></ul>
+                    <span class="pbtn main"><svg class="i"><use href="#i-stop"/></svg>Stop</span>
+                  </div>
+                  <div class="v v-done final">
+                    <p class="answer">Night light is on.</p>
+                    <div class="row" aria-hidden="true"><span class="pbtn main"><svg class="i"><use href="#i-plus"/></svg>New task</span><span class="pbtn "><svg class="i"><use href="#i-check"/></svg>Dismiss</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="win on" data-key="win" aria-hidden="true">
+              <div class="win-bar"><span>Settings</span><i></i><i></i><i></i></div>
+              <div class="win-body set">
+                <p class="win-h">Display</p>
+                <p class="srow"><span>Brightness</span><span class="slider"><i></i></span></p>
+                <p class="srow"><span>Night light</span><span class="toggle on" data-key="toggle"><i></i></span></p>
+                <p class="srow"><span>Scale</span><span class="val">100%</span></p>
+              </div>
+            </div>
+            <div class="taskbar" aria-hidden="true"><svg class="i"><use href="#i-search"/></svg><svg class="i"><use href="#i-folder"/></svg><svg class="i"><use href="#i-computer"/></svg><svg class="i"><use href="#i-settings"/></svg></div>
+            <div class="pointer" aria-hidden="true"><img src="assets/logo.svg" width="46" height="46" alt=""></div>
+          </div>
+          <p class="cap"><code>turn on night light</code> <span>A built-in command. It uses no AI model.</span></p>
+        </div>
+        <div class="scene" id="scene-form" data-scene="form" role="tabpanel" aria-labelledby="tab-form" tabindex="0">
+          <div class="stage">
+            <div class="pill-wrap" aria-hidden="true">
+              <div class="pill" data-final="Finished">
+                <div class="pill-head">
+                  <span class="ph-l"><img src="assets/logo.svg" width="24" height="24" alt=""><b class="state">Finished</b></span>
+                  <span class="ph-r"><svg class="i"><use href="#i-voice"/></svg><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-cancel-01"/></svg></span>
+                </div>
+                <div class="pill-body">
+                  <div class="v v-input" aria-hidden="true">
+                    <span class="field"><span class="typed">fill in this form for Sam, 2 guests, Friday at 19:00</span></span><span class="sendb"><svg class="i"><use href="#i-send"/></svg></span>
+                  </div>
+                  <div class="v v-run" aria-hidden="true">
+                    <span class="bar"><i></i></span>
+                    <ul class="log"></ul>
+                    <span class="pbtn main"><svg class="i"><use href="#i-stop"/></svg>Stop</span>
+                  </div>
+                  <div class="v v-done final">
+                    <p class="answer">The form is filled in. Read it, then send it yourself.</p>
+                    <div class="row" aria-hidden="true"><span class="pbtn main"><svg class="i"><use href="#i-plus"/></svg>New task</span><span class="pbtn "><svg class="i"><use href="#i-check"/></svg>Dismiss</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="win on" data-key="win" aria-hidden="true">
+              <div class="win-bar"><span>Browser</span><i></i><i></i><i></i></div>
+              <div class="win-body form">
+                <p class="win-h">Book a table</p>
+                <p class="f"><span>Name</span><b data-key="f-name"><span data-type>Sam</span></b></p>
+                <p class="f"><span>Guests</span><b data-key="f-guests"><span data-type>2</span></b></p>
+                <p class="f"><span>Day</span><b data-key="f-day"><span data-type>Friday</span></b></p>
+                <p class="f"><span>Time</span><b data-key="f-time"><span data-type>19:00</span></b></p>
+                <span class="wbtn">Send request</span>
+              </div>
+            </div>
+            <div class="taskbar" aria-hidden="true"><svg class="i"><use href="#i-search"/></svg><svg class="i"><use href="#i-folder"/></svg><svg class="i"><use href="#i-computer"/></svg><svg class="i"><use href="#i-settings"/></svg></div>
+            <div class="pointer" aria-hidden="true"><img src="assets/logo.svg" width="46" height="46" alt=""></div>
+          </div>
+          <p class="cap"><code>fill in this form for Sam, 2 guests, Friday at 19:00</code> <span>This task needs an AI model.</span></p>
+        </div>
+        <div class="scene" id="scene-ask" data-scene="ask" role="tabpanel" aria-labelledby="tab-ask" tabindex="0">
+          <div class="stage">
+            <div class="pill-wrap">
+              <div class="pill" data-final="Needs approval">
+                <div class="pill-head">
+                  <span class="ph-l"><img src="assets/logo.svg" width="24" height="24" alt=""><b class="state">Needs approval</b></span>
+                  <span class="ph-r"><svg class="i"><use href="#i-voice"/></svg><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-cancel-01"/></svg></span>
+                </div>
+                <div class="pill-body">
+                  <div class="v v-input" aria-hidden="true">
+                    <span class="field"><span class="typed">send this message</span></span><span class="sendb"><svg class="i"><use href="#i-send"/></svg></span>
+                  </div>
+                  <div class="v v-run" aria-hidden="true">
+                    <span class="bar"><i></i></span>
+                    <ul class="log"></ul>
+                    <span class="pbtn main"><svg class="i"><use href="#i-stop"/></svg>Stop</span>
+                  </div>
+                  <div class="v v-ask final">
+                    <p>Send the message to Sam?</p>
+                    <div class="row">
+                      <button type="button" class="pbtn" data-answer="deny"><svg class="i"><use href="#i-cancel-01"/></svg>Do not allow</button>
+                      <button type="button" class="pbtn main" data-answer="allow"><svg class="i"><use href="#i-check"/></svg>Allow</button>
+                    </div>
+                  </div>
+                  <div class="v v-done">
+                    <p class="answer" role="status"></p>
+                    <div class="row" aria-hidden="true"><span class="pbtn main"><svg class="i"><use href="#i-plus"/></svg>New task</span><span class="pbtn "><svg class="i"><use href="#i-check"/></svg>Dismiss</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="win on" data-key="win" aria-hidden="true">
+              <div class="win-bar"><span>Mail</span><i></i><i></i><i></i></div>
+              <div class="win-body mail">
+                <p class="mline"><span>To</span> Sam</p>
+                <p class="mline"><span>Subject</span> Friday</p>
+                <p class="mtext">Hi Sam, the table is booked for 19:00. See you there.</p>
+                <p class="mfoot"><span class="wbtn" data-key="send">Send</span><span class="sent" data-key="sent">Sent</span></p>
+              </div>
+            </div>
+            <div class="taskbar" aria-hidden="true"><svg class="i"><use href="#i-search"/></svg><svg class="i"><use href="#i-folder"/></svg><svg class="i"><use href="#i-computer"/></svg><svg class="i"><use href="#i-settings"/></svg></div>
+            <div class="pointer" aria-hidden="true"><img src="assets/logo.svg" width="46" height="46" alt=""></div>
+          </div>
+          <p class="cap"><code>send this message</code> <span>Glint waits. It sends only if you select Allow.</span></p>
+        </div>
+        </div>
+        <button type="button" class="ctl" id="demo-ctl" hidden></button>
+      </div>
+    </section>
+
+    <section class="how wrap" id="how">
+      <h2>How Glint works</h2>
+        <article class="feat">
+          <div class="pic amber" aria-hidden="true">
+            <div class="pill still">
+                <div class="pill-head">
+                  <span class="ph-l"><img src="assets/logo.svg" width="24" height="24" alt=""><b class="state">Clicking Friday</b></span>
+                  <span class="ph-r"><svg class="i"><use href="#i-voice"/></svg><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-cancel-01"/></svg></span>
+                </div>
+                <div class="pill-body">
+                  <div class="v"><span class="bar"><i></i></span>
+                    <ul class="log"><li><svg class="i"><use href="#i-check"/></svg>Clicking Name</li><li><svg class="i"><use href="#i-check"/></svg>Typing text</li></ul>
+                    <span class="pbtn main"><svg class="i"><use href="#i-stop"/></svg>Stop</span></div></div>
+            </div>
+          </div>
+          <div class="feat-t">
+            <h3>See each step, and stop it</h3>
+            <p>A small bar at the top of the screen shows the current step and the last steps.</p>
+            <p>Select Stop, or press Esc twice, and Glint stops.</p>
+          </div>
+        </article>
+        <article class="feat flip">
+          <div class="pic dark" aria-hidden="true">
+            <div class="card-ui"><b>Ask before</b><span class="seg"><i>Nothing</i><i>Costly</i><i class="on">Sensitive</i><i>Everything</i></span></div>
+            <div class="pill still">
+                <div class="pill-head">
+                  <span class="ph-l"><img src="assets/logo.svg" width="24" height="24" alt=""><svg class="i"><use href="#i-alert"/></svg><b class="state">Needs approval</b></span>
+                  <span class="ph-r"><svg class="i"><use href="#i-voice"/></svg><svg class="i"><use href="#i-mic"/></svg><svg class="i"><use href="#i-cancel-01"/></svg></span>
+                </div>
+                <div class="pill-body">
+                  <div class="v"><p>Close Word?</p><div class="row"><span class="pbtn "><svg class="i"><use href="#i-cancel-01"/></svg>Do not allow</span><span class="pbtn main"><svg class="i"><use href="#i-check"/></svg>Allow</span></div></div></div>
+            </div>
+          </div>
+          <div class="feat-t">
+            <h3>You approve the risky part</h3>
+            <p>Glint asks before risky actions, such as closing a program or typing a saved secret.</p>
+            <p>You choose how much it asks in Settings. A shutdown or a force close always asks.</p>
+          </div>
+        </article>
+        <article class="feat">
+          <div class="pic amber" aria-hidden="true">
+            <div class="keys"><p><span class="kbd">Ctrl</span><span class="kbd wide">Space</span></p><p class="kl">Type</p>
+            <p><span class="kbd">Ctrl</span><span class="kbd">Alt</span><span class="kbd wide">Space</span></p><p class="kl">Speak</p></div>
+          </div>
+          <div class="feat-t">
+            <h3>Type it, or say it</h3>
+            <p>Press Ctrl+Space to type a task. Press Ctrl+Alt+Space to dictate one.</p>
+            <p>Dictation runs on your PC. If the local speech program does not start, Glint uses Windows speech, which can use Microsoft online speech recognition.</p>
+          </div>
+        </article>
+        <article class="feat flip">
+          <div class="pic dark" aria-hidden="true">
+            <ul class="provs">
+              <li><img src="assets/providers/openai.svg" width="22" height="22" alt="">OpenAI</li>
+              <li><img src="assets/providers/gemini.svg" width="22" height="22" alt="">Google Gemini</li>
+              <li><img src="assets/providers/openrouter.svg" width="22" height="22" alt="">OpenRouter</li>
+              <li><img src="assets/providers/vercel.svg" width="22" height="22" alt="">Vercel AI Gateway</li>
+              <li><img src="assets/providers/deepseek.svg" width="22" height="22" alt="">DeepSeek</li>
+              <li><img src="assets/providers/trustedrouter.svg" width="22" height="22" alt="">TrustedRouter</li>
+              <li><img src="assets/providers/qwen.svg" width="22" height="22" alt="">Qwen3-VL 2B, on this PC</li>
+            </ul>
+          </div>
+          <div class="feat-t">
+            <h3>Bring your own model</h3>
+            <p>Sign in with ChatGPT, use an API key, connect your own OpenAI-compatible server, or run a small model on your PC.</p>
+            <p class="small">Glint is not affiliated with these companies. The names and logos belong to their owners.</p>
+          </div>
+        </article>
+    </section>
+
+    <section class="data" id="data">
+      <h2>Where your data goes</h2>
+      <p class="sub">Take one task: <code>fill in this form</code>. What leaves your PC depends on the model that you select.</p>
+      <div class="paths">
+        <div class="path cloud">
+          <h3>With a cloud model</h3>
+          <p>Glint sends data from your PC to the provider that you select. It shows you what it sends and asks for your agreement before the first request.</p>
+          <ul class="sent-list">
+              <li><svg class="i"><use href="#i-keyboard"/></svg><span>The text of your task, and your extra instructions from Settings</span></li>
+              <li><svg class="i"><use href="#i-mouse-cursor"/></svg><span>Names and types of the controls in the active window</span></li>
+              <li><svg class="i"><use href="#i-camera"/></svg><span>Screenshots, when the model needs to see the screen</span></li>
+              <li><svg class="i"><use href="#i-file-log"/></svg><span>Text from documents, web pages, a selection or the screen, when you ask Glint to use it</span></li>
+              <li><svg class="i"><use href="#i-mic"/></svg><span>Microphone audio and pictures of the screen, while live voice is on</span></li>
+              <li><svg class="i"><use href="#i-key"/></svg><span>Your API key, and the names of your saved secrets, not their values</span></li>
+          </ul>
+        </div>
+        <div class="path local">
+          <h3>With the local model</h3>
+          <p>The model runs on your PC. Tasks with the local model do not go to an AI provider.</p>
+        </div>
+        <div class="path masked">
+          <div class="shot" aria-hidden="true">
+            <p class="f"><span>Email</span><b>you@example.com</b></p>
+            <p class="f"><span>Password</span><b class="black"></b></p>
+          </div>
+          <h3>Password fields are blacked out</h3>
+          <p>This is true for each picture that Glint sends or saves. Other private content on your screen can be visible, so close private windows first.</p>
+        </div>
+      </div>
+      <p class="after">Glint has no telemetry and no server of its own. <a href="https://github.com/JasonPieterK/glint/blob/main/PRIVACY.md">Read the privacy policy</a>.</p>
+    </section>
+
+    <section class="wrap">
+      <div class="local-card">
+        <h2>Keep the model on your PC</h2>
+        <p>Local mode uses Qwen3-VL 2B. It is a small model that suits short tasks. Use a cloud model for long or unfamiliar ones.</p>
+        <p class="hint">The model files are separate from the installer.</p>
+        <div class="card-ui drop" aria-hidden="true">
+          <b>AI provider</b><span class="sel"><img src="assets/providers/qwen.svg" width="20" height="20" alt="">On this PC</span>
+          <b>Vision model</b><span class="sel mono">Qwen3VL-2B-Instruct</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="install" id="install">
+      <h2>Install Glint</h2>
+      <ol>
+        <li><h3>Build the installer</h3><p>No release is published yet. You need Windows 10 or 11, 64-bit, a current Rust toolchain and NSIS 3. The README has the three commands.</p></li>
+        <li><h3>Open it</h3><p>The installer is not signed, so Windows SmartScreen can show a warning.</p></li>
+        <li><h3>Press Ctrl+Space</h3><p>Built-in commands work without an AI model. For other tasks, select a provider or the local model in Settings.</p></li>
+      </ol>
+      <p class="cta">
+        <a class="btn get" href="https://github.com/JasonPieterK/glint#build-from-source">Read the build steps</a>
+      </p>
+    </section>
+
+    <section class="wrap" id="questions">
+      <h2>Common questions</h2>
+      <div class="qa">
+          <div><h3>Is Glint free?</h3><p>Yes. Glint is free and open source under the MIT licence. A cloud provider can charge you for its model.</p></div>
+          <div><h3>Can it make mistakes?</h3><p>Yes. Glint is early and can click the wrong control. Watch it work, and close private windows first.</p></div>
+          <div><h3>Does every task need an AI model?</h3><p>No. Opening apps, settings pages and folders, moving windows, timers and many file commands use no AI model. <a href="https://github.com/JasonPieterK/glint/blob/main/docs/commands.md">Read the command list</a>.</p></div>
+          <div><h3>Which Windows versions work?</h3><p>Windows 10 and Windows 11. There is no macOS or Linux version.</p></div>
+          <div><h3>Can it delete my files?</h3><p>File commands never delete or replace a file. When a model works in an app, Glint asks before a delete, unless you turned that question off.</p></div>
+          <div><h3>Does Glint collect data about me?</h3><p>Glint has no telemetry, no accounts and no server. It asks GitHub for a new version at most one time each day. You can turn that off.</p></div>
+          <div><h3>Where are my API keys?</h3><p>In Windows Credential Manager on your PC. A key goes to its provider when Glint connects or tests it.</p></div>
+          <div><h3>How do I remove it?</h3><p>Uninstall it in Windows. Your data stays unless you select the option to delete them.</p></div>
+      </div>
+    </section>
+
+    <section class="say" id="say">
+      <div class="wrap">
+        <h2>Try saying</h2>
+        <ul>
+          <li class="on">open display settings</li>
+          <li>split chrome and word</li>
+          <li>set a timer for 25 minutes</li>
+          <li>move chrome to monitor 2</li>
+          <li>find duplicate files</li>
+          <li>summarize this page</li>
+          <li>sort downloads</li>
+        </ul>
+        <button type="button" class="ctl" id="say-ctl" hidden></button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <p>Glint is an independent open-source project under the MIT licence.</p>
+      <ul>
+        <li><a href="https://github.com/JasonPieterK/glint">Source</a></li>
+        <li><a href="https://github.com/JasonPieterK/glint/blob/main/docs/commands.md">Commands</a></li>
+        <li><a href="https://github.com/JasonPieterK/glint/blob/main/LICENSE">Licence</a></li>
+        <li><a href="https://github.com/JasonPieterK/glint/blob/main/PRIVACY.md">Privacy</a></li>
+        <li><a href="https://github.com/JasonPieterK/glint/blob/main/TERMS.md">Terms</a></li>
+      </ul>
+    </div>
+    <p class="giant" aria-hidden="true">Glint</p>
+  </footer>
+</body>
+</html>

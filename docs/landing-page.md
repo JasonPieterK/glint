@@ -1,0 +1,49 @@
+# Landing page
+
+Goal: a visitor sees in one screen what Glint does, and can download it or read the source.
+Approved: 2026-12-25. The folder is `site/`. Plain HTML, CSS and JavaScript, no build step.
+
+## Look
+
+The feel of tasteskill.dev, with our own code, text, pictures and colors. Do not copy its code, text, logo, pictures or sponsors.
+
+- Page gradient, top to bottom: charcoal `#14120c`, brown `#4a2c08`, amber `#ffb020`, yellow `#ffd23f`, warm white `#fbf8ef`. Fine grain on it.
+- Dark floating menu bar, 640 px wide, radius 16 px.
+- Content width 1080 px. Reading width 880 px. White cards, radius 28 px, with an inset picture panel.
+- Font: Onest (OFL), in the repository. Commands: JetBrains Mono (OFL).
+- Text on yellow and amber is `#111111`. Yellow text only on charcoal.
+
+## Sections
+
+1. Hero: "The open-source desktop agent for Windows". Buttons: "View source", "Build it yourself". Use "Download for Windows" when a release exists.
+2. Live demo of the pill on a desktop. Tabs: Open an app, Change a setting, Fill a form, Ask first.
+3. How Glint works: steps and Stop, approvals, speak or type, choice of model.
+4. Where your data goes: one task, the local path and the cloud path.
+5. Local mode: a dark card with an amber glow.
+6. Install: three steps, what you need, the unsigned installer warning.
+7. Common questions.
+8. "Try saying": large text that changes between real commands.
+9. Footer: links, licence, privacy, terms, a large "Glint".
+
+## Rules
+
+- Each claim is in README.md, PRIVACY.md or docs/. No invented users, reviews, stars or numbers.
+- The page says that Glint is early and can click the wrong control.
+- Reduced motion: no movement. Each loop that is longer than 5 s has a pause button.
+- It works from 320 px, by keyboard, with contrast 4.5:1 or more.
+
+## Hosting
+
+Address: https://glint.360framed.com. cPanel, Git Version Control, branch `deploy-web`. That branch holds only `site/`.
+
+1. Commit the change in `site/`.
+2. Run `git subtree push --prefix=site origin deploy-web`. Never force-push it: cPanel can only fast-forward.
+3. In cPanel, open Git Version Control, `glint`, Pull or Deploy.
+4. Select "Update from Remote", then "Deploy HEAD Commit". `site/.cpanel.yml` copies the files.
+
+A deploy does not delete old files from the server.
+
+## Not done
+
+- A release, and then the download button.
+- Analytics and translations.
