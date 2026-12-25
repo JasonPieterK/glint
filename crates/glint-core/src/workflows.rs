@@ -3,7 +3,7 @@ use crate::agent::{Outcome, Status, judge, run_local, step_text};
 use crate::commands::{Command, parse_step};
 use crate::desktop::Desktop;
 use crate::i18n::t;
-use crate::safety::{Risk, UiHooks, confirm_destructive, secret_names};
+use crate::safety::{Risk, Told, UiHooks, confirm_destructive, secret_names};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -155,6 +155,10 @@ pub async fn replay(
     }
     let stop = hooks.stop();
     for (i, line) in w.steps.iter().enumerate() {
+        // an open text box of Glint would get the keys
+        while !stop.is_set() && hooks.told().is_some_and(Told::is_open) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         if stop.is_set() {
             return Err("Stopped.".into());
         }

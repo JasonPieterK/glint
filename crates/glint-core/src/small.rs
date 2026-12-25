@@ -1,12 +1,14 @@
 //! The loop for a small local model: a few ranked controls, one constrained JSON answer per step.
 //! Clicks run without a question, typing and Enter always ask, risky controls are never offered.
-use crate::agent::{Agent, MOVED, Outcome, Status, Tokens, count, front_app, left_app, off_goal};
+use crate::agent::{
+    Agent, MOVED, Outcome, Status, Tokens, count, front_app, left_app, off_goal, unless_told,
+};
 use crate::commands::{Command, DEFAULT_SCROLL, Target};
 use crate::desktop::{Control, Desktop, Dir, Rect};
 use crate::i18n::t;
 use crate::op;
 use crate::router;
-use crate::safety::{Risk, UiHooks, classify_in, classify_name};
+use crate::safety::{Risk, Told, UiHooks, classify_in, classify_name};
 use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, estimate_tokens};
 use serde_json::{Value, json};
@@ -253,6 +255,7 @@ impl Agent {
     ) -> Outcome {
         let lang = self.cfg.language.as_str();
         let declined = t(lang, "error.declined");
+        let mut goal = goal.to_string();
         let mut run = op::Run::new(d, hooks);
         (run.local, run.ask_all) = (true, true);
         // what worked, what the last step did, and what not to try again
@@ -266,9 +269,13 @@ impl Agent {
         let (mut tries, mut asked, mut refused) = (0, false, 0);
 
         for _ in 0..STEPS.min(self.cfg.max_steps) {
-            if hooks.stop().is_set() {
+            if hooks.stop().is_set() || !self.wait_for_box(d, hooks).await {
                 return self.out(Status::Stopped, "pill.stopped", run.steps);
             }
+            for line in hooks.told().map(Told::take).unwrap_or_default() {
+                goal.push_str(&format!("\n{line}"));
+            }
+            let goal = goal.as_str();
             if tries >= TRIES {
                 let mut out = self.out(Status::Stopped, "error.need_cloud", run.steps);
                 if let Some(why) = problem {
@@ -362,12 +369,13 @@ impl Agent {
 
             hooks.status(t(lang, "pill.thinking"));
             let estimate = estimate_tokens(&req);
-            let mut stream = match provider.chat(req).await {
-                Ok(s) => s,
-                Err(e) => return crate::agent::fail(e.to_string(), run.steps),
+            let mut stream = match unless_told(hooks, provider.chat(req)).await {
+                Some(Ok(s)) => s,
+                Some(Err(e)) => return crate::agent::fail(e.to_string(), run.steps),
+                None => futures_util::stream::empty().boxed(),
             };
             let (mut text, mut usage) = (String::new(), None);
-            while let Some(ev) = stream.next().await {
+            while let Some(ev) = unless_told(hooks, stream.next()).await.flatten() {
                 match ev {
                     ChatEvent::TextDelta(s) => text.push_str(&s),
                     ChatEvent::Usage { input, output, .. } => usage = Some((input, output)),
@@ -380,6 +388,9 @@ impl Agent {
                 }
             }
             count(tokens, usage, estimate, &text, &[]);
+            if hooks.told().is_some_and(Told::waiting) {
+                continue;
+            }
 
             let reply = answer(&text).unwrap_or_default();
             let action = reply["action"].as_str().unwrap_or("");

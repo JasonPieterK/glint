@@ -532,6 +532,9 @@ impl Agent {
     ) -> Acted {
         let d = run.d;
         let ocr = target.id == OCR_ID;
+        if !run.steps.is_empty() {
+            self.cfg.speed.rest().await;
+        }
         let mut clock = Clock::new(d, run.steps.len() + 1);
         clock.start(Part::Recheck);
         // fresh ids and rectangles: time passed since the list was made
@@ -648,6 +651,9 @@ impl Agent {
         text: &str,
     ) -> Acted {
         let d = run.d;
+        if !run.steps.is_empty() {
+            self.cfg.speed.rest().await;
+        }
         if let Some(f) = field {
             let controls = d.controls().unwrap_or_default();
             if let Err(e) = self.click_verified(run, &controls, f).await? {
@@ -853,7 +859,7 @@ impl Agent {
             if let Err(e) = self.send(run, cmd.clone(), &[]).await? {
                 return Some(Err(e));
             }
-            if let Err(e) = settle(&cmd, d, before, run.hooks.stop()).await {
+            if let Err(e) = settle(&cmd, d, before, run.hooks.stop(), self.cfg.speed).await {
                 return Some(Err(e));
             }
             run.lock = lock_front(d);
@@ -952,7 +958,8 @@ impl Agent {
                     let sent = self.send(&mut run, cmd.clone(), &[]).await;
                     match sent {
                         Some(Ok(_)) => {
-                            let settled = settle(&cmd, d, before, hooks.stop()).await;
+                            let settled =
+                                settle(&cmd, d, before, hooks.stop(), self.cfg.speed).await;
                             run.lock = lock_front(d);
                             Some(settled.map(|_| String::new()))
                         }

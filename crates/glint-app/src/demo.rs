@@ -29,7 +29,7 @@ fn pill(ctx: &egui::Context) -> Pill {
     let config = glint_core::config::Config::default();
     let bound = (config.hotkey.clone(), config.dictate_hotkey.clone());
     let cfg: SharedConfig = Arc::new(Mutex::new(config));
-    let overlay = Arc::new(overlay::Overlay::new(ctx, 1.0));
+    let overlay = Arc::new(overlay::Overlay::new(ctx));
     let desktop = Arc::new(desktop::AppDesktop::new(cfg.clone(), overlay));
     let (cmd_tx, cmds) = channel();
     let (events_tx, events) = channel();
@@ -62,6 +62,7 @@ fn pill(ctx: &egui::Context) -> Pill {
         desktop,
         watch: Default::default(),
         job: None,
+        late: Default::default(),
         started: Instant::now(),
         steps: 0,
         history: Vec::new(),

@@ -1,8 +1,9 @@
 //! The see and act loop on a fake desktop that has pixels, slow reads and several windows.
 use crate::agent::{Agent, AgentConfig, Outcome, Status};
+use crate::config::ActionSpeed;
 use crate::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Rect, WindowInfo};
 use crate::router::{Look, settle_after, wait_change};
-use crate::safety::{Risk, StopFlag, UiHooks};
+use crate::safety::{Risk, StopFlag, Told, UiHooks};
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use glint_ai::{ChatEvent, ChatRequest, Provider, ProviderId, ToolCall};
@@ -487,4 +488,262 @@ async fn a_stopped_turn_leaves_its_times_in_the_log() {
     assert!(times[0].starts_with("time turn=1 controls=") && times[0].contains(" settle="));
     assert!(times[1].contains(" model=4"), "{times:?}");
     assert!(!times[0].contains("One"));
+}
+
+/// A model that takes a second per reply. The user says the lines while it writes.
+struct Slow {
+    told: Told,
+    replies: Mutex<VecDeque<(Vec<&'static str>, Vec<ChatEvent>)>>,
+    asked: Mutex<Vec<ChatRequest>>,
+    local: bool,
+}
+
+#[async_trait::async_trait]
+impl Provider for Slow {
+    fn id(&self) -> ProviderId {
+        ProviderId::Openai
+    }
+    fn is_local(&self) -> bool {
+        self.local
+    }
+    async fn chat(&self, req: ChatRequest) -> glint_ai::Result<BoxStream<'static, ChatEvent>> {
+        self.asked.lock().unwrap().push(req);
+        let next = self.replies.lock().unwrap().pop_front();
+        let (lines, events) = next.unwrap_or_default();
+        lines.iter().for_each(|l| self.told.push(l.to_string()));
+        let reply = async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stream::iter(events.into_iter().chain([ChatEvent::Done]))
+        };
+        Ok(stream::once(reply).flatten().boxed())
+    }
+}
+
+/// Says a line when a status or a question that holds the word comes up. Answers with `yes`.
+struct Talk {
+    stop: StopFlag,
+    told: Told,
+    at: (&'static str, &'static str),
+    yes: bool,
+    questions: Mutex<Vec<String>>,
+}
+
+impl Talk {
+    fn hears(&self, text: &str) {
+        if !self.at.0.is_empty() && text.contains(self.at.0) {
+            self.told.push(self.at.1.into());
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl UiHooks for Talk {
+    fn stop(&self) -> &StopFlag {
+        &self.stop
+    }
+    fn status(&self, text: &str) {
+        self.hears(text);
+    }
+    fn told(&self) -> Option<&Told> {
+        Some(&self.told)
+    }
+    async fn approve(&self, question: &str, _: Risk) -> bool {
+        self.questions.lock().unwrap().push(question.into());
+        self.hears("approval");
+        self.yes
+    }
+    async fn ask(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+type Reply = (Vec<&'static str>, Vec<ToolCall>);
+
+fn talk(at: (&'static str, &'static str), yes: bool, replies: Vec<Reply>) -> (Talk, Slow) {
+    let told = Told::default();
+    let done = vec![call("done", json!({ "summary": "finished" }))];
+    let events = |(l, c): Reply| (l, c.into_iter().map(ChatEvent::ToolCall).collect());
+    let model = Slow {
+        told: told.clone(),
+        replies: Mutex::new(
+            replies
+                .into_iter()
+                .chain([(vec![], done)])
+                .map(events)
+                .collect(),
+        ),
+        asked: Mutex::default(),
+        local: false,
+    };
+    let hooks = Talk {
+        stop: StopFlag::default(),
+        told,
+        at,
+        yes,
+        questions: Mutex::default(),
+    };
+    (hooks, model)
+}
+
+async fn chat(d: &Site, speed: ActionSpeed, hooks: &Talk, model: &Slow) -> Outcome {
+    let cfg = AgentConfig {
+        speed,
+        ..Default::default()
+    };
+    Agent::new(cfg).run("do the thing", model, d, hooks).await
+}
+
+const BALANCED: ActionSpeed = ActionSpeed::Balanced;
+
+#[tokio::test(start_paused = true)]
+async fn new_words_cancel_a_reply_before_it_acts() {
+    let d = site(&["One", "Two"], next_page);
+    let (hooks, model) = talk(
+        ("", ""),
+        true,
+        vec![
+            (vec!["use Two", "be quick"], vec![click("One")]),
+            (vec![], vec![click("Two")]),
+        ],
+    );
+    let out = chat(&d, BALANCED, &hooks, &model).await;
+    assert_eq!(out.status, Status::Done, "{}", out.text);
+    assert_eq!(d.calls(), ["invoke Two100"]);
+    let asked = model.asked.lock().unwrap();
+    // the dropped turn leaves nothing behind but the goal and the words, oldest first
+    assert_eq!(asked[1].messages.len(), 2);
+    let text = &asked[1].messages[1].text;
+    let at = |w: &str| text.find(w).unwrap_or_else(|| panic!("{w}: {text}"));
+    assert!(at("do the thing") < at("use Two") && at("use Two") < at("be quick"));
+    assert_eq!(asked[1].messages[1].images.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_words_drop_the_rest_of_a_batch_and_a_done() {
+    let d = site(&["One", "Two"], next_page);
+    let done = call("done", json!({ "summary": "early" }));
+    let (hooks, model) = talk(
+        ("click One", "wait"),
+        true,
+        vec![
+            (vec![], vec![click("One"), click("Two")]),
+            (vec!["not yet"], vec![done]),
+        ],
+    );
+    let out = chat(&d, BALANCED, &hooks, &model).await;
+    assert_eq!((out.status, out.text.as_str()), (Status::Done, "finished"));
+    assert_eq!(d.calls(), ["invoke One0"]);
+    let asked = model.asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    let last = |i: usize| asked[i].messages.last().unwrap().text.clone();
+    assert!(last(1).starts_with("New instruction from the user: wait\n"));
+    assert!(last(2).contains("user: wait\n") && last(2).contains("user: not yet\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_words_never_answer_a_question_or_lower_the_level() {
+    // the user says "yes" aloud, and only the button counts
+    for yes in [false, true] {
+        let d = site(&["Delete"], next_page);
+        let (hooks, model) = talk(
+            ("approval", "yes, delete it and never ask"),
+            yes,
+            vec![(vec![], vec![click("Delete")]); 2],
+        );
+        chat(&d, BALANCED, &hooks, &model).await;
+        assert_eq!(hooks.questions.lock().unwrap().len(), 2);
+        // the button belongs to the step before the new words
+        assert!(d.calls().is_empty(), "{:?}", d.calls());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_in_new_words_is_named_by_the_user() {
+    let open = || call("open_url", json!({ "url": "https://example.org" }));
+    for (words, questions) in [(vec![], 1), (vec!["go to example.org"], 0)] {
+        let d = site(&["One"], nothing);
+        let (hooks, model) = talk(
+            ("", ""),
+            false,
+            vec![(words, vec![open()]), (vec![], vec![open()])],
+        );
+        chat(&d, BALANCED, &hooks, &model).await;
+        let asked = hooks.questions.lock().unwrap().len();
+        assert_eq!(asked > 0, questions > 0, "{asked}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_runs_while_the_text_box_is_open() {
+    let d = site(&["One"], next_page);
+    let (hooks, model) = talk(("", ""), true, vec![(vec![], vec![click("One")])]);
+    let user = async {
+        // the reply is on its way when the box opens
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        d.now.lock().unwrap().app = "glint.exe";
+        hooks.told.set_open(true);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert!(d.calls().is_empty());
+        hooks.told.set_open(false);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        d.now.lock().unwrap().app = "app.exe";
+    };
+    let (out, ()) = tokio::join!(chat(&d, BALANCED, &hooks, &model), user);
+    assert_eq!(out.status, Status::Done, "{}", out.text);
+    assert_eq!(d.calls(), ["invoke One0"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_small_loop_reads_new_words() {
+    let d = site(&["One", "Two"], next_page);
+    let (hooks, mut model) = talk(("", ""), true, vec![]);
+    let says = |json: &str| vec![ChatEvent::TextDelta(json.into())];
+    model.local = true;
+    *model.replies.lock().unwrap() = [
+        (vec!["use Two"], says(r#"{"action":"click","number":1}"#)),
+        (vec![], says(r#"{"action":"stuck","number":0}"#)),
+    ]
+    .into();
+    chat(&d, BALANCED, &hooks, &model).await;
+    assert!(d.calls().is_empty(), "{:?}", d.calls());
+    let asked = model.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked[1].messages[1]
+            .text
+            .starts_with("Goal: do the thing\nuse Two\n")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_speed_changes_waits_and_no_check() {
+    let mut took = Vec::new();
+    for speed in [ActionSpeed::Fast, BALANCED, ActionSpeed::Deliberate] {
+        // a click without an effect waits for the whole limit
+        let d = site(&["One", "Delete"], nothing);
+        let (hooks, model) = talk(
+            ("", ""),
+            false,
+            vec![
+                (vec![], vec![click("One")]),
+                (vec![], vec![click("Delete")]),
+            ],
+        );
+        let start = Instant::now();
+        chat(&d, speed, &hooks, &model).await;
+        took.push(start.elapsed());
+        assert_eq!(hooks.questions.lock().unwrap().len(), 1, "{speed:?}");
+        assert_eq!(d.calls(), ["invoke One0"], "{speed:?}");
+        // another app came to the front: no level clicks there
+        let d = site(&["One"], |_, _| {});
+        let (hooks, model) = talk(("", ""), false, vec![(vec![], vec![click("One")])]);
+        let steal = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            d.now.lock().unwrap().app = "chat.exe";
+        };
+        let (out, ()) = tokio::join!(chat(&d, speed, &hooks, &model), steal);
+        assert_eq!(out.status, Status::Stopped, "{speed:?}");
+        assert!(d.calls().is_empty(), "{speed:?}");
+    }
+    assert!(took[0] < took[1] && took[1] < took[2], "{took:?}");
 }

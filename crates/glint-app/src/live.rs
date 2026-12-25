@@ -4,13 +4,14 @@ use crate::winhost::{SharedConfig, lock};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use glint_ai::{LiveConfig, LiveEvent, LiveInput, LiveSession, ProviderId};
-use glint_core::agent::Observed;
-use glint_core::commands::Command;
-use glint_core::config::AskBefore;
-use glint_core::desktop::Desktop;
+use glint_core::agent::{CLICK_MS, MOVED, Observed, SOFT_MS, after_wait, describe, judge, recheck};
+use glint_core::commands::{Command, Target};
+use glint_core::config::{ActionSpeed, AskBefore};
+use glint_core::desktop::{Control, Desktop};
+use glint_core::router::{Look, settle_after};
 use glint_core::safety::{
-    Risk, SCREEN_IS_DATA, UiHooks, confirm_destructive, is_foreign_url, is_stop_phrase,
-    needs_approval, secret_names,
+    Risk, SCREEN_IS_DATA, StopFlag, Told, UiHooks, confirm_destructive, is_foreign_url,
+    is_stop_phrase, needs_approval, secret_names,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const SYSTEM: &str = "You are Glint. You hear the user and see their screen as pictures. \
 Use the tools to click, type and open things. Do one small step, then check the screen. \
+Each tool result ends with a numbered list of the controls. Call screenshot to get the list before the first click. \
+Click a control by target (its name) or number. Use x and y (0 to 1000 grid) only if no control fits. \
 Keep spoken answers short. Never enter passwords or payment details. \
 If the user says stop, call the stop tool.";
 const MAX_BUFFER_SECS: usize = 10;
@@ -445,6 +448,15 @@ async fn connect(
     r.map_err(|e| e.to_string())
 }
 
+/// What the voice model knew when it sent a call.
+#[derive(Clone, Default)]
+pub struct Seen {
+    /// The last list it got. Its numbers count in this one.
+    list: Vec<Control>,
+    /// Another call ran after that list.
+    later: bool,
+}
+
 type ToolDone = (String, String, String, Option<Vec<u8>>);
 
 async fn run(
@@ -494,13 +506,16 @@ async fn run(
             std::pin::Pin<Box<dyn std::future::Future<Output = ToolDone> + '_>>,
         > = FuturesUnordered::new();
         let mut queue: VecDeque<(String, String, serde_json::Value)> = VecDeque::new();
+        let mut seen = Seen::default();
         let mut gate = MicGate::default();
         loop {
             if tools.is_empty()
                 && let Some((id, name, args)) = queue.pop_front()
             {
+                let known = seen.clone();
+                seen.later = true;
                 tools.push(Box::pin(async move {
-                    let (text, img) = tool(inner, &name, &args, display).await;
+                    let (text, img) = tool(inner, &name, &args, display, known).await;
                     (id, name, text, img)
                 }));
             }
@@ -558,11 +573,15 @@ async fn run(
                     }
                     Some(LiveEvent::Error(_)) | None => break,
                 },
-                Some((id, name, output, img)) = tools.next(), if !tools.is_empty() => {
+                Some((id, name, mut output, img)) = tools.next(), if !tools.is_empty() => {
                     if let Some(j) = img { let _ = s.input.send(LiveInput::Frame(j)).await; }
                     // The last reply of a batch carries the screen after the action.
                     let last = tools.is_empty() && queue.is_empty() && utterance.is_none();
                     let frame = if last { inner.desktop.screenshot(display).ok() } else { None };
+                    if last {
+                        seen = Seen { list: inner.desktop.controls().unwrap_or_default(), later: false };
+                        output = format!("{output}\n{}", describe(&seen.list).0);
+                    }
                     if streams && let Some(f) = &frame {
                         pacer.inline(f);
                         capture_at = streaming.then(|| Instant::now() + FRAME_INTERVAL);
@@ -617,6 +636,7 @@ async fn tool(
     name: &str,
     args: &serde_json::Value,
     display: usize,
+    seen: Seen,
 ) -> (String, Option<Vec<u8>>) {
     match name {
         "done" => return ("Noted.".into(), None),
@@ -633,31 +653,58 @@ async fn tool(
         Err(e) => return (format!("Error: {e}"), None),
     };
     // read first: the lock must not be held across the await
-    let (ask, skip, lang, autonomous) = {
+    let (ask, skip, lang, autonomous, speed) = {
         let c = crate::winhost::lock(&inner.cfg);
         (
             c.ask_before,
             c.skip_delete_confirm,
             c.language.clone(),
             c.autonomous,
+            c.action_speed,
         )
     };
+    let d = inner.desktop.as_ref();
+    let before = Look::with(d, d.controls().unwrap_or_default());
     match run_gated(
         &cmd,
-        inner.desktop.as_ref(),
+        d,
         inner.hooks.as_ref(),
         ask,
         display,
         &lang,
         skip,
         autonomous,
-        true,
+        Some(&seen),
     )
     .await
     {
-        Ok(o) => (o.text, o.image),
+        Ok(o) => match take_effect(&cmd, d, before, inner.hooks.stop(), speed).await {
+            Ok(()) => (o.text, o.image),
+            Err(e) => (format!("Error: {e}"), None),
+        },
         Err(e) => (format!("Error: {e}"), None),
     }
+}
+
+/// Wait for the effect of a command, so the list and the frame after it show the new screen.
+async fn take_effect(
+    cmd: &Command,
+    d: &dyn Desktop,
+    before: Look,
+    stop: &StopFlag,
+    speed: ActionSpeed,
+) -> Result<(), String> {
+    let ms = match cmd {
+        Command::Open(_) | Command::OpenUrl(_) | Command::OpenIn(..) => {
+            return glint_core::agent::settle(cmd, d, before.screen.0, stop, speed).await;
+        }
+        Command::Click(_) | Command::DoubleClick(_) | Command::RightClick(_) => CLICK_MS,
+        Command::Type(_) | Command::Press(_) | Command::Scroll { .. } => SOFT_MS,
+        _ => return Ok(()),
+    };
+    settle_after(d, &before, speed.limit(ms)).await;
+    speed.rest().await;
+    Ok(())
 }
 
 /// Typing pause, risk check, approval, then exec. Also used for local commands from the bar.
@@ -671,39 +718,64 @@ pub async fn run_gated(
     lang: &str,
     skip_delete_confirm: bool,
     autonomous: bool,
-    // a realtime voice model sent it
-    live: bool,
+    // a realtime voice model sent it, and this is what it knew
+    live: Option<&Seen>,
 ) -> Result<Observed, String> {
     hooks.status(&cmd.to_line().unwrap_or_else(|| {
         let debug = format!("{cmd:?}").to_lowercase();
         debug.split(['(', ' ']).next().unwrap_or_default().into()
     }));
-    let controls = d.controls().unwrap_or_default();
+    let mut controls = d.controls().unwrap_or_default();
     if cmd.is_input() {
         let mut waited = 0;
-        while d.user_active_since(1500) && waited < 60_000 && !hooks.stop().is_set() {
+        let typing = || d.user_active_since(1500);
+        // an open text box of Glint would get the text
+        let open = || hooks.told().is_some_and(Told::is_open);
+        while (typing() && waited < 60_000 || open()) && !hooks.stop().is_set() {
             tokio::time::sleep(Duration::from_millis(250)).await;
             waited += 250;
         }
+    }
+    let mut cmd = cmd.clone();
+    if let Some(seen) = live {
+        // the agent makes the same check before each step
+        match recheck(cmd, d, &seen.list, seen.later, None, display).await {
+            Some((c, list)) => {
+                // a number that is not in its list must not find a control in a newer one
+                controls = match (list, c.target()) {
+                    (Some(list), _) => list,
+                    (None, Some(Target::Number(_))) => seen.list.clone(),
+                    _ => d.controls().unwrap_or_default(),
+                };
+                cmd = c;
+            }
+            None => return Err("The screen is not what you saw. Look again.".into()),
+        }
+    }
+    if cmd.is_input() {
         let front = d.foreground().unwrap_or_default();
-        let (risk, reached) = glint_core::agent::judge(cmd, d, &controls, display, &front);
-        let refusal = || {
+        let (risk, reached) = judge(&cmd, d, &controls, display, &front);
+        let refusal = |cmd: &Command, controls: &[Control]| {
             let own = cmd
                 .target()
-                .and_then(|t| glint_core::agent::point_of(t, d, &controls, display))
+                .and_then(|t| glint_core::agent::point_of(t, d, controls, display))
                 .is_some_and(|(x, y)| glint_win::window::is_own(x, y));
             let app = d.foreground().unwrap_or_default().app;
             live_refusal(cmd, &app, own, hooks.approval_open())
         };
-        if live && let Some(why) = refusal() {
+        if live.is_some()
+            && let Some(why) = refusal(&cmd, &controls)
+        {
             return Err(why.into());
         }
+        let mut asked = false;
         // same question as the agent asks before a saved secret is typed
-        let secrets = match cmd {
+        let secrets = match &cmd {
             Command::Type(t) => secret_names(t),
             _ => Vec::new(),
         };
         if !secrets.is_empty() {
+            asked = true;
             let q = crate::strings::s(lang, "secret_q")
                 .replace("{names}", &secrets.join(", "))
                 .replace("{app}", &front.app);
@@ -711,14 +783,22 @@ pub async fn run_gated(
                 return Err(glint_core::i18n::t(lang, "error.declined").to_string());
             }
         }
-        if needs_yes(cmd, risk, ask, skip_delete_confirm, autonomous, live) {
+        if needs_yes(
+            &cmd,
+            risk,
+            ask,
+            skip_delete_confirm,
+            autonomous,
+            live.is_some(),
+        ) {
+            asked = true;
             let q = format!(
                 "{} {}",
                 glint_core::i18n::t(lang, risk.key()),
-                match cmd {
+                match &cmd {
                     Command::Window(w) => w.question_for(d)?,
                     Command::Type(t) => format!("type {t:?}"),
-                    _ => glint_core::agent::step_text(cmd, &reached),
+                    _ => glint_core::agent::step_text(&cmd, &reached),
                 }
             );
             if !hooks.approve(q.trim(), risk).await {
@@ -726,26 +806,37 @@ pub async fn run_gated(
             }
         }
         // the screen can change while the question is open
-        if live {
-            if let Some(why) = refusal() {
-                return Err(why.into());
+        if live.is_some() {
+            let now = d.foreground().unwrap_or_default();
+            let aimed =
+                matches!(cmd, Command::Type(_) | Command::Press(_)) || cmd.target().is_some();
+            if aimed && now.app != front.app {
+                return Err(MOVED.into());
             }
-            if matches!(cmd, Command::Type(_) | Command::Press(_))
-                && d.foreground().unwrap_or_default().app != front.app
-            {
-                return Err("The front window changed. Nothing was sent. Look again.".into());
+            if asked {
+                if let Some(fresh) = after_wait(&cmd, d, &controls, display).await? {
+                    (cmd, controls) = fresh;
+                }
+                // the yes was for the old risk
+                if judge(&cmd, d, &controls, display, &now).0 != risk {
+                    return Err(MOVED.into());
+                }
+            }
+            if let Some(why) = refusal(&cmd, &controls) {
+                return Err(why.into());
             }
         }
     }
     if hooks.stop().is_set() {
         return Err(glint_core::i18n::t(lang, "pill.stopped").to_string());
     }
-    glint_core::agent::exec(cmd, d, &controls, display).await
+    glint_core::agent::exec(&cmd, d, &controls, display).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glint_core::desktop::{Badge, Button, DResult, Dir, Rect, WindowInfo};
 
     #[test]
     fn resample_16k_to_24k_grows_by_half() {
@@ -850,5 +941,170 @@ mod tests {
         let open = Command::Open("notepad".into());
         assert!(live_refusal(&open, "glint.exe", false, true).is_none());
         assert!(live_asks(&open) && live_asks(&key) && live_asks(&Command::Type("a".into())));
+    }
+
+    /// Rows of 100 by 30 pixels. An id is the place in the list, like the real one.
+    #[derive(Default)]
+    struct Rows {
+        names: Mutex<Vec<&'static str>>,
+        title: Mutex<&'static str>,
+        log: Mutex<Vec<String>>,
+        stop: StopFlag,
+        /// The list and the title after the user said yes.
+        after_yes: Option<(Vec<&'static str>, &'static str)>,
+    }
+
+    fn rows(names: &[&'static str]) -> Rows {
+        Rows {
+            names: Mutex::new(names.to_vec()),
+            ..Default::default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl UiHooks for Rows {
+        fn stop(&self) -> &StopFlag {
+            &self.stop
+        }
+        fn status(&self, _: &str) {}
+        async fn approve(&self, question: &str, _: Risk) -> bool {
+            self.log.lock().unwrap().push(format!("asked {question}"));
+            if let Some((names, title)) = &self.after_yes {
+                self.names.lock().unwrap().clone_from(names);
+                *self.title.lock().unwrap() = title;
+            }
+            true
+        }
+        async fn ask(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    impl Desktop for Rows {
+        fn screen_rect(&self, _: usize) -> DResult<Rect> {
+            Ok(Rect {
+                left: 0,
+                top: 0,
+                right: 1000,
+                bottom: 1000,
+            })
+        }
+        fn screenshot(&self, _: usize) -> DResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn crop(&self, _: Rect) -> DResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn foreground(&self) -> DResult<WindowInfo> {
+            Ok(WindowInfo {
+                title: self.title.lock().unwrap().to_string(),
+                app: "chrome.exe".into(),
+                ..Default::default()
+            })
+        }
+        fn controls(&self) -> DResult<Vec<Control>> {
+            let names = self.names.lock().unwrap();
+            let row = |(i, name): (usize, &&str)| Control {
+                id: i.to_string(),
+                name: name.to_string(),
+                role: "Button".into(),
+                rect: Rect {
+                    left: 0,
+                    top: i as i32 * 100,
+                    right: 100,
+                    bottom: i as i32 * 100 + 30,
+                },
+                selected: None,
+            };
+            Ok(names.iter().enumerate().map(row).collect())
+        }
+        fn invoke(&self, id: &str) -> DResult<()> {
+            let name = self.names.lock().unwrap()[id.parse::<usize>().unwrap()];
+            self.log.lock().unwrap().push(format!("invoke {name}"));
+            Ok(())
+        }
+        fn click(&self, x: i32, y: i32, _: Button, _: bool) -> DResult<()> {
+            self.log.lock().unwrap().push(format!("click {x},{y}"));
+            Ok(())
+        }
+        fn type_text(&self, _: &str) -> DResult<()> {
+            Ok(())
+        }
+        fn press_key(&self, _: &str) -> DResult<()> {
+            Ok(())
+        }
+        fn scroll(&self, _: Dir, _: i32) -> DResult<()> {
+            Ok(())
+        }
+        fn open_app(&self, _: &str) -> DResult<()> {
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> DResult<()> {
+            Ok(())
+        }
+        fn user_active_since(&self, _: u64) -> bool {
+            false
+        }
+        fn show_badges(&self, _: Vec<Badge>) -> DResult<()> {
+            Ok(())
+        }
+        fn hide_badges(&self) {}
+        fn point_at(&self, _: i32, _: i32, _: &str) -> DResult<()> {
+            Ok(())
+        }
+        fn record_screen(&self, _: bool) -> DResult<()> {
+            Ok(())
+        }
+    }
+
+    /// One click of the voice model that last got `list`. Gives what the desktop did.
+    fn live_click(d: &Rows, list: &[&'static str], later: bool, target: Target) -> Vec<String> {
+        let list = rows(list).controls().unwrap();
+        let (cmd, seen) = (Command::Click(target), Seen { list, later });
+        let ask = AskBefore::Sensitive;
+        let run = run_gated(&cmd, d, d, ask, 0, "en", false, false, Some(&seen));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(run);
+        d.log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_live_click_lands_on_what_the_model_saw() {
+        // a row came in above, so number 2 of the old list is number 3 now
+        let d = rows(&["New", "One", "Two"]);
+        let did = live_click(&d, &["One", "Two"], false, Target::Number(2));
+        assert_eq!(did, ["invoke Two"]);
+        // a number that the model never got, and a control that is gone
+        let d = rows(&["One", "Two"]);
+        assert!(live_click(&d, &[], false, Target::Number(2)).is_empty());
+        assert!(live_click(&d, &["Old"], false, Target::Number(1)).is_empty());
+        // a point: another control came under it since the call before
+        let at = || Target::Pos(50, 110);
+        let did = live_click(&d, &["One", "Two"], true, at());
+        assert_eq!(did.last().unwrap(), "click 50,110");
+        let d = rows(&["One", "Delete"]);
+        assert!(live_click(&d, &["One", "Two"], true, at()).is_empty());
+    }
+
+    #[test]
+    fn a_live_click_is_checked_again_after_a_yes() {
+        let clicks = |after: (Vec<&'static str>, &'static str), target| {
+            let d = Rows {
+                after_yes: Some(after),
+                ..rows(&["Send"])
+            };
+            let did = live_click(&d, &["Send"], false, target);
+            assert!(did[0].starts_with("asked "), "{did:?}");
+            did[1..].to_vec()
+        };
+        let number = || Target::Number(1);
+        assert_eq!(clicks((vec!["New", "Send"], ""), number()), ["invoke Send"]);
+        for target in [number(), Target::Pos(50, 10)] {
+            assert!(clicks((vec!["Pay now"], ""), target.clone()).is_empty());
+            assert!(clicks((vec!["Send"], "Checkout - Shop"), target).is_empty());
+        }
     }
 }

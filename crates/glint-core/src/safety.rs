@@ -3,8 +3,8 @@ use crate::commands::{Command, Target};
 use crate::config::AskBefore;
 use crate::desktop::{Found, WindowInfo};
 use glint_win::input::{Modifier, parse_chord};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The most costly risk comes first, so `min` of two readings is the one to ask about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -828,6 +828,33 @@ impl StopFlag {
     }
 }
 
+/// What the user says while a task runs, and whether the text box of Glint is open. The pill holds
+/// one clone, the agent loop reads the other.
+#[derive(Clone, Debug, Default)]
+pub struct Told(Arc<(Mutex<Vec<String>>, AtomicBool)>);
+
+impl Told {
+    fn lines(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn push(&self, line: String) {
+        self.lines().push(line);
+    }
+    /// The instructions that nobody has read yet, oldest first.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.lines())
+    }
+    pub fn waiting(&self) -> bool {
+        !self.lines().is_empty()
+    }
+    pub fn set_open(&self, open: bool) {
+        self.0.1.store(open, Ordering::SeqCst);
+    }
+    pub fn is_open(&self) -> bool {
+        self.0.1.load(Ordering::SeqCst)
+    }
+}
+
 /// True when a spoken or typed line only says "stop".
 pub fn is_stop_phrase(text: &str) -> bool {
     let t: String = text
@@ -873,6 +900,10 @@ pub trait UiHooks: Send + Sync {
     /// True while a yes or no question waits for the user.
     fn approval_open(&self) -> bool {
         false
+    }
+    /// New instructions during a task. They never answer `approve`.
+    fn told(&self) -> Option<&Told> {
+        None
     }
     /// Ask the user a question. None when stopped or no answer.
     async fn ask(&self, question: &str) -> Option<String>;
