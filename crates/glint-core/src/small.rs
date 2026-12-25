@@ -22,6 +22,11 @@ action: \"click\" (\"number\" of a listed control), \"type\" (\"text\" into the 
 The goal may have typos or Indonesian words: take the control that means the same. \
 If two controls fit equally well, or none does, reply stuck. Do not guess. /no_think";
 
+/// Buttons that refuse. Offered only when the goal says the word.
+const REFUSE: &[&str] = &[
+    "cancel", "decline", "reject", "deny", "leave", "batal", "tolak",
+];
+
 /// Words the small model may not click, on top of every risk `classify_name` knows.
 const NEVER: &[&str] = &[
     "close",
@@ -136,12 +141,14 @@ pub(crate) fn shared(goal: &str, want: &[String], name: &str) -> usize {
 fn ranked(goal: &str, controls: &[Control], failed: &[(String, String)]) -> Vec<usize> {
     let want = wanted(goal);
     let said = format!(" {} ", words(goal).join(" "));
-    // shared words first, then a name the goal says in full
+    let text = says(goal, TEXT);
+    // shared words first, then a name the goal says in full, then a field for text
     let score = |c: &Control| {
         let name = words(&c.name).join(" ");
         (
             shared(goal, &want, &c.name),
             said.contains(&format!(" {name} ")),
+            text && op::takes_text(&c.role),
         )
     };
     let mut list: Vec<usize> = (0..controls.len())
@@ -152,6 +159,9 @@ fn ranked(goal: &str, controls: &[Control], failed: &[(String, String)]) -> Vec<
                 && c.rect.height() > 0
                 && !never(&c.name)
                 && !off_goal(goal, &c.name)
+                && !words(&c.name)
+                    .iter()
+                    .any(|w| REFUSE.contains(&w.as_str()) && !want.contains(w))
                 && !failed.iter().any(|(n, r)| *n == c.name && *r == c.role)
         })
         .collect();
@@ -203,6 +213,88 @@ fn open_word(goal: &str, clicked: &[String], d: &dyn Desktop, shown: &[Control])
     })
 }
 
+/// Goals that need text in a field: a click or a scroll alone never ends them.
+const TEXT: &[&str] = &[
+    "search", "find", "type", "write", "enter", "fill", "look up", "cari", "ketik", "tulis", "isi",
+];
+
+/// Goals where Enter follows the text.
+const SEEK: &[&str] = &["search", "find", "look up", "cari"];
+
+/// Words that join two steps.
+const AND: &[&str] = &["and", "then", "dan", "lalu", "kemudian"];
+
+/// The last step ended the goal, so the model need not say so. Small models repeat a click that
+/// worked. The screen still has the same controls, and each goal word on it is covered.
+fn finished(
+    goal: &str,
+    clicked: &[String],
+    typed: bool,
+    field: bool,
+    before: &router::Screen,
+    d: &dyn Desktop,
+) -> bool {
+    let now = d.controls().unwrap_or_default();
+    // the goal is one step and says the whole name: "mute the call" and "Mute"
+    let said = words(goal);
+    let one = !said.iter().any(|w| AND.contains(&w.as_str())) && !goal.contains(',');
+    let whole = |n: &String| words(n).iter().all(|w| said.contains(w));
+    let last = clicked.last().map_or("", String::as_str);
+    let named = one && clicked.last().is_some_and(whole);
+    (typed || !needs_text(goal, last) && (!field || named))
+        && same_names(&before.1, &now)
+        && (named || open_word(goal, clicked, d, &now).is_none())
+}
+
+fn says(goal: &str, any: &[&str]) -> bool {
+    let said = format!(" {} ", words(goal).join(" "));
+    any.iter().any(|w| said.contains(&format!(" {w} "))) && !said.contains(" find out ")
+}
+
+/// The text of a search goal: "search this page for old invoices" gives "old invoices".
+fn query(goal: &str) -> Option<String> {
+    let lower = goal.to_lowercase();
+    // `lower` can have other byte offsets than `goal` in some languages
+    let goal = if lower.len() == goal.len() {
+        goal
+    } else {
+        &lower
+    };
+    // the spaces keep "research" out
+    let verb = SEEK
+        .iter()
+        .filter_map(|w| {
+            let at = format!(" {lower}").find(&format!(" {w} "))?;
+            Some((at, w.len()))
+        })
+        .min()?;
+    let mut from = verb.0 + verb.1;
+    if let Some(i) = lower.get(from..)?.find(" for ") {
+        from += i + 5;
+    }
+    let rest = lower.get(from..)?;
+    let to = [" on th", " in th", " in here", " di sini", " di halaman"]
+        .iter()
+        .filter_map(|w| rest.find(w))
+        .min()
+        .unwrap_or(rest.len());
+    let text = goal
+        .get(from..from + to)?
+        .trim()
+        .trim_matches(['"', '.', '?']);
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The goal wants text in a field. "find the language button" does not: that names `clicked`.
+fn needs_text(goal: &str, clicked: &str) -> bool {
+    let named = |q: String| shared(&q, &things(&q), clicked) > 0;
+    says(goal, TEXT) && !query(goal).is_some_and(named)
+}
+
+fn same_names(a: &[Control], b: &[Control]) -> bool {
+    a.iter().map(|c| &c.name).eq(b.iter().map(|c| &c.name))
+}
+
 /// Two controls the goal cannot tell apart: they hold the same goal words.
 fn equals(goal: &str, shown: &[Control]) -> Option<Vec<Control>> {
     let want = things(goal);
@@ -242,9 +334,12 @@ fn line(c: &Control, all: &[Control], window: Rect) -> String {
 
 impl Agent {
     /// One decision per turn: list, ask, act, check, and tell the model what happened.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn small_loop(
         &self,
         goal: &str,
+        // what the built-in steps did before
+        before: &str,
         provider: &dyn Provider,
         d: &dyn Desktop,
         hooks: &dyn UiHooks,
@@ -264,6 +359,18 @@ impl Agent {
         let mut screens: Vec<router::Screen> = Vec::new();
         let mut moves: Vec<(router::Screen, String)> = Vec::new();
         let (mut tries, mut asked, mut refused) = (0, false, 0);
+        let mut typed = false;
+        // the last click left the screen as it was, so it was a field
+        let mut in_field = false;
+        // the lists that a scroll has already moved past
+        let mut scrolled: Vec<router::Screen> = Vec::new();
+        let done = |steps: Vec<String>| Outcome {
+            status: Status::Done,
+            text: t(lang, "pill.done").to_string(),
+            steps,
+            tokens: Tokens::default(),
+            tiers: Vec::new(),
+        };
 
         for _ in 0..STEPS.min(self.cfg.max_steps) {
             if hooks.stop().is_set() {
@@ -329,7 +436,18 @@ impl Agent {
                 actions.push("enter");
             }
             actions.push("scroll");
+            // the goal needs text and a field was clicked: only its text can come next
+            if in_field && !typed && actions.contains(&"type") {
+                actions.retain(|a| matches!(*a, "type" | "stuck"));
+            }
+            // the text is in: send it, or press a button that the goal names
+            if in_field && typed {
+                actions.retain(|a| matches!(*a, "enter" | "done") || *a == "click" && !unmatched);
+            }
             let mut user = format!("Goal: {goal}");
+            if !before.is_empty() {
+                user.push_str(&format!("\n{before}"));
+            }
             if !self.cfg.instructions.trim().is_empty() {
                 user.push_str(&format!(
                     "\nUser instructions: {}",
@@ -342,7 +460,13 @@ impl Agent {
             if !last.is_empty() {
                 user.push_str(&format!("\nLast result: {last}"));
             }
-            user.push_str("\nControls:");
+            let ask_text = !actions.contains(&"click") && in_field && !typed;
+            if ask_text {
+                shown.clear();
+                user.push_str("\nThe field has the focus. Reply type with the text for it.");
+            } else {
+                user.push_str("\nControls:");
+            }
             for (n, c) in shown.iter().enumerate() {
                 user.push_str(&format!("\n{}. {}", n + 1, line(c, &shown, front.rect)));
             }
@@ -362,11 +486,26 @@ impl Agent {
 
             hooks.status(t(lang, "pill.thinking"));
             let estimate = estimate_tokens(&req);
-            let mut stream = match provider.chat(req).await {
-                Ok(s) => s,
-                Err(e) => return crate::agent::fail(e.to_string(), run.steps),
-            };
             let (mut text, mut usage) = (String::new(), None);
+            // the text of a search is in the goal, and Enter ends it: neither needs a model
+            let send = in_field && typed && says(goal, SEEK) && actions.contains(&"enter");
+            let own = match (ask_text, send) {
+                (true, _) if !says(goal, AND) => query(goal)
+                    .map(|q| json!({ "action": "type", "number": 0, "text": q }).to_string()),
+                (_, true) => Some(json!({ "action": "enter", "number": 0 }).to_string()),
+                _ => None,
+            };
+            let send = own.is_some();
+            let mut stream = match send {
+                true => {
+                    text = own.unwrap_or_default();
+                    futures_util::stream::empty().boxed()
+                }
+                false => match provider.chat(req).await {
+                    Ok(s) => s,
+                    Err(e) => return crate::agent::fail(e.to_string(), run.steps),
+                },
+            };
             while let Some(ev) = stream.next().await {
                 match ev {
                     ChatEvent::TextDelta(s) => text.push_str(&s),
@@ -379,20 +518,16 @@ impl Agent {
                     return self.out(Status::Stopped, "pill.stopped", run.steps);
                 }
             }
-            count(tokens, usage, estimate, &text, &[]);
+            if !send {
+                count(tokens, usage, estimate, &text, &[]);
+            }
 
             let reply = answer(&text).unwrap_or_default();
             let action = reply["action"].as_str().unwrap_or("");
             // "done" before anything happened is a guess
             if action == "done" && !history.is_empty() {
                 let Some(word) = open_word(goal, &clicked, d, &shown) else {
-                    return Outcome {
-                        status: Status::Done,
-                        text: t(lang, "pill.done").to_string(),
-                        steps: run.steps,
-                        tokens: Tokens::default(),
-                        tiers: Vec::new(),
-                    };
+                    return done(run.steps);
                 };
                 refused += 1;
                 last = format!("not done: nothing you did covers \"{word}\" yet.");
@@ -402,6 +537,43 @@ impl Agent {
                 let mut out = self.out(Status::Stopped, "error.need_cloud", run.steps);
                 out.text = format!("I could not confirm that the goal is done: \"{word}\".");
                 return out;
+            }
+            // No listed name holds a word of the goal, so a click would be a guess and the control
+            // can be further down. A scroll changes nothing else.
+            let here = router::screen(d);
+            if matches!(action, "click" | "stuck" | "done")
+                && unmatched
+                && !in_field
+                && !shown.is_empty()
+                && scrolled.len() < 3
+                && !scrolled.contains(&here)
+            {
+                scrolled.push(here.clone());
+                let down = Command::Scroll {
+                    dir: Dir::Down,
+                    amount: DEFAULT_SCROLL,
+                };
+                match self
+                    .act(down, d, hooks, &controls, &mut run.steps, true, false)
+                    .await
+                {
+                    None => return self.out(Status::Stopped, "pill.stopped", run.steps),
+                    Some(Ok(_)) if router::wait_change(d, &here, 400).await => {
+                        let new = d.controls().unwrap_or_default();
+                        let fits = |c: &Control| shared(goal, &things(goal), &c.name) > 0;
+                        if action != "click" || new.iter().any(fits) {
+                            last = "scrolled down: the list changed".into();
+                            continue;
+                        }
+                        // nothing better below: go back to the pick
+                        run.steps.pop();
+                        let _ = d.scroll(Dir::Up, DEFAULT_SCROLL);
+                        router::wait_change(d, &(here.0.clone(), new), 400).await;
+                    }
+                    _ => {
+                        run.steps.pop();
+                    }
+                }
             }
             if action == "stuck" || action == "done" {
                 let mut out = self.out(Status::Stopped, "error.need_cloud", run.steps);
@@ -437,6 +609,13 @@ impl Agent {
                 ("type", Some(s), _)
                     if !s.is_empty() && !s.contains(['\n', '\r']) && !s.contains("{{") =>
                 {
+                    // a small model invents text: "find flights" gave "Jakarta"
+                    let said = words(&format!("{goal} {}", self.cfg.instructions));
+                    if !words(s).iter().all(|w| said.contains(w)) {
+                        tries += 1;
+                        last = format!("not typed: \"{s}\" is not in the goal.");
+                        continue;
+                    }
                     Command::Type(s.into())
                 }
                 _ => {
@@ -470,6 +649,13 @@ impl Agent {
                     None => return self.out(Status::Stopped, "pill.stopped", run.steps),
                     Some(Err(e)) if e == declined => return crate::agent::fail(e, run.steps),
                     Some(Err(e)) => {
+                        // the pick was the best one, so any other control would be a guess
+                        let lost = e == MOVED || e.ends_with(" is gone.");
+                        if !lost {
+                            let mut out = self.out(Status::Stopped, "error.need_cloud", run.steps);
+                            out.text = e;
+                            return out;
+                        }
                         tries += 1;
                         failed.push(key);
                         last = e.clone();
@@ -478,8 +664,21 @@ impl Agent {
                     Some(Ok(what)) => {
                         history.push(said.clone());
                         clicked.push(target.name.clone());
+                        let is_field = op::takes_text(&target.role);
                         last = format!("{said}: {what}");
                         problem = None;
+                        if finished(goal, &clicked, typed, is_field, &step.0, d) {
+                            return done(run.steps);
+                        }
+                        // a second click on a control that worked would undo it
+                        let same = same_names(&step.0.1, &d.controls().unwrap_or_default());
+                        let field = |f: crate::desktop::Found| op::takes_text(&f.role);
+                        in_field = same
+                            && (is_field
+                                || needs_text(goal, &target.name) && d.focused().is_none_or(field));
+                        if same {
+                            failed.push(key.clone());
+                        }
                         // back on a screen it has seen: the same control again would undo it
                         if screens.contains(&router::screen(d)) {
                             failed.push(key);
@@ -526,6 +725,12 @@ impl Agent {
                     // a step that did nothing is not progress
                     if what != NOTHING {
                         history.push(said);
+                        typed |= matches!(cmd, Command::Type(_));
+                        if matches!(cmd, Command::Press(_))
+                            && finished(goal, &clicked, typed, false, &step.0, d)
+                        {
+                            return done(run.steps);
+                        }
                     }
                 }
             }
@@ -581,6 +786,23 @@ mod tests {
             list[ranked("network", &list, &failed)[0]].name,
             "Information"
         );
+    }
+
+    #[test]
+    fn takes_the_search_text_from_the_goal() {
+        for (goal, text) in [
+            ("search this page for Old Invoices", "Old Invoices"),
+            ("find cats on this page", "cats"),
+            ("cari kucing lucu di sini", "kucing lucu"),
+            ("find \"red shoes\"", "red shoes"),
+        ] {
+            assert_eq!(query(goal).as_deref(), Some(text), "{goal}");
+        }
+        assert!(needs_text("find cats on this page", "Search box"));
+        assert!(!needs_text("find the language button", "Language"));
+        assert_eq!(query("write my research on this page"), None);
+        assert_eq!(query("search"), None);
+        assert_eq!(query("open the menu"), None);
     }
 
     #[test]

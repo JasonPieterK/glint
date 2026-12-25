@@ -937,6 +937,12 @@ impl Agent {
         let cheap = cheap.await;
         // the note can hold names from the screen, so it is not the user's word
         let said = format!("{goal}\n{}", self.cfg.instructions);
+        // The error text would only add false goal words for a small model.
+        let done = match handoff.steps.is_empty() {
+            true => "",
+            false => handoff.note.as_str(),
+        };
+        let plain = goal;
         let goal = &match handoff.note.as_str() {
             "" => goal.to_string(),
             note => format!("{goal}\n{note}"),
@@ -948,7 +954,8 @@ impl Agent {
         let mut out = match cheap {
             Some(out) => out,
             None if narrow => {
-                self.small_loop(goal, provider, desktop, hooks, &mut tokens, &mut tiers)
+                let (tokens, tiers) = (&mut tokens, &mut tiers);
+                self.small_loop(plain, done, provider, desktop, hooks, tokens, tiers)
                     .await
             }
             None => {
@@ -2861,8 +2868,8 @@ mod tests {
 
     #[tokio::test]
     async fn lan_provider_gets_the_narrow_loop() {
-        // A click that nothing reacts to is dropped, and the model is asked again.
-        let model = OnLan(small(vec![says("click", 1, ""), says("click", 1, "")]));
+        // After a click that nothing reacts to, another control would be a guess.
+        let model = OnLan(small(vec![says("click", 1, "")]));
         let desktop = MockDesktop {
             controls: vec![control("c1", "Go"), control("c2", "Next")],
             ..Default::default()
@@ -2873,12 +2880,12 @@ mod tests {
         // no readable state, so no second click
         assert_eq!(
             out.text,
-            "I clicked Next, but could not confirm that it did anything."
+            "I clicked Go, but could not confirm that it did anything."
         );
-        assert_eq!(desktop.calls(), ["invoke c1", "invoke c2"]);
+        assert_eq!(desktop.calls(), ["scroll down 3", "invoke c1"]);
         let reqs = model.0.0.1.lock().unwrap();
         assert!(reqs[0].schema.is_some() && reqs[0].tools.is_empty());
-        assert!(!reqs[1].messages[1].text.contains("1. Go"));
+        assert_eq!(reqs.len(), 1);
     }
 
     #[tokio::test]
@@ -2905,7 +2912,7 @@ mod tests {
             let desktop = one("Go");
             let h = hooks(false);
             let out = Agent::new(cfg.clone())
-                .run("tidy up", &small(vec![reply]), &desktop, &h)
+                .run("tidy up hi", &small(vec![reply]), &desktop, &h)
                 .await;
             assert_eq!(out.text, t("en", "error.declined"));
             assert_eq!(h.asked.lock().unwrap().len(), 1);

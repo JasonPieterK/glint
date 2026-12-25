@@ -500,7 +500,7 @@ impl<'a> Run<'a> {
 /// None: the user stopped the run.
 pub(crate) type Acted = Option<Result<String, String>>;
 
-fn takes_text(role: &str) -> bool {
+pub(crate) fn takes_text(role: &str) -> bool {
     matches!(role, "Edit" | "ComboBox" | "Document")
 }
 
