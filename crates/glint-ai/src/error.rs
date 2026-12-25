@@ -9,6 +9,9 @@ pub enum Error {
     Config(String),
     #[error("{0}")]
     Http(String),
+    /// The server refused the request: the HTTP status and the text.
+    #[error("{1}")]
+    Status(u16, String),
     #[error("{0}")]
     Stream(String),
     #[error("{0}")]
@@ -23,6 +26,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            return Error::Http("The request took too long.".into());
+        }
         // The URL can hold a key, so drop it before printing.
         Error::Http(format!("Request failed: {}", e.without_url()))
     }
@@ -30,10 +36,11 @@ impl From<reqwest::Error> for Error {
 
 /// Map an HTTP status to a short message. The response body is never shown.
 pub(crate) fn status_error(label: &str, status: u16) -> Error {
-    Error::Http(match status {
+    let text = match status {
         401 | 403 => format!("Check your {label} API key."),
         402 => format!("{label} has no credit left. Add credit to the account."),
         429 => format!("{label} is limiting requests. Wait a little, then retry."),
         s => format!("{label} returned {s}. The model may be unavailable."),
-    })
+    };
+    Error::Status(status, text)
 }

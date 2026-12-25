@@ -250,7 +250,7 @@ impl CodexServer {
         }
         match tokio::time::timeout(RPC_TIMEOUT, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(msg))) => Err(Error::Auth(msg)),
+            Ok(Ok(Err(msg))) => Err(Error::Auth(format!("ChatGPT error: {msg}"))),
             Ok(Err(_)) => Err(Error::Process(
                 "Codex exited. Install the newest Codex CLI, then retry.".into(),
             )),
@@ -872,8 +872,9 @@ async fn read_reply(
                     _ => ChatEvent::Error(
                         p.pointer("/turn/error/message")
                             .and_then(Value::as_str)
-                            .unwrap_or("The ChatGPT reply was cut off.")
-                            .into(),
+                            .map_or("The ChatGPT reply was cut off.".into(), |m| {
+                                format!("ChatGPT error: {m}")
+                            }),
                     ),
                 })
             }

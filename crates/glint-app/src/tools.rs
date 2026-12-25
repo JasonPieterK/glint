@@ -78,7 +78,7 @@ impl Host for Pc<'_> {
             } else {
                 format!("Reminder: {label}")
             };
-            hooks.send(UiEv::Alert(text));
+            hooks.send(UiEv::Alert(text, String::new()));
         });
     }
     fn cloud_model(&self) -> Option<String> {

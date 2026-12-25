@@ -14,6 +14,7 @@ use glint_ai::{
 };
 use glint_core::agent::{Agent, AgentConfig, Status};
 use glint_core::config::{AskBefore, Config};
+use glint_core::errors::GlintError;
 use glint_core::safety::{Risk, StopFlag, UiHooks};
 use glint_core::workflows::{Store, replay};
 use serde_json::{Value, json};
@@ -145,7 +146,7 @@ enum Cfg {
     Set { key: String, value: String },
 }
 
-type Res = Result<u8, String>;
+type Res = Result<u8, GlintError>;
 
 fn data_dir() -> Result<PathBuf, String> {
     std::env::var_os("APPDATA")
@@ -165,6 +166,23 @@ fn emit(json: bool, value: Value, text: String) {
     } else {
         print!("{text}")
     }
+}
+
+/// The error as JSON: the code, the message and the next step.
+fn error_json(e: &GlintError, lang: &str) -> Value {
+    json!({ "code": e.id(), "error": e.message(lang), "next": e.next(lang) })
+}
+
+fn error_text(e: &GlintError, lang: &str) -> String {
+    format!("{}\n{}\n{}", e.message(lang), e.next(lang), e.id())
+}
+
+fn print_error(json: bool, e: &GlintError) {
+    let lang = load_config().map_or_else(|_| "en".into(), |(_, c)| c.language);
+    if json {
+        println!("{}", error_json(e, &lang));
+    }
+    eprintln!("error: {}", error_text(e, &lang));
 }
 
 fn parse_provider(s: &str) -> Result<ProviderId, String> {
@@ -346,12 +364,22 @@ fn run_goal(
         eprintln!("steps served by: {}", o.tiers.join(", "));
     }
     eprintln!("tokens: {about}{} in, {about}{} out", t.input, t.output);
-    emit(
-        json,
-        json!({ "status": status, "text": o.text, "steps": o.steps,
-            "tokens": { "input": t.input, "output": t.output, "estimated": t.estimated } }),
-        format!("{}: {}\n", status, o.text),
-    );
+    let mut value = json!({ "status": status, "text": o.text, "steps": o.steps,
+        "tokens": { "input": t.input, "output": t.output, "estimated": t.estimated } });
+    let mut text = o.text;
+    if o.status != Status::Done {
+        let e = GlintError::from(text);
+        value["text"] = json!(e.message(&cfg.language));
+        for (k, v) in error_json(&e, &cfg.language)
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            value[k] = v.clone();
+        }
+        text = error_text(&e, &cfg.language);
+    }
+    emit(json, value, format!("{status}: {text}\n"));
     Ok(match o.status {
         Status::Done => 0,
         Status::Failed => 1,
@@ -430,7 +458,7 @@ fn models(json: bool, provider: Option<String>) -> Res {
 fn set_key(id: String) -> Res {
     let id = parse_provider(&id)?;
     if matches!(id, ProviderId::Local | ProviderId::Chatgpt) {
-        return Err(format!("{} needs no API key.", id.as_str()));
+        return Err(format!("{} needs no API key.", id.as_str()).into());
     }
     let key = if std::io::stdin().is_terminal() {
         rpassword::prompt_password("API key (hidden): ").map_err(|e| e.to_string())?
@@ -442,7 +470,7 @@ fn set_key(id: String) -> Res {
         return Err("No key given.".into());
     }
     if let Some(w) = glint_ai::check_key(id, key) {
-        return Err(w.message);
+        return Err(w.message.into());
     }
     let (_, cfg) = load_config()?;
     save_key(id, key, base_url(&cfg)).map_err(|e| e.to_string())?;
@@ -453,7 +481,11 @@ fn set_key(id: String) -> Res {
 fn doctor_cmd(json: bool, force: bool) -> Res {
     let (path, cfg) = load_config()?;
     let checks = doctor::run(&path, &cfg, force);
-    emit(json, doctor::json(&checks), doctor::table(&checks));
+    emit(
+        json,
+        doctor::json(&checks, &cfg.language),
+        doctor::table(&checks, &cfg.language),
+    );
     Ok(u8::from(doctor::has_fail(&checks)))
 }
 
@@ -579,7 +611,7 @@ fn workflow(json: bool, action: Wf) -> Res {
             if store.delete(&name) {
                 Ok(0)
             } else {
-                Err(format!("No workflow named {name}."))
+                Err(format!("No workflow named {name}.").into())
             }
         }
         Wf::Run { name, yes, dry_run } => {
@@ -650,8 +682,9 @@ fn config_cmd(json: bool, action: Cfg) -> Res {
         }
         Cfg::Set { key, value } => {
             if key.eq_ignore_ascii_case("autonomous") {
-                eprintln!(
-                    "Autonomous mode cannot be changed from the CLI. Turn it on or off in the Glint app, under Settings."
+                print_error(
+                    json,
+                    &"Autonomous mode cannot be changed from the CLI.".into(),
                 );
                 return Ok(2);
             }
@@ -671,7 +704,7 @@ fn config_cmd(json: bool, action: Cfg) -> Res {
                         .map_err(|_| "Use a whole number.".to_string())?
                 ),
                 Value::String(_) => json!(value),
-                _ => return Err(format!("{key} cannot be set from the CLI.")),
+                _ => return Err(format!("{key} cannot be set from the CLI.").into()),
             };
             map.insert(key.clone(), new);
             let updated: Config =
@@ -712,21 +745,20 @@ fn main() -> std::process::ExitCode {
             model,
             full,
         } => bench_cmd(json, provider, out, llama_dir, url.zip(model), full),
-        Cmd::Measure { runs } => measure::run(runs.into()).map(|(text, value)| {
-            emit(json, value, text);
-            0
-        }),
+        Cmd::Measure { runs } => measure::run(runs.into())
+            .map(|(text, value)| {
+                emit(json, value, text);
+                0
+            })
+            .map_err(Into::into),
         Cmd::Workflow { action } => workflow(json, action),
         Cmd::Config { action } => config_cmd(json, action),
     };
     desktop_win::release();
     match res {
         Ok(code) => std::process::ExitCode::from(code),
-        Err(msg) => {
-            if json {
-                println!("{}", json!({ "error": msg }));
-            }
-            eprintln!("error: {msg}");
+        Err(e) => {
+            print_error(json, &e);
             std::process::ExitCode::from(1)
         }
     }

@@ -1,4 +1,5 @@
 //! Append-only log of what Glint did: %APPDATA%\Glint\actions.log. No screenshots, no secret values.
+use glint_core::errors::{CRASH, GlintError};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -141,7 +142,7 @@ fn write_crash(path: &std::path::Path, at: Option<&std::panic::Location<'_>>, ma
         let thread = std::thread::current();
         let _ = writeln!(
             f,
-            "{}\tglint {}\t{}\t{}",
+            "{}\t{CRASH}\tglint {}\t{}\t{}",
             utc(secs),
             env!("CARGO_PKG_VERSION"),
             thread.name().unwrap_or("unnamed"),
@@ -215,6 +216,11 @@ pub fn note(what: &str, result: &str) {
     ActionLog::new().action(what, "", "Other", "", result);
 }
 
+/// One line about an error: its code and the cause.
+pub fn error(what: &str, e: &GlintError) {
+    note(what, &format!("{} {}", e.id(), e.cause));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,7 +285,7 @@ mod tests {
         write_crash(&path, Some(here), 10);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
-            text.contains("actionlog.rs:") && text.lines().count() == 1,
+            text.contains("actionlog.rs:") && text.contains(CRASH) && text.lines().count() == 1,
             "{text}"
         );
         write_crash(&path, Some(here), 10);

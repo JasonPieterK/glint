@@ -101,6 +101,7 @@ const STEPS: &[Step] = &[
     ("rest to reply", 700, |p, _| {
         p.view = View::Reply {
             text: LONG.repeat(3),
+            code: "GL-NET-001".into(),
             need_settings: true,
             can_save: true,
         }
@@ -125,6 +126,7 @@ const STEPS: &[Step] = &[
         p.job = None;
         p.view = View::Reply {
             text: LONG.into(),
+            code: String::new(),
             need_settings: false,
             can_save: false,
         };

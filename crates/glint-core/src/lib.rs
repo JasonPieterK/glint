@@ -10,6 +10,7 @@ pub mod cmd_window;
 pub mod commands;
 pub mod config;
 pub mod desktop;
+pub mod errors;
 pub mod free;
 pub mod i18n;
 #[cfg(test)]

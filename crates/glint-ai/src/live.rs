@@ -460,12 +460,14 @@ async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Re
     match tokio::time::timeout(Duration::from_secs(10), connect).await {
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
-            Err(Error::Http(match r.status().as_u16() {
+            let status = r.status().as_u16();
+            let text = match status {
                 401 | 403 => "The key was refused for this live model.".into(),
                 402 => "The OpenRouter account has no credit left.".into(),
                 429 => "Too many requests or quota used up. Wait, then retry.".into(),
                 s => format!("The live connection was refused ({s})."),
-            }))
+            };
+            Err(Error::Status(status, text))
         }
         Ok(Err(_)) => Err(Error::Http(
             "Glint could not open the live connection. Are you online?".into(),
