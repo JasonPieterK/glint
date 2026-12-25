@@ -70,9 +70,9 @@ All text of the pill and Settings is in `strings.rs`, one row for each text with
 
 ## Pill
 
-- Rest: logo, state text, mic button, close button.
-- Close button (Hugeicons `cancel-01`): hides the pill so the user can see the content behind it. Ctrl+Space or the tray icon shows it again. A running task continues and the tray shows it.
-- Expanded: header row (logo, state, mic, close) is aligned on one baseline. Input and Send button share one row. 12 px padding.
+- Rest: logo, state text, voice, mic, settings and close button. The settings button is there in every state.
+- Close button (Hugeicons `cancel-01`): minimizes the pill so the user can see the content behind it. Ctrl+Space or the taskbar button shows it again. A running task continues. Glint has no tray icon.
+- Expanded: header row (logo, state, voice, mic, settings, close) is aligned on one baseline. Input and Send button share one row. 12 px padding.
 - The pill can be dragged to another position.
 - Header and body share a fixed width of 380 px while a task runs. A long step ends with an ellipsis in the header, and a tooltip shows the full text. A note wraps. Step text never moves the pill.
 - The voice transcript follows the newest line only while the user is at the bottom.
@@ -80,7 +80,7 @@ All text of the pill and Settings is in `strings.rs`, one row for each text with
 
 ## Logo
 
-One mark for all places: a yellow (#ffd23f) mouse cursor with two click ripples, outlined in #111111. No spark or star. Use it in the pill, tray, window icon, .ico, installer images and the overlay cursor (hot spot at 44% of the image).
+One mark for all places: a yellow (#ffd23f) mouse cursor with two click ripples, outlined in #111111. No spark or star. Use it in the pill, taskbar, window icon, .ico, installer images and the overlay cursor (hot spot at 44% of the image).
 
 ## Motion
 

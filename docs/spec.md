@@ -3,7 +3,7 @@
 Glint is a Windows-only AI desktop agent written in Rust.
 
 ## Features
-1. Floating bar, top center. Hotkey Ctrl+Space. Tray icon. Esc twice hides. Drag to move.
+1. Floating bar, top center. Hotkey Ctrl+Space. Taskbar button, no tray icon. Esc twice hides. Drag to move.
 2. Voice or text control of the desktop: open apps, point, click, scroll, type.
 3. Live conversation. Gemini Live and OpenAI Realtime stream the mic and the screen.
 4. Local speech-to-text (Whisper server). Local vision model (Qwen3-VL 2B through llama-server).

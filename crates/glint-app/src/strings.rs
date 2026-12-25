@@ -53,13 +53,6 @@ const ROWS: &[[&str; 5]] = &[
         "需要確認",
     ],
     [
-        "auto_q",
-        "Turn on Autonomous mode? Glint will act without asking, including sends. It still asks before a payment, a saved secret, a PowerShell line, a web address you did not name, and a delete or close unless you turned that off. Stop and pressing Esc twice still work.",
-        "자율 모드를 켤까요? Glint가 전송을 포함해 묻지 않고 동작합니다. 결제, 저장된 비밀 값, PowerShell 명령, 직접 말하지 않은 웹 주소는 계속 먼저 묻습니다. 삭제와 닫기도 해당 확인을 끄지 않았다면 먼저 묻습니다. 중지 버튼과 Esc 두 번 누르기는 계속 작동합니다.",
-        "要开启自主模式吗？Glint 会不经询问就执行操作，包括发送。付款、使用已保存的机密、运行 PowerShell 命令、打开你没有提到的网址之前仍会询问。删除或关闭之前也会询问，除非你已关闭该确认。停止按钮和按两次 Esc 仍然有效。",
-        "要開啟自主模式嗎？Glint 會不經詢問就執行動作，包括傳送。付款、使用已儲存的機密、執行 PowerShell 指令、開啟你沒有提到的網址之前仍會詢問。刪除或關閉之前也會詢問，除非你已關閉該確認。停止按鈕和按兩次 Esc 仍然有效。",
-    ],
-    [
         "secret_q",
         "Type saved secret {names} into {app}?",
         "저장된 비밀 값 {names}을(를) {app}에 입력할까요?",
@@ -114,20 +107,6 @@ const ROWS: &[[&str; 5]] = &[
         "스크린샷을 {path}에 저장했습니다",
         "屏幕截图已保存到 {path}",
         "螢幕截圖已儲存到 {path}",
-    ],
-    [
-        "tray_auto",
-        "Autonomous mode",
-        "자율 모드",
-        "自主模式",
-        "自主模式",
-    ],
-    [
-        "tray_keep",
-        "Keep autonomous after restart",
-        "다시 시작해도 자율 모드 유지",
-        "重启后保持自主模式",
-        "重新啟動後保持自主模式",
     ],
     [
         "busy",

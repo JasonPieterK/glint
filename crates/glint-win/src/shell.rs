@@ -55,7 +55,8 @@ pub fn window_rect(h: isize) -> Option<RECT> {
 
 /// Make the window at least `w` x `ht` pixels. The top and the center stay. Gives its new size.
 pub fn grow(h: isize, w: i32, ht: i32) -> Option<(i32, i32)> {
-    let r = window_rect(h)?;
+    // a minimized window has a place far off the screen
+    let r = window_rect(h).filter(|_| !is_minimized(h))?;
     let (old_w, old_h) = (r.right - r.left, r.bottom - r.top);
     let (w, ht) = (w.max(old_w), ht.max(old_h));
     if (w, ht) != (old_w, old_h) {
@@ -76,12 +77,25 @@ pub fn grow(h: isize, w: i32, ht: i32) -> Option<(i32, i32)> {
     Some((w, ht))
 }
 
-/// Show without taking focus, or hide. Works while egui is not repainting.
-pub fn show(h: isize, visible: bool) {
+/// Show without taking focus, also from the taskbar. Works while egui is not repainting.
+pub fn show(h: isize) {
     // SAFETY: plain call on a window handle.
     unsafe {
-        let _ = ShowWindow(hwnd(h), if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let _ = ShowWindow(hwnd(h), SW_SHOWNOACTIVATE);
     }
+}
+
+/// Take the window off the screen. Its taskbar button stays.
+pub fn minimize(h: isize) {
+    // SAFETY: plain call on a window handle.
+    unsafe {
+        let _ = ShowWindow(hwnd(h), SW_MINIMIZE);
+    }
+}
+
+pub fn is_minimized(h: isize) -> bool {
+    // SAFETY: read-only query on a window handle.
+    unsafe { IsIconic(hwnd(h)).as_bool() }
 }
 
 /// True if the foreground window belongs to this process.
@@ -148,7 +162,7 @@ pub fn remove_dwm_frame(h: isize) {
 pub fn activate(h: isize) {
     // SAFETY: plain calls on a window handle; failure only means the OS refused the focus change.
     unsafe {
-        let _ = ShowWindow(hwnd(h), SW_SHOW);
+        let _ = ShowWindow(hwnd(h), if is_minimized(h) { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd(h));
     }
 }
@@ -250,7 +264,7 @@ pub fn anchor_top(h: isize) {
     let mut r = RECT::default();
     // SAFETY: r is a valid out pointer; the other calls read a metric and move the window.
     unsafe {
-        if GetWindowRect(hwnd(h), &mut r).is_err() {
+        if is_minimized(h) || GetWindowRect(hwnd(h), &mut r).is_err() {
             return;
         }
         let x = centered_x(GetSystemMetrics(SM_CXSCREEN), r.right - r.left);

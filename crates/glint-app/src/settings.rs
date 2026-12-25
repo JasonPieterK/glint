@@ -109,7 +109,7 @@ pub fn validate(c: &Config) -> Result<(), String> {
 }
 
 /// A flag the window did not touch keeps the value the app has now.
-fn keep_tray_change(work: &mut Config, opened: (bool, bool), now: &Config) {
+fn keep_outside_change(work: &mut Config, opened: (bool, bool), now: &Config) {
     if (work.autonomous, work.keep_autonomous) == opened {
         work.autonomous = now.autonomous;
         work.keep_autonomous = now.keep_autonomous;
@@ -575,9 +575,9 @@ impl App {
             let _ = std::fs::remove_file(crate::config::last_audio());
         }
         {
-            // the tray may have changed these while the window was open
+            // a voice command may have changed these while the window was open
             let now = lock(&self.shared);
-            keep_tray_change(&mut self.work, self.opened, &now);
+            keep_outside_change(&mut self.work, self.opened, &now);
         }
         self.work.mouse_speed = clamp_speed(self.work.mouse_speed);
         match self.work.save(&config_path()) {
@@ -2201,21 +2201,21 @@ mod tests {
     }
 
     #[test]
-    fn same_key_written_two_ways_and_tray_changes() {
+    fn same_key_written_two_ways_and_outside_changes() {
         let c = Config {
             dictate_hotkey: "Control + Space".into(),
             ..Default::default()
         };
         assert!(validate(&c).is_err());
-        // turned off from the tray while the window shows the old value
+        // turned off by voice while the window shows the old value
         let mut work = Config {
             autonomous: true,
             ..Default::default()
         };
-        keep_tray_change(&mut work, (true, false), &Config::default());
+        keep_outside_change(&mut work, (true, false), &Config::default());
         assert!(!work.autonomous);
         work.autonomous = true;
-        keep_tray_change(&mut work, (false, false), &Config::default());
+        keep_outside_change(&mut work, (false, false), &Config::default());
         assert!(work.autonomous);
     }
 

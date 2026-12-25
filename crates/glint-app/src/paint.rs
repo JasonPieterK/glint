@@ -1,4 +1,4 @@
-//! The pill surface and the logo bitmaps of the tray and window icons.
+//! The pill surface and the window icon.
 use crate::theme::{self, Palette};
 use eframe::egui::{self, Color32, Rect, Stroke};
 
@@ -8,10 +8,6 @@ fn logo_rgba(n: u32) -> Vec<u8> {
         .expect("embedded PNG is valid")
         .to_rgba8();
     image::imageops::resize(&img, n, n, image::imageops::FilterType::Lanczos3).into_raw()
-}
-
-pub fn tray_icon_image() -> tray_icon::Icon {
-    tray_icon::Icon::from_rgba(logo_rgba(32), 32, 32).expect("32x32 RGBA is valid")
 }
 
 pub fn window_icon() -> egui::IconData {

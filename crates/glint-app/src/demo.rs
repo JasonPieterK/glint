@@ -1,5 +1,5 @@
 //! Shows the real pill with false states and logs each frame. It starts no hotkey, microphone,
-//! tray or agent job, and sends no input. Run it on a desktop:
+//! agent job, and sends no input. Run it on a desktop:
 //! `cargo test -p glint-app pill_demo -- --ignored --nocapture`
 //! GLINT_DEMO_ZOOM=1.5 imitates 150% display scale. GLINT_DEMO_FRAMES=1 prints each frame.
 //! GLINT_DEMO_THEME=light or dark selects the theme.
@@ -54,7 +54,6 @@ fn pill(ctx: &egui::Context) -> Pill {
         head_fade: Default::default(),
         body_fade: Default::default(),
         update: None,
-        working: false,
         reduce: false,
         last_sys: f64::NEG_INFINITY,
         anchored: true,
@@ -95,7 +94,6 @@ fn pill(ctx: &egui::Context) -> Pill {
         // past the frames that hide the pill from a screen capture
         frames: 10,
         minimized: false,
-        tray: None,
     }
 }
 
@@ -215,6 +213,23 @@ impl eframe::App for Demo {
     /// Keys for the approval questions, after the 400 ms in which Allow takes no press.
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         use egui::Key;
+        if STEPS[self.at].0 == "end" {
+            if self.keys == 0 && self.since.elapsed().as_millis() >= 500 {
+                self.keys = 1;
+                // the gear of the resting pill
+                let pos = egui::pos2(424.0, 34.0);
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            return;
+        }
         let keys: &[Key] = match STEPS[self.at].0 {
             "approval, Enter" => &[Key::Enter],
             "approval, Tab and Enter" => &[Key::Tab, Key::Enter],
@@ -254,6 +269,7 @@ impl eframe::App for Demo {
             }
             self.at += 1;
             let Some(step) = STEPS.get(self.at) else {
+                assert!(self.pill.settings.is_some(), "the gear opens Settings");
                 self.at = 0;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
