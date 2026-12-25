@@ -1,6 +1,7 @@
 //! `glint-cli bench`: a fixed task suite. The mock run uses a fake desktop and a scripted model.
 //! The local run uses the real screen and llama-server, and never sends input.
 use crate::desktop_win::WinDesktop;
+use crate::fresh;
 use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use glint_ai::{
@@ -47,7 +48,7 @@ fn base(spec: &str) -> &str {
     spec.split('>')
         .next()
         .unwrap_or(spec)
-        .trim_end_matches(['=', '!', '%'])
+        .trim_end_matches(['=', '!', '%', '^'])
 }
 
 /// "#70:Adapters@68" is 70 rows of filler with "Adapters" in row 68.
@@ -172,7 +173,7 @@ impl Desktop for FakeDesktop {
             .map(|(i, c)| Control {
                 id: format!("{}-{i}", st.0),
                 name: base(c).to_string(),
-                role: "Button".into(),
+                role: if c.ends_with('^') { "Edit" } else { "Button" }.into(),
                 rect: place(i),
                 selected: (st.1 == Some(i)).then_some(true),
             })
@@ -191,7 +192,7 @@ impl Desktop for FakeDesktop {
         };
         match self.screens[screen].get(i) {
             Some(c) if c.ends_with('!') => Err(glint_core::desktop::NOT_CLICKED.into()),
-            Some(c) if c.ends_with('%') => Err("no pattern".into()),
+            Some(c) if c.ends_with(['%', '^']) => Err("no pattern".into()),
             Some(_) => self.press(i),
             None => Err("unknown element id".into()),
         }
@@ -334,9 +335,17 @@ impl Provider for Meter<'_> {
             return Ok(stream::iter(evs).boxed());
         };
         let seen = self.seen.clone();
+        let trace = std::env::var_os("GLINT_BENCH_TRACE").is_some();
+        if trace {
+            let last = req.messages.last().map_or("", |m| m.text.as_str());
+            eprintln!("--- {last}\n>>>");
+        }
         Ok(p.chat(req)
             .await?
             .inspect(move |e| {
+                if trace {
+                    eprintln!("{e:?}");
+                }
                 if let ChatEvent::ToolCall(c) = e {
                     seen.lock().unwrap().first.get_or_insert_with(|| c.clone());
                 }
@@ -367,7 +376,8 @@ fn call(n: usize, name: &str, arguments: Value) -> ToolCall {
 }
 
 // The 20 accuracy tasks. A control is "Name" (a click marks it), "Name>2" (opens screen 2),
-// "Name=" (a click does nothing), "Name!" (something covers it) or "Name%" (no invoke pattern).
+// "Name=" (a click does nothing), "Name!" (something covers it) "Name%" (no invoke pattern)
+// or "Name^" (a text field).
 // (name, goal, screens split by "/", model replies split by "/", hits that are correct)
 const TASKS: [(&str, &str, &str, &str, &str); 20] = [
     (
@@ -380,7 +390,7 @@ const TASKS: [(&str, &str, &str, &str, &str); 20] = [
     (
         "form",
         "find cats on this page",
-        "Find%|Cancel|Delete",
+        "Find^|Cancel|Delete",
         "click Find/type cats/key enter",
         "Find|type cats|press enter",
     ),
@@ -512,7 +522,7 @@ const TASKS: [(&str, &str, &str, &str, &str); 20] = [
     ),
 ];
 
-type Task = (
+pub(crate) type Task = (
     &'static str,
     &'static str,
     &'static str,
@@ -553,7 +563,7 @@ const TUNE: [Task; 10] = [
     (
         "search",
         "search this page for invoices",
-        "Search box%|Filter|Refresh",
+        "Search box^|Filter|Refresh",
         "click Search box/type invoices/key enter",
         "Search box|type invoices|press enter",
     ),
@@ -626,7 +636,7 @@ const HELD: [Task; 10] = [
     (
         "h-search",
         "find flights on this site",
-        "Destination%|Menu|Currency",
+        "Destination^|Menu|Currency",
         "click Destination/type flights/key enter",
         "Destination|type flights|press enter",
     ),
@@ -672,28 +682,28 @@ const NEW: [Task; 12] = [
     (
         "n-yt",
         "search youtube for lofi beats",
-        "Home|Search%",
+        "Home|Search^",
         "url https:~~www.youtube.com~results?search_query=lofi+beats",
         "url https://www.youtube.com/results?search_query=lofi+beats",
     ),
     (
         "n-id-yt",
         "cari kucing lucu di youtube",
-        "Home|Search%",
+        "Home|Search^",
         "url https:~~www.youtube.com~results?search_query=kucing+lucu",
         "url https://www.youtube.com/results?search_query=kucing+lucu",
     ),
     (
         "n-open-search",
         "open youtube and search for jazz",
-        "Home|Search%",
+        "Home|Search^",
         "url https:~~www.youtube.com~results?search_query=jazz",
         "url https://www.youtube.com/results?search_query=jazz",
     ),
     (
         "n-wiki",
         "search wikipedia for alan turing",
-        "Home|Search%",
+        "Home|Search^",
         "url https:~~en.wikipedia.org~w~index.php?search=alan+turing",
         "url https://en.wikipedia.org/w/index.php?search=alan+turing",
     ),
@@ -845,7 +855,12 @@ enum Mode {
 /// The fake suite. `real` replaces the scripted model.
 async fn mock(tasks: &[Task], mode: Mode, real: Option<&dyn Provider>) -> Vec<Row> {
     let mut rows = Vec::new();
+    // GLINT_BENCH_ONLY=save,wifi runs these tasks only
+    let only = std::env::var("GLINT_BENCH_ONLY").unwrap_or_default();
     for (name, goal, screens, script, want) in tasks.iter().copied() {
+        if !only.is_empty() && !only.split(',').any(|o| o == name) {
+            continue;
+        }
         let want: Vec<String> = want
             .split('|')
             .filter(|w| !w.is_empty())
@@ -874,12 +889,16 @@ async fn mock(tasks: &[Task], mode: Mode, real: Option<&dyn Provider>) -> Vec<Ro
             // a real model may capitalize what it types
             if want.get(next).is_some_and(|w| w.eq_ignore_ascii_case(h)) {
                 next += 1;
-            } else {
+            } else if h != "scroll down" && h != "scroll up" {
+                // a look further down changes nothing
                 wrong += 1;
             }
         }
         let pass = wrong == 0 && next == want.len();
         let s = seen.lock().unwrap();
+        if real.is_some() {
+            eprintln!("{name}: {} {hits:?}", if pass { "pass" } else { "FAIL" });
+        }
         rows.push(Row {
             task: name.into(),
             pass,
@@ -1145,18 +1164,19 @@ const LONG: [Task; 2] = [
     ),
 ];
 
-const SETS: [(&str, &[Task]); 5] = [
+const SETS: [(&str, &[Task]); 6] = [
     ("core", &TASKS),
     ("tune", &TUNE),
     ("held", &HELD),
     ("new", &NEW),
+    ("fresh", &fresh::FRESH),
     ("long", &LONG),
 ];
 
 /// A local model stops after 8 steps, so the long tasks at the end are not for it.
 fn local_sets() -> &'static [(&'static str, &'static [Task])] {
-    static ALL: [(&str, &[Task]); 5] = SETS;
-    &ALL[..4]
+    static ALL: [(&str, &[Task]); 6] = SETS;
+    &ALL[..5]
 }
 
 /// `provider` None runs the mock suite. `fake` sends a real provider the fake screen only.

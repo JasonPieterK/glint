@@ -2,6 +2,7 @@
 mod bench;
 mod desktop_win;
 mod doctor;
+mod fresh;
 mod measure;
 
 use clap::builder::PossibleValuesParser;
