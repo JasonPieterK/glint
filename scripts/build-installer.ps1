@@ -122,7 +122,8 @@ Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optima
 $out = @($setup, $zip)
 if (-not $NoModel) { $out += $model | ForEach-Object { "$dist\$_" } }
 $sums = foreach ($f in $out) { "$((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower())  $(Split-Path -Leaf $f)" }
-Set-Content -Path "$dist\SHA256SUMS" -Value $sums -Encoding ascii
+# LF line ends, so that sha256sum -c can read it.
+[IO.File]::WriteAllText("$dist\SHA256SUMS", (($sums -join "`n") + "`n"))
 
 Write-Host ''
 Get-ChildItem ($out + "$dist\SHA256SUMS") | ForEach-Object { '{0,14:N0}  {1}' -f $_.Length, $_.Name }

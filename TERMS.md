@@ -1,7 +1,6 @@
 # Glint terms of use
 
-> **DRAFT.** This document is a draft until the owner approves it. It is not legal advice.
-> Draft date: 2026-12-24. Effective date: none until approval.
+Effective date: 2026-12-25.
 
 Jason Pieter Kusumajaya ("we") publishes Glint, a free and open-source desktop agent for Windows.
 

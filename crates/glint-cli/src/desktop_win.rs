@@ -61,7 +61,8 @@ impl WinDesktop {
 
 impl Desktop for WinDesktop {
     fn winsys(&self) -> Option<&dyn glint_core::cmd_window::WinSys> {
-        Some(&glint_core::cmd_window::RealWindows)
+        // A dry run must not move or close a window.
+        (!self.dry).then_some(&glint_core::cmd_window::RealWindows as _)
     }
     fn screen_rect(&self, monitor: usize) -> DResult<Rect> {
         capture::monitors()
@@ -219,5 +220,16 @@ impl Desktop for WinDesktop {
     }
     fn record_screen(&self, _: bool) -> DResult<()> {
         Err("Screen recording needs the Glint app.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dry_run_has_no_window_commands() {
+        assert!(WinDesktop { dry: true }.winsys().is_none());
+        assert!(WinDesktop { dry: false }.winsys().is_some());
     }
 }
