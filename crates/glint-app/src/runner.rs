@@ -467,7 +467,13 @@ async fn workflow(
 }
 
 pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
-    let id = crate::settings::provider_id(&cfg.provider).ok_or("Pick a provider in Settings.")?;
+    let id = crate::settings::provider_id(&cfg.provider)
+        .ok_or_else(|| s(&cfg.language, "no_provider"))?;
+    // tasks, tools and the early connection all come through here
+    if !config::may_send(cfg) {
+        let name = config::service_name(cfg);
+        return Err(sf(&cfg.language, "ok.need", &[("name", &name)]));
+    }
     let opt = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
     let local = if id == glint_ai::ProviderId::Local {
         Some(serde_json::from_value(config::local_json(cfg)?).map_err(|e| e.to_string())?)
@@ -641,6 +647,17 @@ mod tests {
         assert_eq!(text(blocked), Some(("Stopped".into(), true)));
         stop.clear();
         assert_eq!(text(good()), Some(("fine".into(), false)));
+    }
+
+    #[test]
+    fn nothing_connects_without_consent() {
+        let mut cfg = Config::default();
+        assert!(provider_config(&cfg).is_err());
+        let mut provider: Cached = None;
+        block(warm(&cfg, &mut provider));
+        assert!(provider.is_none());
+        cfg.consent.push("openai".into());
+        assert!(provider_config(&cfg).is_ok());
     }
 
     #[test]

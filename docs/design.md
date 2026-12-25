@@ -9,18 +9,36 @@ Source: MEDIAGRAB (`crates/app/ui/theme.slint`, `docs/design/animation.md`). Cha
 | bg | #191919 | #ffffff |
 | text | #e8e8e8 | #37352f |
 | gray | #9b9b9b | #6f6e6b |
-| muted | #979797 | #6d6d6b |
+| muted | #979797 | #696967 |
 | line | #373737 | #e9e9e7 |
 | hover | #2f2f2f | #f1f1ef |
-| off (toggle track) | #676767 | #949189 |
+| off (control border, toggle track) | #7d7d7d | #827f77 |
 | accent | #ffd23f | #ffd23f |
-| accent hover | #e6b800 | #e6b800 |
 | on accent | #111111 | #111111 |
 | accent as text | #ffd23f | #855b03 |
-| red | #ff7369 | #5d1715 |
-| green | #4dab9a | #1c3829 |
+| red | #ff7369 | #b3261e |
+| green | #4dab9a | #1d6b4a |
+| track (progress bar) | #373737 | #37352f |
 
-Follow the Windows app theme (dark or light). No gradients. No glow. Neutral shadows only.
+Follow the Windows app theme (dark or light). No glow. Neutral shadows only.
+
+- Text has a contrast of 4.5:1 at least. A border or mark that carries meaning has 3:1 at least. A test in `theme.rs` computes both from the palette, for each theme and at the worst point of each gradient.
+- `line` is for dividers and card outlines only, because they carry no meaning. A control uses `off` for its border. A mark on the page (sidebar marker, autonomous border, edge of a yellow button) uses `accent as text`, because yellow has no contrast on white.
+
+### Gradients
+
+Only these four places have a gradient. Each one has a purpose. All other parts stay flat.
+
+| Token | Where | Purpose | Dark | Light |
+|---|---|---|---|---|
+| surface | Pill and cards, top to bottom | Depth | #262626 to #171717 | #ffffff to #f1f0ec |
+| primary | Main button, top to bottom; progress bar, left to right | Shows the main action and the progress | #ffd23f to #ffb020 | same |
+| header | Consent page header, left to right | Marks the one page about data | #453608 to #1c1b18 | #ffdf7a to #fff8e1 |
+
+- Main button states: hover #ffe07a to #ffc24d, press #f0bd1f to #e89a0c.
+- Use brand colors only: black, charcoal, yellow, amber. No gradient on text.
+- `theme::gradient` paints each one. The graphics card blends two pixels of a texture, so there are no steps, and the corners are smooth at each radius.
+- With Windows high contrast, both stops are equal and the surfaces are flat.
 
 ## Type and space
 
@@ -32,8 +50,23 @@ Follow the Windows app theme (dark or light). No gradients. No glow. Neutral sha
 
 - Settings window: left sidebar with an icon and label for each section, a marker that slides to the active item, content on the right in cards with 1 px line borders. Row = title, short help text, control on the right.
 - Controls: segmented control for 2 to 4 choices, toggle for on/off, dropdown with logos for providers, 36 px high buttons and inputs, visible focus ring.
+- One main button for each view. A question has its main button on "Allow", but the focus starts on "Do not allow".
+- A note in Settings has an icon and a color: clock and gray while it waits, check and green for success, warning and red for an error.
+- A delete asks in the same place where the user clicked. The focus starts on "Cancel". Close asks when there are unsaved edits.
+- A toggle takes clicks in a height of 36 px.
 - Every button with an action has an icon. Icon-only buttons have a tooltip.
 - Icons: Hugeicons (free stroke set), 1.5 px stroke, 18 px, tinted with the text color.
+
+## Consent page
+
+- It opens before the first request to a cloud service, in Settings and in setup. Until the user agrees, Glint sends nothing to that service, not even the early connection.
+- It names the service and what leaves the computer. It says that local mode sends nothing. For Gemini it also gives the age limit and the free tier conditions.
+- Glint saves one consent for each provider. A custom address needs its own. A model on this PC or on the local network needs none.
+- The Provider page has a row that opens the page again. "Do not agree" removes an earlier consent.
+
+## Text
+
+All text of the pill and Settings is in `strings.rs`, one row for each text with all languages. Do not write a text in the code of a view. No file paths of the developer, placeholder names or test results in the UI.
 
 ## Pill
 
@@ -42,6 +75,7 @@ Follow the Windows app theme (dark or light). No gradients. No glow. Neutral sha
 - Expanded: header row (logo, state, mic, close) is aligned on one baseline. Input and Send button share one row. 12 px padding.
 - The pill can be dragged to another position.
 - Header and body share a fixed width of 380 px while a task runs. A long step ends with an ellipsis in the header, and a tooltip shows the full text. A note wraps. Step text never moves the pill.
+- The voice transcript follows the newest line only while the user is at the bottom.
 - A still voice icon marks an open microphone. The audio engines report no level, so nothing imitates one.
 
 ## Logo

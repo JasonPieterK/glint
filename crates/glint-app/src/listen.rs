@@ -21,7 +21,7 @@ pub enum Ev {
     Heard(String),
     /// What the engine heard and details of the clip, for the log.
     Log(String, String),
-    /// Live mode ended with this reason.
+    /// Live mode ended with this reason: a text or its key in `strings`.
     Failed(String),
 }
 
@@ -69,7 +69,7 @@ fn run(
     wake: impl Fn() + Send + 'static,
 ) -> Result<(), String> {
     if !cfg.exe.is_file() || !cfg.model.is_file() {
-        return Err("The speech model was not found. Check Settings, Voice.".into());
+        return Err("no_speech".into());
     }
     let server = whisper::shared(cfg).map_err(|e| e.to_string())?;
     // Transcribing runs apart, so the microphone is never left unread.
@@ -120,7 +120,7 @@ fn run(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err("The microphone stopped.".into()),
+            Err(RecvTimeoutError::Disconnected) => return Err("mic_stopped".into()),
         }
     }
 }

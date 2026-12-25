@@ -68,6 +68,8 @@ pub struct Config {
     pub instructions: String,
     /// Names of saved secrets. Values live in Credential Manager.
     pub secret_names: Vec<String>,
+    /// AI services that the user agreed to send data to.
+    pub consent: Vec<String>,
     pub version: u32,
     /// Fields this build does not know. Kept so a newer or older build loses nothing.
     #[serde(flatten)]
@@ -107,6 +109,7 @@ impl Default for Config {
             base_url: String::new(),
             instructions: String::new(),
             secret_names: Vec::new(),
+            consent: Vec::new(),
             version: CONFIG_VERSION,
             extra: Map::new(),
         }

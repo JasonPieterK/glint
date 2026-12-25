@@ -18,7 +18,7 @@ pub struct Dict {
 
 pub enum Poll {
     Running,
-    /// Done. The text is a reason to show the user, if any.
+    /// Done. The text is a reason to show the user, or its key in `strings`.
     Stopped(Option<String>),
 }
 
@@ -72,7 +72,7 @@ impl Dict {
                 Ok(Err(e)) => return Poll::Stopped(Some(e)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(_) => {
-                    return Poll::Stopped(Some("Speech engine stopped while starting.".into()));
+                    return Poll::Stopped(Some("speech_stopped".into()));
                 }
             }
         }

@@ -1,5 +1,6 @@
 //! Live voice: mic and screen go to a Realtime, Gemini Live or OpenRouter session; audio replies play on the speakers.
 use crate::apis::LiveApi;
+use crate::strings::{s, sf};
 use crate::winhost::{SharedConfig, lock};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -40,6 +41,7 @@ pub enum LiveNote {
     /// Reply text, one piece at a time.
     Text(String),
     TurnDone,
+    /// A text or its key in `strings`.
     Error(String),
     Ended,
 }
@@ -299,9 +301,15 @@ impl LiveApi for LiveVoice {
         if i.active.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let (provider, display, extra) = {
+        let (provider, display, extra, lang, allowed) = {
             let c = lock(&i.cfg);
-            (c.provider.clone(), c.display_index, c.instructions.clone())
+            (
+                c.provider.clone(),
+                c.display_index,
+                c.instructions.clone(),
+                c.language.clone(),
+                crate::config::may_send(&c),
+            )
         };
         let id = match provider.as_str() {
             "openai" => ProviderId::Openai,
@@ -309,14 +317,20 @@ impl LiveApi for LiveVoice {
             "openrouter" => ProviderId::Openrouter,
             _ => {
                 i.active.store(false, Ordering::SeqCst);
-                return Err("Live voice needs the OpenAI, Gemini or OpenRouter provider.".into());
+                return Err(s(&lang, "voice_provider"));
             }
         };
+        // the pill asks first; this holds also when Settings changed the provider meanwhile
+        if !allowed {
+            i.active.store(false, Ordering::SeqCst);
+            let name = crate::config::service_name(&lock(&i.cfg));
+            return Err(sf(&lang, "ok.need", &[("name", &name)]));
+        }
         let key = match glint_ai::resolve_key(id, None) {
             Ok(Some(k)) => k,
             _ => {
                 i.active.store(false, Ordering::SeqCst);
-                return Err("Add an API key for this provider in Settings.".into());
+                return Err(s(&lang, "voice_key"));
             }
         };
         let kill = Arc::new(AtomicBool::new(false));
@@ -597,7 +611,7 @@ async fn run(
             retried = false;
         }
         if retried || kill.load(Ordering::SeqCst) {
-            return Err("The live session dropped twice. Press the hotkey to begin again.".into());
+            return Err("voice_dropped".into());
         }
         retried = true;
         tokio::time::sleep(Duration::from_millis(800)).await;

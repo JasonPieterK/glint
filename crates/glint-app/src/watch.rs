@@ -1,5 +1,6 @@
 //! "Watch me, then repeat" in the pill. The recorder and the replay live in `glint_core::teach`.
 use crate::runner::Job;
+use crate::strings::{s, sf};
 use crate::{Pill, View, config, show_pill};
 use eframe::egui;
 use glint_core::safety::is_stop_phrase;
@@ -58,9 +59,7 @@ impl Pill {
                 Some((name, item)) => {
                     self.run(ctx, Job::Workflow(WorkflowCmd::Next(name, item + 1), None));
                 }
-                None => {
-                    self.watch_reply("Run saved steps first, then ask for the next item.", false)
-                }
+                None => self.watch_reply(s(&self.lang(), "watch_first"), false),
             },
             _ => return false,
         }
@@ -69,7 +68,7 @@ impl Pill {
 
     fn watch_start(&mut self) {
         if self.job.is_some() || self.live.is_some() {
-            self.watch_reply("Stop the running task first.", false);
+            self.watch_reply(s(&self.lang(), "watch_busy"), false);
             return;
         }
         match Observer::start() {
@@ -95,14 +94,12 @@ impl Pill {
             return;
         };
         if r.is_empty() {
-            self.watch_reply("I saw no steps. Nothing was saved.", false);
+            self.watch_reply(s(&self.lang(), "watch_none"), false);
             return;
         }
         let steps = r.finish();
-        let text = format!(
-            "I watched {} steps. Say: save steps as <name>.",
-            steps.len()
-        );
+        let n = steps.len().to_string();
+        let text = sf(&self.lang(), "watch_saw", &[("n", &n)]);
         self.watch.pending = Some(steps);
         self.watch_reply(text, true);
     }
@@ -119,7 +116,8 @@ impl Pill {
         match store().save(&w) {
             Ok(()) => {
                 self.watch.pending = None;
-                self.watch_reply(format!("Saved. Say: run workflow {name}"), false);
+                let text = sf(&self.lang(), "saved_wf", &[("name", name)]);
+                self.watch_reply(text, false);
             }
             Err(e) => self.watch_reply(e.to_string(), false),
         }

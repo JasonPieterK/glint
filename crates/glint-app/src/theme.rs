@@ -13,15 +13,30 @@ pub struct Palette {
     pub muted: Color32,
     pub line: Color32,
     pub hover: Color32,
+    /// Border of a control and mark of "off": 3:1 on `bg` and on `surface`.
     pub off: Color32,
     pub accent: Color32,
-    pub accent_hover: Color32,
     pub on_accent: Color32,
     /// Yellow that stays readable as text or a thin line on `bg`.
     pub accent_text: Color32,
     pub red: Color32,
     pub green: Color32,
+    /// The part of a progress bar that is not done. The sweep has 3:1 on it.
+    pub track: Color32,
+    /// Gradients, first color at the top or left. See `gradient`.
+    pub surface: Stops,
+    pub primary: Stops,
+    pub primary_hover: Stops,
+    pub primary_press: Stops,
+    /// Band at the top of the consent page.
+    pub header: Stops,
 }
+
+pub type Stops = [Color32; 2];
+
+const PRIMARY: Stops = [hex(0xffd23f), hex(0xffb020)];
+const PRIMARY_HOVER: Stops = [hex(0xffe07a), hex(0xffc24d)];
+const PRIMARY_PRESS: Stops = [hex(0xf0bd1f), hex(0xe89a0c)];
 
 const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -34,27 +49,37 @@ impl Palette {
         muted: hex(0x979797),
         line: hex(0x373737),
         hover: hex(0x2f2f2f),
-        off: hex(0x676767),
+        off: hex(0x7d7d7d),
         accent: hex(0xffd23f),
-        accent_hover: hex(0xe6b800),
         on_accent: hex(0x111111),
         accent_text: hex(0xffd23f),
         red: hex(0xff7369),
         green: hex(0x4dab9a),
+        track: hex(0x373737),
+        surface: [hex(0x262626), hex(0x171717)],
+        primary: PRIMARY,
+        primary_hover: PRIMARY_HOVER,
+        primary_press: PRIMARY_PRESS,
+        header: [hex(0x453608), hex(0x1c1b18)],
     };
     pub const LIGHT: Self = Self {
         bg: hex(0xffffff),
         text: hex(0x37352f),
-        muted: hex(0x6d6d6b),
+        muted: hex(0x696967),
         line: hex(0xe9e9e7),
         hover: hex(0xf1f1ef),
-        off: hex(0x949189),
+        off: hex(0x827f77),
         accent: hex(0xffd23f),
-        accent_hover: hex(0xe6b800),
         on_accent: hex(0x111111),
         accent_text: hex(0x855b03),
-        red: hex(0x5d1715),
-        green: hex(0x1c3829),
+        red: hex(0xb3261e),
+        green: hex(0x1d6b4a),
+        track: hex(0x37352f),
+        surface: [hex(0xffffff), hex(0xf1f0ec)],
+        primary: PRIMARY,
+        primary_hover: PRIMARY_HOVER,
+        primary_press: PRIMARY_PRESS,
+        header: [hex(0xffdf7a), hex(0xfff8e1)],
     };
 
     /// The palette of the Windows app theme. Windows high contrast takes system colors.
@@ -82,11 +107,16 @@ impl Palette {
             hover: window,
             off: text,
             accent: hi,
-            accent_hover: hi,
             on_accent: hi_text,
             accent_text: hi,
             red: text,
             green: text,
+            track: window,
+            surface: [window; 2],
+            primary: [hi; 2],
+            primary_hover: [hi; 2],
+            primary_press: [hi; 2],
+            header: [window; 2],
         }
     }
 }
@@ -183,10 +213,10 @@ fn style(s: &mut egui::Style, p: Palette, theme: Theme) {
     w.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
     w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     for (st, fill, edge) in [
-        (&mut w.inactive, p.bg, p.line),
-        (&mut w.hovered, p.hover, p.off),
+        (&mut w.inactive, p.bg, p.off),
+        (&mut w.hovered, p.hover, p.muted),
         (&mut w.active, p.hover, p.accent_text),
-        (&mut w.open, p.hover, p.off),
+        (&mut w.open, p.hover, p.muted),
     ] {
         st.bg_fill = fill;
         st.weak_bg_fill = fill;
@@ -198,7 +228,7 @@ fn style(s: &mut egui::Style, p: Palette, theme: Theme) {
     // a focused widget draws as active: this is the focus ring of the egui widgets
     w.active.bg_stroke = Stroke::new(2.0, p.accent_text);
     // the slider rail must show on the page
-    w.inactive.bg_fill = p.line;
+    w.inactive.bg_fill = p.off;
     s.visuals = v;
     s.text_styles = [
         (TextStyle::Heading, semibold(18.0)),
@@ -213,6 +243,51 @@ fn style(s: &mut egui::Style, p: Palette, theme: Theme) {
     s.spacing.interact_size.y = 36.0;
     s.spacing.text_edit_width = 280.0;
     s.interaction.selectable_labels = false;
+}
+
+/// Rounded rect with a gradient from top to bottom, or from left to right with `across`.
+/// The colors are the two pixels of a texture: the graphics card blends them, so there are no
+/// steps, and egui smooths the corners as for each other rect.
+pub fn gradient(
+    ctx: &egui::Context,
+    rect: Rect,
+    radius: f32,
+    stops: Stops,
+    across: bool,
+) -> egui::Shape {
+    let shape = egui::epaint::RectShape::filled(rect, radius, stops[0]);
+    if stops[0] == stops[1] {
+        return shape.into();
+    }
+    let id = egui::Id::unique(("glint-gradient", stops, across));
+    let cached = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let texture = cached.unwrap_or_else(|| {
+        let size = if across { [2, 1] } else { [1, 2] };
+        let image = egui::ColorImage::new(size, stops.to_vec());
+        let t = ctx.load_texture("gradient", image, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+        t
+    });
+    // from the center of one pixel to the center of the other
+    let (from, to) = if across {
+        (Pos2::new(0.25, 0.5), Pos2::new(0.75, 0.5))
+    } else {
+        (Pos2::new(0.5, 0.25), Pos2::new(0.5, 0.75))
+    };
+    egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
+        .with_texture(texture.id(), Rect::from_min_max(from, to))
+        .into()
+}
+
+/// The yellow of a main button, for its state.
+fn primary(p: &Palette, r: &Response) -> Stops {
+    if r.is_pointer_button_down_on() {
+        p.primary_press
+    } else if r.hovered() {
+        p.primary_hover
+    } else {
+        p.primary
+    }
 }
 
 fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
@@ -235,6 +310,8 @@ fn info(r: &Response, kind: egui::Role, on: bool, label: &str) {
 pub enum Kind {
     Primary,
     Secondary,
+    /// Deletes something.
+    Danger,
 }
 
 const ICON: f32 = 18.0;
@@ -273,26 +350,19 @@ pub fn button_at(
     let r = ui.interact(rect, id, sense);
     info(&r, egui::Role::Button, false, text);
     let p = Palette::of(ui.ctx());
-    let (mut fill, fg, edge) = match kind {
-        Kind::Primary => (
-            if r.hovered() {
-                p.accent_hover
-            } else {
-                p.accent
-            },
-            p.on_accent,
-            Color32::TRANSPARENT,
-        ),
-        Kind::Secondary => (if r.hovered() { p.hover } else { p.bg }, p.text, p.line),
-    };
-    let mut fg = fg;
-    if !ui.is_enabled() {
-        fill = p.bg;
-        fg = p.off;
-    }
     let body = pressed(ui.ctx(), &r, rect);
-    ui.painter().rect_filled(body, 6.0, fill);
-    let edge = if !ui.is_enabled() { p.line } else { edge };
+    let flat = if r.hovered() { p.hover } else { p.bg };
+    let (fill, fg, edge) = if !ui.is_enabled() {
+        ([p.bg; 2], p.off, p.line)
+    } else {
+        match kind {
+            // yellow alone has no edge on a light page
+            Kind::Primary => (primary(&p, &r), p.on_accent, p.accent_text),
+            Kind::Secondary => ([flat; 2], p.text, p.off),
+            Kind::Danger => ([flat; 2], p.red, p.red),
+        }
+    };
+    ui.painter().add(gradient(ui.ctx(), body, 6.0, fill, false));
     ui.painter()
         .rect_stroke(body, 6.0, Stroke::new(1.0, edge), StrokeKind::Inside);
     focus_ring(ui, &r, body, 6.0);
@@ -333,14 +403,17 @@ pub fn icon_button_at(
     info(&r, egui::Role::Button, on, tip);
     let p = Palette::of(ui.ctx());
     let radius = rect.height() / 2.0;
-    let fill = match (on, r.hovered()) {
-        (true, false) => p.accent,
-        (true, true) => p.accent_hover,
-        (false, true) => p.hover,
-        (false, false) => Color32::TRANSPARENT,
-    };
     let body = pressed(ui.ctx(), &r, rect);
-    ui.painter().rect_filled(body, radius, fill);
+    if on {
+        let fill = primary(&p, &r);
+        ui.painter()
+            .add(gradient(ui.ctx(), body, radius, fill, false));
+        let edge = Stroke::new(1.0, p.accent_text);
+        ui.painter()
+            .rect_stroke(body, radius, edge, StrokeKind::Inside);
+    } else if r.hovered() {
+        ui.painter().rect_filled(body, radius, p.hover);
+    }
     focus_ring(ui, &r, body, radius);
     let color = if on { p.on_accent } else { p.text };
     icons::image(ui.ctx(), icon, ICON, color)
@@ -369,7 +442,7 @@ pub fn progress_bar(
     time: f64,
     p: &Palette,
 ) {
-    painter.rect_filled(rect, 2.0, p.line);
+    painter.rect_filled(rect, 2.0, p.track);
     let (from, to) = match done {
         Some(f) => (0.0, f.clamp(0.0, 1.0)),
         None if reduce_motion() => (0.35, 0.65),
@@ -382,7 +455,7 @@ pub fn progress_bar(
         Pos2::new(rect.left() + rect.width() * from, rect.top()),
         Pos2::new(rect.left() + rect.width() * to, rect.bottom()),
     );
-    painter.rect_filled(part, 2.0, p.accent);
+    painter.add(gradient(painter.ctx(), part, 2.0, p.primary, true));
 }
 
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
@@ -393,7 +466,8 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     } else {
         Sense::hover()
     };
-    let mut r = ui.interact(track, ui.scope_id().with(("toggle", label)), sense);
+    // the whole 36 pt row takes the click, not only the track
+    let mut r = ui.interact(rect, ui.scope_id().with(("toggle", label)), sense);
     if r.clicked() {
         *on = !*on;
         r.mark_changed();
@@ -406,6 +480,11 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let fill = if *on { p.accent } else { p.off };
     ui.painter()
         .rect_filled(track, 11.0, if ui.is_enabled() { fill } else { p.line });
+    if *on && ui.is_enabled() {
+        let edge = Stroke::new(1.0, p.accent_text);
+        ui.painter()
+            .rect_stroke(track, 11.0, edge, StrokeKind::Inside);
+    }
     let x = egui::lerp(track.left() + 11.0..=track.right() - 11.0, t);
     ui.painter().circle_filled(
         Pos2::new(x, track.center().y),
@@ -440,7 +519,7 @@ pub fn segmented(ui: &mut Ui, salt: &str, labels: &[String], selected: &mut usiz
     let thumb = Rect::from_min_size(rect.min + Vec2::new(3.0 + x, 3.0), Vec2::new(seg, 30.0));
     ui.painter().rect_filled(thumb, 4.0, p.bg);
     ui.painter()
-        .rect_stroke(thumb, 4.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        .rect_stroke(thumb, 4.0, Stroke::new(1.0, p.off), StrokeKind::Inside);
     for (i, label) in labels.iter().enumerate() {
         let br = Rect::from_min_size(
             rect.min + Vec2::new(3.0 + seg * i as f32, 3.0),
@@ -505,7 +584,7 @@ pub fn dropdown(ui: &mut Ui, name: &str, choices: &[Choice], selected: &mut usiz
     let fill = if button.hovered() { p.hover } else { p.bg };
     ui.painter().rect_filled(rect, 6.0, fill);
     ui.painter()
-        .rect_stroke(rect, 6.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        .rect_stroke(rect, 6.0, Stroke::new(1.0, p.off), StrokeKind::Inside);
     focus_ring(ui, &button, rect, 6.0);
     choice_content(ui, rect, current);
     let c = Pos2::new(rect.right() - 18.0, rect.center().y);
@@ -631,10 +710,12 @@ pub fn dropdown(ui: &mut Ui, name: &str, choices: &[Choice], selected: &mut usiz
     }
 }
 
-/// Card with a 1 px line border. Put rows inside and `divider` between them.
+/// Card with the surface gradient and a 1 px line border. Put rows inside and `divider` between them.
 pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let p = Palette::of(ui.ctx());
-    egui::Frame::new()
+    // the size is known after the content, and the gradient goes below it
+    let below = ui.painter().add(egui::Shape::Noop);
+    let done = egui::Frame::new()
         .stroke(Stroke::new(1.0, p.line))
         .corner_radius(10)
         .inner_margin(16)
@@ -643,6 +724,8 @@ pub fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
             ui.spacing_mut().item_spacing.y = 8.0;
             add(ui);
         });
+    let fill = gradient(ui.ctx(), done.response.rect, 10.0, p.surface, false);
+    ui.painter().set(below, fill);
     ui.add_space(8.0);
 }
 
@@ -650,7 +733,7 @@ pub fn divider(ui: &mut Ui) {
     ui.add(egui::Separator::default().spacing(8.0));
 }
 
-fn texts(ui: &mut Ui, title: &str, help: &str) {
+pub fn texts(ui: &mut Ui, title: &str, help: &str) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.add(egui::Label::new(egui::RichText::new(title).font(semibold(14.0))).wrap());
@@ -745,13 +828,64 @@ mod tests {
     }
 
     #[test]
-    fn contrast_at_least_4_5() {
-        for p in [Palette::DARK, Palette::LIGHT] {
-            for fg in [p.text, p.muted, p.accent_text] {
-                assert!(ratio(fg, p.bg) >= 4.5);
+    fn toggle_takes_clicks_in_32_pt() {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        ctx.run_ui(Default::default(), |ui| {
+            height = toggle(ui, &mut true, "x").interact_rect.height();
+        })
+        .textures_delta
+        .clear();
+        assert!(height >= 32.0, "{height}");
+    }
+
+    /// Text on a gradient, at its worst point: each stop and the steps between them.
+    fn worst(fg: Color32, stops: Stops) -> f32 {
+        (0..=16)
+            .map(|i| ratio(fg, stops[0].lerp_to_gamma(stops[1], i as f32 / 16.0)))
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn contrast_of_text_and_marks() {
+        for (name, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
+            let least = |what: &str, got: f32, want: f32| {
+                assert!(got >= want, "{name} {what}: {got:.2} is below {want}");
+            };
+            let pages = [
+                ("bg", [p.bg; 2]),
+                ("hover", [p.hover; 2]),
+                ("surface", p.surface),
+            ];
+            for (on, stops) in pages {
+                for (what, fg) in [
+                    ("text", p.text),
+                    ("muted", p.muted),
+                    ("accent_text", p.accent_text),
+                    ("red", p.red),
+                    ("green", p.green),
+                ] {
+                    least(&format!("{what} on {on}"), worst(fg, stops), 4.5);
+                }
             }
-            assert!(ratio(p.on_accent, p.accent) >= 4.5);
-            assert!(ratio(p.on_accent, p.accent_hover) >= 4.5);
+            least("header text", worst(p.text, p.header), 4.5);
+            for (on, stops) in [
+                ("primary", p.primary),
+                ("primary_hover", p.primary_hover),
+                ("primary_press", p.primary_press),
+                ("accent", [p.accent; 2]),
+            ] {
+                least(
+                    &format!("on_accent on {on}"),
+                    worst(p.on_accent, stops),
+                    4.5,
+                );
+            }
+            // control borders, the off toggle and the slider rail
+            least("off on bg", ratio(p.off, p.bg), 3.0);
+            least("off on surface", worst(p.off, p.surface), 3.0);
+            least("knob on off", ratio(Color32::WHITE, p.off), 3.0);
+            least("sweep on track", worst(p.track, p.primary), 3.0);
         }
     }
 }

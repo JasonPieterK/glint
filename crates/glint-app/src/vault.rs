@@ -1,4 +1,5 @@
 //! Saved secrets in Windows Credential Manager. Values never leave this file except to be typed.
+//! `save` and `delete` give the key of an error text in `strings`.
 //! An index entry holds the names only, because the store cannot list entries.
 use glint_core::safety::{replace_secrets, valid_secret_name};
 use keyring::Entry;
@@ -7,7 +8,7 @@ const SERVICE: &str = "glint-vault";
 const INDEX: &str = "__index__";
 
 fn entry(name: &str) -> Result<Entry, String> {
-    Entry::new(SERVICE, name).map_err(|_| "The key store is not available.".to_string())
+    Entry::new(SERVICE, name).map_err(|_| "vault.store".to_string())
 }
 
 /// Valid and not the index entry.
@@ -29,16 +30,16 @@ fn write_index(names: &[String]) -> Result<(), String> {
     let text = serde_json::to_string(names).map_err(|e| e.to_string())?;
     entry(INDEX)?
         .set_password(&text)
-        .map_err(|_| "Could not save the secret list.".to_string())
+        .map_err(|_| "vault.list".to_string())
 }
 
 pub fn save(name: &str, value: &str) -> Result<(), String> {
     if !ok_name(name) {
-        return Err("Use 1 to 40 letters, digits, - or _ for the name.".into());
+        return Err("vault.name".into());
     }
     entry(name)?
         .set_password(value)
-        .map_err(|_| "Could not save the secret.".to_string())?;
+        .map_err(|_| "vault.save".to_string())?;
     let mut names = list();
     if !names.iter().any(|n| n == name) {
         names.push(name.to_string());
@@ -50,7 +51,7 @@ pub fn delete(name: &str) -> Result<(), String> {
     if ok_name(name) {
         match entry(name)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(_) => return Err("Could not delete the secret.".into()),
+            Err(_) => return Err("vault.delete".into()),
         }
     }
     write_index(&list().into_iter().filter(|n| n != name).collect::<Vec<_>>())
