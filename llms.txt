@@ -1,0 +1,21 @@
+# Glint
+
+> Glint is an open-source desktop agent for Windows 10 and 11, written in Rust. It reads the screen, points, clicks and types to do a task. Many commands need no AI model. It asks before risky actions. Version 0.1.0, early, MIT licence.
+
+An agent runs Glint with `glint-cli.exe`. There is no MCP server and no HTTP API. Get the permission of the user first. Approval questions are for the user, not for the agent.
+
+## Documentation
+
+- [Full reference in one text file](https://glint.360framed.com/llms-full.txt): install, command line, JSON result, exit codes, approvals, data, all commands, all error codes
+- [The same reference as a web page](https://glint.360framed.com/agents.html)
+- [Providers and models](https://github.com/JasonPieterK/glint/blob/main/docs/providers.md)
+
+## Download and source
+
+- [Newest release](https://github.com/JasonPieterK/glint/releases/latest)
+- [Source code](https://github.com/JasonPieterK/glint)
+
+## Policies
+
+- [Privacy policy](https://github.com/JasonPieterK/glint/blob/main/PRIVACY.md)
+- [Terms of use](https://github.com/JasonPieterK/glint/blob/main/TERMS.md)
