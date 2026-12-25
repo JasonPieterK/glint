@@ -10,7 +10,7 @@ use crate::safety::{
 };
 use crate::small;
 use crate::tools;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::BoxStream};
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Role, ToolCall, estimate_tokens};
 use std::time::Duration;
 
@@ -102,6 +102,8 @@ pub struct Outcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tokens {
     pub input: u64,
+    /// The part of `input` that the provider read from its prompt cache.
+    pub cached: u64,
     pub output: u64,
     /// True when at least one request had no count from the provider.
     pub estimated: bool,
@@ -1186,7 +1188,14 @@ impl Agent {
             while let Some(ev) = stream.next().await {
                 match ev {
                     ChatEvent::TextDelta(s) => text.push_str(&s),
-                    ChatEvent::Usage { input, output } => usage = Some((input, output)),
+                    ChatEvent::Usage {
+                        input,
+                        cached,
+                        output,
+                    } => {
+                        tokens.cached += cached;
+                        usage = Some((input, output));
+                    }
                     ChatEvent::Done => break,
                     ChatEvent::Error(e) => return fail(e, steps),
                     ChatEvent::ToolCall(call) => {
@@ -1205,6 +1214,7 @@ impl Agent {
                                 } else {
                                     summary
                                 };
+                                let usage = late_usage(&mut stream, tokens).await.or(usage);
                                 count(tokens, usage, estimate, &text, &calls);
                                 return Outcome {
                                     status: Status::Done,
@@ -1512,6 +1522,30 @@ async fn recheck(
     Some((cmd, Some(fresh)))
 }
 
+/// The token counts come at the end of the reply, after its last call. The provider then also
+/// finishes its connection for the next task.
+async fn late_usage(
+    stream: &mut BoxStream<'static, ChatEvent>,
+    total: &mut Tokens,
+) -> Option<(u64, u64)> {
+    let read = async {
+        while let Some(ev) = stream.next().await {
+            if let ChatEvent::Usage {
+                input,
+                cached,
+                output,
+            } = ev
+            {
+                total.cached += cached;
+                return Some((input, output));
+            }
+        }
+        None
+    };
+    let limit = Duration::from_millis(300);
+    tokio::time::timeout(limit, read).await.ok().flatten()
+}
+
 /// Add one reply to the run total. Falls back to estimates when the provider sent no count.
 pub(crate) fn count(
     total: &mut Tokens,
@@ -1795,6 +1829,7 @@ mod tests {
                     call("2", "done", json!({})),
                     ChatEvent::Usage {
                         input: 7,
+                        cached: 3,
                         output: 1,
                     },
                     ChatEvent::Done,
@@ -1810,6 +1845,8 @@ mod tests {
             .run("do\nit", &spy, &desktop, &hooks(true))
             .await;
         assert!(out.tokens.estimated && out.tokens.input > 0);
+        // The counts follow the last call, and the run still reads them.
+        assert_eq!(out.tokens.cached, 3);
         let reqs = spy.1.lock().unwrap();
         assert_eq!(reqs[0].messages[0].text, reqs[1].messages[0].text);
         assert_eq!(json!(reqs[0].tools), json!(reqs[1].tools));

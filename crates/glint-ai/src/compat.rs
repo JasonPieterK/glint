@@ -1,15 +1,14 @@
 //! OpenAI-compatible chat completions with SSE streaming, vision and tools.
 //! One type serves OpenAI, OpenRouter, Vercel, DeepSeek, TrustedRouter, custom servers and llama-server.
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures_util::stream::BoxStream;
 use serde_json::{Map, Value, json};
 
-use crate::defaults::REQUEST_TIMEOUT_SECS;
-use crate::error::{Error, Result, status_error};
-use crate::stream::{Step, from_events, sse_stream};
+use crate::error::Result;
+use crate::stream::{Endpoint, Reader, Refused, Step};
 use crate::types::{ChatEvent, ChatRequest, Message, Provider, ProviderId, Role, ToolCall};
 use crate::url_check::normalize_base_url;
 
@@ -31,12 +30,11 @@ pub struct CompatParams {
 
 pub struct OpenAiCompat {
     id: ProviderId,
-    label: String,
-    http: reqwest::Client,
-    url: String,
+    ep: Endpoint,
     model: String,
-    headers: Vec<(String, String)>,
     extra_body: Value,
+    /// The server refused `stream_options`.
+    plain: AtomicBool,
 }
 
 /// Full chat endpoint for a normalized root.
@@ -77,18 +75,13 @@ impl OpenAiCompat {
     pub fn new(p: CompatParams) -> Result<Self> {
         let root = normalize_base_url(&p.base_url)?;
         let headers = with_auth(p.extra_headers, p.key, p.auth_header);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none()) // never forward the key
-            .connect_timeout(Duration::from_secs(15))
-            .build()?;
+        let url = chat_url(&root, p.api_version.as_deref());
         Ok(Self {
             id: p.id,
-            label: p.label,
-            http,
-            url: chat_url(&root, p.api_version.as_deref()),
+            ep: Endpoint::new(url, p.label, headers)?,
             model: p.model,
-            headers,
             extra_body: p.extra_body,
+            plain: AtomicBool::new(false),
         })
     }
 }
@@ -137,6 +130,7 @@ pub(crate) fn build_body(model: &str, req: &ChatRequest, extra: &Value) -> Value
     let mut body = json!({
         "model": model,
         "stream": true,
+        "stream_options": {"include_usage": true},
         "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
     });
     if !req.tools.is_empty() {
@@ -176,21 +170,31 @@ type Partial = (String, String, String, Option<Value>);
 pub(crate) struct ChunkReader {
     // index -> (id, name, arguments, extra). None once the call was sent on.
     calls: BTreeMap<u64, Option<Partial>>,
+    /// The finish reason came. The token counts can follow in a later chunk.
+    finished: bool,
+    counted: bool,
     done: bool,
 }
 
 /// Token counts: OpenAI-style `usage`, or llama-server `timings` in the last chunk.
-fn out_usage(v: &Value, out: &mut Vec<ChatEvent>) {
+fn out_usage(v: &Value, out: &mut Vec<ChatEvent>) -> bool {
     let n = |p: &str| v.pointer(p).and_then(Value::as_u64);
+    let cached = n("/usage/prompt_tokens_details/cached_tokens")
+        .or_else(|| n("/usage/prompt_cache_hit_tokens")) // DeepSeek
+        .or_else(|| n("/timings/cache_n"))
+        .unwrap_or(0);
     let counts = n("/usage/prompt_tokens")
         .zip(n("/usage/completion_tokens"))
         .or_else(|| {
-            let input = n("/timings/prompt_n")? + n("/timings/cache_n").unwrap_or(0);
+            let input = n("/timings/prompt_n")? + cached;
             Some((input, n("/timings/predicted_n")?))
         });
-    if let Some((input, output)) = counts {
-        out.push(ChatEvent::Usage { input, output });
-    }
+    out.extend(counts.map(|(input, output)| ChatEvent::Usage {
+        input,
+        cached,
+        output,
+    }));
+    counts.is_some()
 }
 
 fn fail(msg: &str) -> Vec<ChatEvent> {
@@ -202,9 +206,8 @@ impl ChunkReader {
         self.done
     }
 
-    fn flush(&mut self) -> Vec<ChatEvent> {
-        self.done = true;
-        let mut out = vec![];
+    /// Send the calls that are still open. False when one is unreadable.
+    fn flush(&mut self, out: &mut Vec<ChatEvent>) -> bool {
         for (id, name, args, extra) in std::mem::take(&mut self.calls).into_values().flatten() {
             let arguments = if args.trim().is_empty() {
                 Ok(json!({}))
@@ -220,16 +223,24 @@ impl ChunkReader {
                         extra,
                     }))
                 }
-                _ => return fail("The model asked for a tool Glint does not have."),
+                _ => {
+                    self.done = true;
+                    out.extend(fail("The model asked for a tool Glint does not have."));
+                    return false;
+                }
             }
         }
-        out.push(ChatEvent::Done);
-        out
+        true
     }
 
     /// End of stream marker (`[DONE]`).
     pub fn finish(&mut self) -> Vec<ChatEvent> {
-        if self.done { vec![] } else { self.flush() }
+        let mut out = vec![];
+        if !self.done && self.flush(&mut out) {
+            self.done = true;
+            out.push(ChatEvent::Done);
+        }
+        out
     }
 
     pub fn feed(&mut self, v: &Value) -> Vec<ChatEvent> {
@@ -238,10 +249,14 @@ impl ChunkReader {
             return fail("The reply stopped with a model error.");
         }
         let mut out = vec![];
-        out_usage(v, &mut out);
+        self.counted |= out_usage(v, &mut out);
         let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
+            // usage only
+            if self.finished && self.counted {
+                out.extend(self.finish());
+            }
             return out;
-        }; // usage only
+        };
         let delta = choice.get("delta");
         if let Some(text) = delta.and_then(|d| d.get("content")).and_then(Value::as_str)
             && !text.is_empty()
@@ -288,9 +303,38 @@ impl ChunkReader {
             }
         }
         if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
-            out.extend(self.flush());
+            self.finished = self.flush(&mut out);
+        }
+        if self.finished && self.counted {
+            out.extend(self.finish());
         }
         out
+    }
+}
+
+impl Reader for ChunkReader {
+    fn data(&mut self, data: &str) -> Step {
+        let events = if data.trim() == "[DONE]" {
+            self.finish()
+        } else {
+            match serde_json::from_str::<Value>(data) {
+                Ok(v) => self.feed(&v),
+                Err(_) => {
+                    self.done = true;
+                    fail("Glint could not read the model's reply.")
+                }
+            }
+        };
+        Step {
+            events,
+            stop: self.is_done(),
+        }
+    }
+    fn whole(v: &Value) -> Vec<ChatEvent> {
+        whole_reply(v)
+    }
+    fn counting(&self) -> bool {
+        self.finished
     }
 }
 
@@ -335,58 +379,32 @@ impl Provider for OpenAiCompat {
     }
 
     fn is_local(&self) -> bool {
-        crate::is_local_url(&self.url)
+        crate::is_local_url(&self.ep.url)
     }
     async fn chat(&self, req: ChatRequest) -> Result<BoxStream<'static, ChatEvent>> {
-        let mut rb = self
-            .http
-            .post(&self.url)
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .json(&build_body(&self.model, &req, &self.extra_body));
-        for (k, v) in &self.headers {
-            rb = rb.header(k, v);
+        let mut body = build_body(&self.model, &req, &self.extra_body);
+        let custom = self.id == ProviderId::Custom;
+        if custom && self.plain.load(Relaxed) {
+            drop_usage(&mut body);
         }
-        let resp = rb.send().await?;
-        if !resp.status().is_success() {
-            return Err(status_error(&self.label, resp.status().as_u16()));
-        }
-        let is_sse = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|t| {
-                t.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("text/event-stream")
-            });
-        if !is_sse {
-            let v: Value = resp
-                .json()
-                .await
-                .map_err(|_| Error::Stream("Invalid response from the model.".into()))?;
-            return Ok(from_events(whole_reply(&v)));
-        }
-        let mut reader = ChunkReader::default();
-        Ok(sse_stream(resp, move |data| {
-            if data.trim() == "[DONE]" {
-                return Step {
-                    events: reader.finish(),
-                    stop: true,
-                };
+        match self.ep.chat::<ChunkReader>(&body).await {
+            // An old custom server can refuse the request for token counts.
+            Err(Refused(400 | 422, _)) if custom && drop_usage(&mut body) => {
+                let reply = self.ep.chat::<ChunkReader>(&body).await?;
+                self.plain.store(true, Relaxed);
+                Ok(reply)
             }
-            let events = match serde_json::from_str::<Value>(data) {
-                Ok(v) => reader.feed(&v),
-                Err(_) => {
-                    reader.done = true;
-                    fail("Glint could not read the model's reply.")
-                }
-            };
-            Step {
-                events,
-                stop: reader.is_done(),
-            }
-        }))
+            r => Ok(r?),
+        }
     }
+    async fn warm(&self, _: ChatRequest) {
+        self.ep.warm().await;
+    }
+}
+
+fn drop_usage(body: &mut Value) -> bool {
+    body.as_object_mut()
+        .is_some_and(|b| b.remove("stream_options").is_some())
 }
 
 /// Merge helper for `ProviderConfig.extra_body` and defaults.
@@ -458,7 +476,21 @@ mod tests {
         );
         assert_eq!(
             r.feed(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
-            vec![ChatEvent::Done]
+            vec![]
+        );
+        assert!(r.counting() && !r.is_done());
+        let usage = json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 5}}});
+        assert_eq!(
+            r.feed(&usage),
+            vec![
+                ChatEvent::Usage {
+                    input: 9,
+                    cached: 5,
+                    output: 2
+                },
+                ChatEvent::Done
+            ]
         );
         assert!(r.is_done());
     }
@@ -475,6 +507,7 @@ mod tests {
             ev.remove(1),
             ChatEvent::Usage {
                 input: 5,
+                cached: 3,
                 output: 4
             }
         );

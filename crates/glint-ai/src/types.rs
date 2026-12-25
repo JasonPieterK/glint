@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::usage::TurnStats;
 
 /// The nine provider ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,7 +132,10 @@ pub enum ChatEvent {
     ToolCall(ToolCall),
     /// Token counts from the provider. Comes before `Done`.
     Usage {
+        /// All input tokens, with the cached ones.
         input: u64,
+        /// The part of `input` that the provider read from its prompt cache.
+        cached: u64,
         output: u64,
     },
     Done,
@@ -155,4 +159,11 @@ pub trait Provider: Send + Sync {
         self.id() == ProviderId::Local
     }
     async fn chat(&self, req: ChatRequest) -> Result<BoxStream<'static, ChatEvent>>;
+    /// Open the connection before the first turn. `req` holds the system message and the tools of the next task.
+    /// A failure is silent: the first turn then opens the connection itself.
+    async fn warm(&self, _req: ChatRequest) {}
+    /// Time and token figures of each `chat` call since the last `take_turns`.
+    fn take_turns(&self) -> Vec<TurnStats> {
+        vec![]
+    }
 }

@@ -14,6 +14,7 @@ use crate::models::{ModelInfo, ResolvedModel, list, pick_model};
 use crate::responses::{OpenAiResponses, ResponsesParams};
 use crate::secrets::resolve_key;
 use crate::types::{ChatEvent, ChatRequest, Provider, ProviderId};
+use crate::usage::{Metered, TurnStats};
 use futures_util::stream::BoxStream;
 
 /// Settings for one provider. Anything left out uses `defaults()`. Keys are never stored here.
@@ -35,6 +36,7 @@ pub struct ProviderConfig {
     /// Path to `codex.exe`. Found automatically when left out.
     pub codex_path: Option<PathBuf>,
     /// ChatGPT service level: `priority` or `ultrafast`. Ignored when the model lacks it.
+    /// OpenAI: `fast` costs 2 times the standard price.
     #[serde(default)]
     pub speed: Option<String>,
 }
@@ -76,6 +78,17 @@ impl Provider for LazyProvider {
             .chat(req)
             .await
     }
+    async fn warm(&self, req: ChatRequest) {
+        let built = self
+            .built
+            .get_or_try_init(|| ProviderRegistry::build(&self.cfg));
+        if let Ok(p) = built.await {
+            p.warm(req).await;
+        }
+    }
+    fn take_turns(&self) -> Vec<TurnStats> {
+        self.built.get().map_or(vec![], |p| p.take_turns())
+    }
 }
 
 impl ProviderRegistry {
@@ -92,13 +105,13 @@ impl ProviderRegistry {
                 let local = cfg.local.as_ref().ok_or_else(|| {
                     Error::Config("Local mode needs server and model paths.".into())
                 })?;
-                Ok(Box::new(
-                    LocalProvider::start(local, cfg.model.clone()).await?,
-                ))
+                let p = LocalProvider::start(local, cfg.model.clone()).await?;
+                Ok(Box::new(Metered::new(Box::new(p))))
             }
             ProviderId::Chatgpt => {
                 let p = CodexProvider::start(cfg.codex_path.as_deref(), cfg.model.clone()).await?;
-                Ok(Box::new(p.with_speed(cfg.speed.as_deref())))
+                let p = p.with_speed(cfg.speed.as_deref());
+                Ok(Box::new(Metered::new(Box::new(p))))
             }
             id => {
                 let key = resolve_key(id, cfg.base_url.as_deref())?;
@@ -164,20 +177,29 @@ impl ProviderRegistry {
         let default_body = d
             .extra_body
             .map_or(json!({}), |b| serde_json::from_str(b).unwrap_or_default());
+        let tier = match cfg.speed.as_deref() {
+            Some("fast") if id == ProviderId::Openai => json!({"service_tier": "fast"}),
+            _ => json!({}),
+        };
         let extra_body = merge_objects(
-            merge_objects(default_body, model_extra_body(id, &model)),
+            merge_objects(
+                merge_objects(default_body, model_extra_body(id, &model)),
+                tier,
+            ),
             cfg.extra_body.clone().unwrap_or_else(|| json!({})),
         );
-        match id {
-            ProviderId::Chatgpt | ProviderId::Local => Err(Error::Config(
-                "Use ProviderRegistry::build for this provider.".into(),
-            )),
-            ProviderId::Gemini => Ok(Box::new(Gemini::new(GeminiParams {
+        let provider: Box<dyn Provider> = match id {
+            ProviderId::Chatgpt | ProviderId::Local => {
+                return Err(Error::Config(
+                    "Use ProviderRegistry::build for this provider.".into(),
+                ));
+            }
+            ProviderId::Gemini => Box::new(Gemini::new(GeminiParams {
                 base_url,
                 model,
                 key: key.ok_or(Error::MissingKey(id))?,
                 extra_body,
-            })?)),
+            })?),
             ProviderId::Openai => {
                 let mut extra_headers: Vec<(String, String)> = d
                     .extra_headers
@@ -185,13 +207,13 @@ impl ProviderRegistry {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect();
                 extra_headers.extend(cfg.extra_headers.clone());
-                Ok(Box::new(OpenAiResponses::new(ResponsesParams {
+                Box::new(OpenAiResponses::new(ResponsesParams {
                     base_url,
                     model,
                     key: Some(key.ok_or(Error::MissingKey(id))?),
                     extra_headers,
                     extra_body,
-                })?))
+                })?)
             }
             _ => {
                 // A custom server may need no key (Ollama). Every other service does.
@@ -204,7 +226,7 @@ impl ProviderRegistry {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect();
                 extra_headers.extend(cfg.extra_headers.clone());
-                Ok(Box::new(OpenAiCompat::new(CompatParams {
+                Box::new(OpenAiCompat::new(CompatParams {
                     id,
                     label: d.label.into(),
                     base_url,
@@ -214,9 +236,10 @@ impl ProviderRegistry {
                     auth_header: cfg.auth_header.clone(),
                     extra_headers,
                     extra_body,
-                })?))
+                })?)
             }
-        }
+        };
+        Ok(Box::new(Metered::new(provider)))
     }
 }
 

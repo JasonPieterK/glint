@@ -370,7 +370,7 @@ impl Agent {
             while let Some(ev) = stream.next().await {
                 match ev {
                     ChatEvent::TextDelta(s) => text.push_str(&s),
-                    ChatEvent::Usage { input, output } => usage = Some((input, output)),
+                    ChatEvent::Usage { input, output, .. } => usage = Some((input, output)),
                     ChatEvent::Error(e) => return crate::agent::fail(e, run.steps),
                     ChatEvent::Done => break,
                     ChatEvent::ToolCall(_) => {}

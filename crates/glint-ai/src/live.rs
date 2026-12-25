@@ -100,7 +100,7 @@ fn jpeg_b64(b: &[u8]) -> String {
 }
 
 /// `wss` always. Plain `ws` only for loopback or private hosts (local test servers).
-fn secure_or_local(url: &Url) -> bool {
+pub(crate) fn secure_or_local(url: &Url) -> bool {
     url.scheme() == "wss"
         || (url.scheme() == "ws"
             && url
@@ -437,7 +437,7 @@ pub(crate) fn gemini_decode(e: &Value) -> Vec<LiveEvent> {
 
 // ---- shared runtime ----
 
-type Socket =
+pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Result<Socket> {
@@ -476,7 +476,7 @@ async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Re
     }
 }
 
-fn parse_frame(m: &Ws) -> Option<Value> {
+pub(crate) fn parse_frame(m: &Ws) -> Option<Value> {
     match m {
         Ws::Text(t) => serde_json::from_str(t.as_str()).ok(),
         // Gemini Live sends JSON in binary frames.

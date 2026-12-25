@@ -1,6 +1,9 @@
 //! Default endpoints and models. Every value can be overridden in `ProviderConfig`.
 use crate::types::ProviderId;
 
+/// Most screens one server-side conversation keeps. Each later turn pays for all of them again, so a new
+/// conversation then starts from the short history.
+pub const MAX_SCREENS: usize = 4;
 /// Whole-request timeout for chat calls.
 pub const REQUEST_TIMEOUT_SECS: u64 = 90;
 /// Local model id shown for the llama-server provider.
@@ -43,7 +46,7 @@ pub fn defaults(id: ProviderId) -> Defaults {
             base_url: "https://api.openai.com/v1",
             model: "gpt-6.1-terra",
             key_env: Some("OPENAI_API_KEY"),
-            extra_body: Some(r#"{"reasoning":{"effort":"low"}}"#),
+            extra_body: Some(r#"{"reasoning":{"effort":"low"},"prompt_cache_key":"glint"}"#),
             ..BASE
         },
         ProviderId::Gemini => Defaults {
@@ -59,6 +62,8 @@ pub fn defaults(id: ProviderId) -> Defaults {
             model: "openai/gpt-6.1-terra",
             key_env: Some("OPENROUTER_API_KEY"),
             extra_headers: &[("X-Title", "Glint")],
+            // Keeps requests on one upstream service, which holds the prompt cache.
+            extra_body: Some(r#"{"session_id":"glint"}"#),
             ..BASE
         },
         ProviderId::Vercel => Defaults {

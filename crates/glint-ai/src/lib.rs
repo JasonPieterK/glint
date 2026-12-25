@@ -18,6 +18,7 @@ mod stream;
 mod types;
 mod url_check;
 mod usage;
+mod ws;
 
 pub use check::test_connection;
 pub use codex::{
@@ -40,4 +41,4 @@ pub use responses::{OpenAiResponses, ResponsesParams};
 pub use secrets::{SERVICE, delete_key, env_key_name, resolve_key, save_key};
 pub use types::{ChatEvent, ChatRequest, Message, Provider, ProviderId, Role, Tool, ToolCall};
 pub use url_check::{is_local_url, normalize_base_url};
-pub use usage::{estimate_tokens, jpeg_size, wire_body};
+pub use usage::{Metered, TurnStats, estimate_tokens, jpeg_size, wire_body};
