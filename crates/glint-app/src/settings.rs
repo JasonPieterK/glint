@@ -7,6 +7,7 @@ use crate::winhost::{SharedConfig, lock, open_with_shell};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use glint_ai::{ProviderConfig, ProviderId, ProviderRegistry};
 use glint_core::config::{AskBefore, Config};
+use glint_core::errors::{GlintError, HOTKEY_TAKEN};
 use glint_core::i18n::t;
 use std::path::Path;
 use std::sync::Arc;
@@ -67,6 +68,11 @@ pub fn clamp_speed(v: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// An error as Settings shows it: the code stands on its own line.
+fn coded(e: &GlintError, lang: &str) -> String {
+    format!("{}\n{}", e.text(lang), e.id())
 }
 
 /// First problem found, as text for the user. `Ok` means the config can be saved.
@@ -157,13 +163,13 @@ const SETUP_STEPS: [&str; 3] = [
 ];
 
 enum Ev {
-    Models(Result<(Vec<String>, String), String>),
+    Models(Result<(Vec<String>, String), GlintError>),
     SignInUrl(String),
-    SignedIn(Result<(), String>),
-    Codex(Result<String, String>),
-    Local(Result<String, String>),
+    SignedIn(Result<(), GlintError>),
+    Codex(Result<String, GlintError>),
+    Local(Result<String, GlintError>),
     /// A passed test carries the typed key (provider, key, base URL) to save.
-    Tested(Result<Option<(ProviderId, String, String)>, String>),
+    Tested(Result<Option<(ProviderId, String, String)>, GlintError>),
 }
 
 pub struct App {
@@ -324,7 +330,7 @@ impl App {
                     self.work.model = picked;
                     self.models = list;
                 }
-                Ev::Models(Err(e)) => self.note = e,
+                Ev::Models(Err(e)) => self.fail(e),
                 Ev::Tested(Ok(None)) => self.note = "The connection works.".into(),
                 Ev::Tested(Ok(Some((id, key, url)))) => {
                     let advance = std::mem::take(&mut self.advance);
@@ -334,13 +340,13 @@ impl App {
                             self.key_input.clear();
                             self.step += usize::from(advance);
                         }
-                        Err(e) => self.note = e.to_string(),
+                        Err(e) => self.fail(e),
                     }
                     self.refresh_key();
                 }
                 Ev::Tested(Err(e)) => {
                     self.advance = false;
-                    self.note = e;
+                    self.fail(e);
                 }
                 Ev::SignInUrl(u) => {
                     open_with_shell(&u);
@@ -350,20 +356,34 @@ impl App {
                 }
                 Ev::SignedIn(r) => {
                     self.sign_url = None;
-                    self.note = r.map_or_else(|e| e, |_| "Signed in with ChatGPT.".into())
+                    match r {
+                        Ok(()) => self.note = "Signed in with ChatGPT.".into(),
+                        Err(e) => self.fail(e),
+                    }
                 }
                 Ev::Codex(r) => {
                     self.refresh_key();
-                    self.note = r.map_or_else(|e| e, |p| format!("Codex installed: {p}"))
+                    match r {
+                        Ok(p) => self.note = format!("Codex installed: {p}"),
+                        Err(e) => self.fail(e),
+                    }
                 }
-                Ev::Local(r) => self.note = r.unwrap_or_else(|e| e),
+                Ev::Local(Ok(text)) => self.note = text,
+                Ev::Local(Err(e)) => self.fail(e),
             }
         }
     }
 
+    /// Show an error in the note: message, next step and code.
+    fn fail(&mut self, e: impl Into<GlintError>) {
+        let e = e.into();
+        crate::actionlog::error("settings", &e);
+        self.note = coded(&e, &self.lang());
+    }
+
     fn save(&mut self) -> bool {
         if let Err(e) = validate(&self.work) {
-            self.note = e;
+            self.fail(e);
             return false;
         }
         if !self.work.autonomous {
@@ -390,12 +410,12 @@ impl App {
                             .into();
                 }
                 if !crate::sys::set_open_at_login(self.work.open_at_login) {
-                    self.note = "Saved, but Windows refused the open at login change.".into();
+                    self.fail("Saved, but Windows refused the open at login change.");
                 }
                 true
             }
             Err(e) => {
-                self.note = format!("Could not save: {e}");
+                self.fail(format!("Could not save: {e}"));
                 false
             }
         }
@@ -411,7 +431,7 @@ impl App {
             if self.work.provider == "custom"
                 && let Err(e) = glint_ai::normalize_base_url(&self.work.base_url)
             {
-                self.note = e.to_string();
+                self.fail(e);
                 return;
             }
             let takes_key = !matches!(id, Some(ProviderId::Chatgpt | ProviderId::Local) | None);
@@ -419,9 +439,9 @@ impl App {
             if takes_key && env.is_none() && !self.key_input.trim().is_empty() {
                 // a pasted key must not get lost by pressing Next
                 if self.key_warn.is_some() {
-                    self.note =
-                        "That key is for another service. Fix it, clear the box, or skip setup."
-                            .into();
+                    self.fail(
+                        "That key is for another service. Fix it, clear the box, or skip setup.",
+                    );
                 } else {
                     self.advance = true;
                     self.test_key();
@@ -444,7 +464,10 @@ impl App {
         c.language = self.work.language.clone();
         match c.save(&config_path()) {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(e) => self.note = format!("Could not save: {e}"),
+            Err(e) => {
+                drop(c);
+                self.fail(format!("Could not save: {e}"));
+            }
         }
     }
 
@@ -850,14 +873,11 @@ impl App {
         self.spawn(async move {
             let run = async {
                 let key = if typed.is_empty() {
-                    glint_ai::resolve_key(cfg.id, cfg.base_url.as_deref())
-                        .map_err(|e| e.to_string())?
+                    glint_ai::resolve_key(cfg.id, cfg.base_url.as_deref())?
                 } else {
                     Some(typed.clone())
                 };
-                glint_ai::test_connection(&cfg, key)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                glint_ai::test_connection(&cfg, key).await?;
                 Ok((!typed.is_empty()).then_some((cfg.id, typed, url)))
             };
             Ev::Tested(run.await)
@@ -877,11 +897,9 @@ impl App {
                 let list = match typed {
                     Some(k) => ProviderRegistry::list_models_with_key(&cfg, Some(k)).await,
                     None => ProviderRegistry::list_models(&cfg).await,
-                }
-                .map_err(|e| e.to_string())?;
+                }?;
                 let ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
-                let picked =
-                    ProviderRegistry::resolve_from(&cfg, list).map_err(|e| e.to_string())?;
+                let picked = ProviderRegistry::resolve_from(&cfg, list)?;
                 Ok((ids, picked.model))
             };
             Ev::Models(r.await)
@@ -909,7 +927,7 @@ impl App {
                 if r.changed() {
                     self.key_warn = id
                         .and_then(|i| glint_ai::check_key(i, &self.key_input))
-                        .map(|w| w.message);
+                        .map(|w| coded(&w.message.into(), lang));
                 }
                 // shows that a paste arrived, since the box only shows dots
                 let count = self.key_input.chars().count();
@@ -954,8 +972,10 @@ impl App {
                         .clicked()
                             && let Some(id) = id
                         {
-                            self.note = glint_ai::delete_key(id)
-                                .map_or_else(|e| e.to_string(), |_| String::new());
+                            self.note.clear();
+                            if let Err(e) = glint_ai::delete_key(id) {
+                                self.fail(e);
+                            }
                             self.refresh_key();
                         }
                     });
@@ -996,15 +1016,12 @@ impl App {
                                 let tx = self.tx.clone();
                                 self.spawn(async move {
                                     let run = async {
-                                        let s = glint_ai::CodexServer::spawn(None)
-                                            .await
-                                            .map_err(|e| e.to_string())?;
-                                        let si =
-                                            s.start_sign_in().await.map_err(|e| e.to_string())?;
+                                        let s = glint_ai::CodexServer::spawn(None).await?;
+                                        let si = s.start_sign_in().await?;
                                         let _ = tx.send(Ev::SignInUrl(si.auth_url));
                                         s.wait_login(&si.login_id, Duration::from_secs(300))
                                             .await
-                                            .map_err(|e| e.to_string())
+                                            .map_err(GlintError::from)
                                     };
                                     Ev::SignedIn(run.await)
                                 });
@@ -1053,7 +1070,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                             total.store(t, Ordering::Relaxed);
                         })
                         .await;
-                        Ev::Codex(r.map(|p| p.display().to_string()).map_err(|e| e.to_string()))
+                        Ev::Codex(r.map(|p| p.display().to_string()).map_err(Into::into))
                     });
                 }
                 if button(ui, Icon::Cancel, "Cancel", Kind::Secondary).clicked() {
@@ -1149,7 +1166,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
         self.spawn(async move {
             let cfg = match cfg {
                 Ok(c) => c,
-                Err(e) => return Ev::Local(Err(e)),
+                Err(e) => return Ev::Local(Err(e.into())),
             };
             let r = match glint_ai::LocalServer::start(&cfg).await {
                 Ok(s) => {
@@ -1157,7 +1174,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                     s.stop().await;
                     Ok(format!("Local server works. Model: {m}"))
                 }
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e.into()),
             };
             Ev::Local(r)
         });
@@ -1255,7 +1272,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                     self.work.secret_names.retain(|x| *x != n);
                     self.save();
                 }
-                Err(e) => self.note = e,
+                Err(e) => self.fail(e),
             }
         }
         card(ui, |ui| {
@@ -1285,7 +1302,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                 .clicked()
                 {
                     match secret_name_ok(&self.secret_name, &self.work.secret_names) {
-                        Err(e) => self.note = e,
+                        Err(e) => self.fail(e),
                         Ok(n) => match crate::vault::save(&n, &self.secret_value) {
                             Ok(()) => {
                                 self.work.secret_names.push(n);
@@ -1293,7 +1310,7 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
                                 self.secret_value.clear();
                                 self.save();
                             }
-                            Err(e) => self.note = e,
+                            Err(e) => self.fail(e),
                         },
                     }
                 }
@@ -1335,17 +1352,23 @@ let (done, total) = (self.codex_done.clone(), self.codex_total.clone());
             let problem = if let Some((at, text)) = &self.record_note
                 && *at == i
             {
-                Some(text.clone())
+                Some(coded(&text.as_str().into(), lang))
             } else if parse(&v).is_none() {
-                Some("This combination is not allowed. Record a new one.".to_string())
+                Some(coded(
+                    &"This combination is not allowed. Record a new one.".into(),
+                    lang,
+                ))
             } else if parse(&v) == parse(other) {
-                Some("Both hotkeys are the same. Change one.".to_string())
+                Some(coded(
+                    &"Both hotkeys are the same. Change one.".into(),
+                    lang,
+                ))
             } else if taken {
-                let mut text = t(lang, "settings.hk_taken").to_string();
+                let mut text = coded(&GlintError::new(HOTKEY_TAKEN, ""), lang);
                 if let Some(active) = *FALLBACK.lock().unwrap_or_else(|e| e.into_inner())
                     && i == 1
                 {
-                    text = format!("{text} {}: {active}", t(lang, key));
+                    text = format!("{}: {active}. {text}", t(lang, key));
                 }
                 Some(text)
             } else {

@@ -30,6 +30,7 @@ use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{self, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glint_core::agent::{Outcome, Status};
 use glint_core::commands::{for_glint, local, parse_chain, parse_message};
+use glint_core::errors::{GlintError, HOTKEY_TAKEN};
 use glint_core::safety::{UiHooks, is_stop_phrase};
 use glint_core::workflows::parse_workflow_cmd;
 use icons::Icon;
@@ -281,6 +282,8 @@ enum View {
     Busy(String),
     Reply {
         text: String,
+        /// The code of an error, else empty. Shown in small text.
+        code: String,
         need_settings: bool,
         can_save: bool,
     },
@@ -383,7 +386,7 @@ struct Pill {
     last_outcome: Option<Outcome>,
     last_answer: Option<String>,
     /// A timer that rang while a question was open.
-    alert: Option<String>,
+    alert: Option<(String, String)>,
     note: Option<(String, f64)>,
     /// egui time of this pass, for note expiry.
     now: f64,
@@ -638,9 +641,14 @@ impl Pill {
                 }
                 text
             };
+            if let Some(e) = saved.as_deref().and_then(GlintError::known) {
+                self.show_error(e);
+                return;
+            }
             if let Some(text) = saved {
                 self.view = View::Reply {
                     text,
+                    code: String::new(),
                     need_settings: false,
                     can_save: false,
                 };
@@ -689,6 +697,7 @@ impl Pill {
         }
         let (tx, rx) = oneshot::channel();
         let (cfg, events, ctx) = (self.cfg.clone(), self.events_tx.clone(), ctx.clone());
+        let lang = self.lang();
         std::thread::spawn(move || {
             if rx.blocking_recv() != Ok(true) {
                 return;
@@ -700,7 +709,11 @@ impl Pill {
                 text
             };
             if let Some(text) = text {
-                let _ = events.send(UiEv::Alert(text));
+                let (text, code) = match GlintError::known(&text) {
+                    Some(e) => (e.text(&lang), e.id().into()),
+                    None => (text, String::new()),
+                };
+                let _ = events.send(UiEv::Alert(text, code));
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         });
@@ -792,11 +805,7 @@ impl Pill {
         }
         if let Some(e) = failed {
             self.listen = None;
-            self.view = View::Reply {
-                text: e,
-                need_settings: true,
-                can_save: false,
-            };
+            self.show_error(e);
             return;
         }
         let waiting = matches!(self.view, View::Approval(..) | View::Ask(..));
@@ -813,7 +822,7 @@ impl Pill {
     fn run(&mut self, ctx: &egui::Context, job: Job) {
         self.watch_ran(&job);
         if self.job.is_some() {
-            self.view = View::Busy(s(&self.lang(), "busy"));
+            self.show_error("Stop the running task first.");
             return;
         }
         // give the keyboard back to the app the user came from
@@ -879,13 +888,7 @@ impl Pill {
                 self.voice_ready = false;
                 self.live = Some((voice, flag));
             }
-            Err(e) => {
-                self.view = View::Reply {
-                    text: format!("{}: {e}", s(&self.lang(), "voice_na")),
-                    need_settings: true,
-                    can_save: false,
-                }
-            }
+            Err(e) => self.show_error(e),
         }
     }
 
@@ -982,6 +985,24 @@ impl Pill {
         }
     }
 
+    /// Show an error on the pill. A running job or an open question keeps its view: the error then
+    /// takes the header for a moment.
+    fn show_error(&mut self, e: impl Into<GlintError>) {
+        let e = e.into();
+        let lang = self.lang();
+        crate::actionlog::error("error", &e);
+        if self.job.is_some() || matches!(self.view, View::Approval(..) | View::Ask(..)) {
+            self.note = Some((format!("{} {}", e.text(&lang), e.id()), self.now + 6.0));
+            return;
+        }
+        self.view = View::Reply {
+            text: e.text(&lang),
+            code: e.id().into(),
+            need_settings: e.in_settings(),
+            can_save: false,
+        };
+    }
+
     fn event(&mut self, ev: UiEv) {
         match ev {
             UiEv::Status(text) => {
@@ -1018,12 +1039,13 @@ impl Pill {
                 self.focus_text = true;
                 show_pill(false);
             }
-            UiEv::Alert(text) => {
+            UiEv::Alert(text, code) => {
                 if matches!(self.view, View::Approval(..) | View::Ask(..)) {
-                    self.alert = Some(text);
+                    self.alert = Some((text, code));
                 } else {
                     self.view = View::Reply {
                         text,
+                        code,
                         need_settings: false,
                         can_save: false,
                     };
@@ -1032,14 +1054,18 @@ impl Pill {
             }
             UiEv::Done {
                 text,
+                code,
                 outcome,
                 need_settings,
                 failed,
             } => {
                 self.last_answer = Some(text.clone());
-                let text = match self.alert.take() {
-                    Some(alert) => format!("{alert}\n\n{text}"),
-                    None => text,
+                let (text, code) = match self.alert.take() {
+                    Some((alert, first)) => (
+                        format!("{alert}\n\n{text}"),
+                        format!("{first} {code}").trim().to_string(),
+                    ),
+                    None => (text, code),
                 };
                 let text = if self.job.is_some() && self.steps > 0 {
                     let secs = self.started.elapsed().as_secs();
@@ -1056,6 +1082,7 @@ impl Pill {
                 }
                 self.view = View::Reply {
                     text,
+                    code,
                     need_settings,
                     can_save,
                 };
@@ -1236,11 +1263,13 @@ impl Pill {
             }
             View::Reply {
                 text,
+                code,
                 need_settings,
                 can_save,
             } => {
                 c.label = "Glint".into();
                 c.body = Some(text.clone());
+                c.code.clone_from(code);
                 c.buttons.push((s(lang, "new_task"), Act::NewTask));
                 if *need_settings {
                     c.buttons.push((s(lang, "open_settings"), Act::Settings));
@@ -1269,7 +1298,9 @@ impl Pill {
         }
         if let View::Taken { keys, fallback } = &self.view {
             c.label = "Hotkey already in use".into();
-            c.body = Some("Another app has it. Pick a new one in Settings.".into());
+            let e = GlintError::new(HOTKEY_TAKEN, "");
+            c.body = Some(e.text(lang));
+            c.code = e.id().into();
             c.keys = keys.iter().map(|k| (k.clone(), "taken")).collect();
             if let Some(key) = fallback {
                 c.keys.push((key.to_string(), "starts dictation for now"));
@@ -1330,6 +1361,16 @@ fn step_lines(history: &[String], newest: &str) -> String {
         .collect()
 }
 
+/// The body text, with an error code in small text on its own line.
+fn body_text(text: &str, code: &str, width: f32, pal: &Palette) -> LayoutJob {
+    let mut job = LayoutJob::simple(text.into(), FontId::proportional(14.0), pal.text, width);
+    if !code.is_empty() {
+        let small = egui::TextFormat::simple(FontId::proportional(11.0), pal.muted);
+        job.append(&format!("\n{code}"), 0.0, small);
+    }
+    job
+}
+
 /// The text under the progress bar while a job runs.
 fn live_summary(history: &[String], total: Option<u32>, secs: u64, acting: bool) -> String {
     let n = history.len();
@@ -1367,6 +1408,8 @@ fn slow_line(steps: u32, acting: bool) -> &'static str {
 struct Content {
     label: String,
     body: Option<String>,
+    /// Small text under the body.
+    code: String,
     input: bool,
     buttons: Vec<(String, Act)>,
     /// A bar under the header. The inner value is the done share, when known.
@@ -1404,8 +1447,15 @@ impl eframe::App for Pill {
         while let Ok(ev) = self.events.try_recv() {
             self.event(ev);
         }
-        if let Some(text) = config::take_warnings() {
-            self.event(UiEv::Alert(text));
+        let warnings = config::take_warnings();
+        if !warnings.is_empty() {
+            let lang = self.lang();
+            warnings
+                .iter()
+                .for_each(|e| crate::actionlog::error("error", e));
+            let text: Vec<_> = warnings.iter().map(|e| e.text(&lang)).collect();
+            let codes: Vec<_> = warnings.iter().map(|e| e.id()).collect();
+            self.event(UiEv::Alert(text.join("\n"), codes.join(" ")));
         }
         while let Ok(n) = self.live_rx.try_recv() {
             match n {
@@ -1420,7 +1470,7 @@ impl eframe::App for Pill {
                         text.push('\n');
                     }
                 }
-                live::LiveNote::Error(e) => self.note = Some((e, now + 6.0)),
+                live::LiveNote::Error(e) => self.show_error(e),
                 live::LiveNote::Ended => {
                     self.live = None;
                     if matches!(self.view, View::Voice(_)) {
@@ -1433,7 +1483,9 @@ impl eframe::App for Pill {
             && let dict::Poll::Stopped(why) = d.poll()
         {
             self.dict = None;
-            self.note = why.map(|w| (w, now + 6.0));
+            if let Some(why) = why {
+                self.show_error(why);
+            }
         }
         if glint_win::keyboard::take_double_esc() {
             // the panic key also closes the microphone
@@ -1554,10 +1606,11 @@ impl eframe::App for Pill {
                 row_w
             })
             .min(max_w);
-        let body = content
+        let body_job = content
             .body
-            .clone()
-            .map(|t| painter.layout(t, FontId::proportional(14.0), pal.text, w - 2.0 * EDGE));
+            .as_ref()
+            .map(|t| body_text(t, &content.code, w - 2.0 * EDGE, &pal));
+        let body = body_job.clone().map(|j| painter.layout_job(j));
         // the parts below the header, each followed by an 8 px gap, and the last gap grows to 12 px
         let body_h = body.as_ref().map_or(0.0, |b| b.size().y.min(BODY_MAX_H));
         let extra: f32 = [
@@ -1754,21 +1807,14 @@ impl eframe::App for Pill {
             theme::progress_bar(&painter, r, done, now, &pal);
             y += 12.0;
         }
-        if body.is_some() {
+        if let Some(job) = body_job {
             let r = Rect::from_min_size(o + Vec2::new(EDGE, y), Vec2::new(w - 2.0 * EDGE, body_h));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
             child.set_clip_rect(r.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(&mut child, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(content.body.clone().unwrap_or_default())
-                                .color(pal.text),
-                        )
-                        .selectable(true)
-                        .wrap(),
-                    );
+                    ui.add(egui::Label::new(job).selectable(true).wrap());
                 });
             y += body_h + 8.0;
         }

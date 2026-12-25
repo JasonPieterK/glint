@@ -22,7 +22,7 @@ fn fail(msg: String) -> Error {
 }
 
 fn refusal(label: &str, status: u16, google: bool) -> Error {
-    fail(match status {
+    let text = match status {
         401 | 403 => format!("{label} rejected the key. Paste the full key, then retry."),
         400 if google => {
             format!("{label} rejected the key. Paste the full key, then retry.")
@@ -33,7 +33,8 @@ fn refusal(label: &str, status: u16, google: bool) -> Error {
         }
         500.. => format!("{label} has a server problem. Retry in a moment."),
         _ => format!("{label} refused the request. Make sure the account has access, then retry."),
-    })
+    };
+    Error::Status(status, text)
 }
 
 /// Send one cheap request. `Ok` means the service accepts the key (and, for a

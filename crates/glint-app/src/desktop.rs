@@ -7,6 +7,7 @@ use glint_core::commands::Command;
 use glint_core::desktop::{
     Badge, Button, Control, DResult, Desktop, Dir, Found, Rect, Shot, WindowInfo,
 };
+use glint_core::errors::GlintError;
 use glint_core::safety::{Risk, classify, classify_name};
 use glint_win::{apps, capture, input, keyboard, uia::Uia};
 use std::cell::RefCell;
@@ -174,9 +175,11 @@ impl AppDesktop {
         } else {
             "ask"
         };
-        let outcome = result.as_ref().err().map_or("ok", String::as_str);
+        let outcome = result.as_ref().err().map_or("ok".into(), |e| {
+            format!("{} {e}", GlintError::from(e.as_str()).id())
+        });
         self.log
-            .action(what, &window, &format!("{risk:?}"), mode, outcome);
+            .action(what, &window, &format!("{risk:?}"), mode, &outcome);
         result
     }
 }

@@ -1,6 +1,7 @@
 //! Paths and the shared Config. The data folder is %APPDATA%\Glint.
 use glint_audio::dictation::WhisperCfg;
 use glint_core::config::Config;
+use glint_core::errors::GlintError;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -15,10 +16,12 @@ pub fn warn(text: impl Into<String>) {
     }
 }
 
-/// The new problems as one text. The pill shows it.
-pub fn take_warnings() -> Option<String> {
-    let all = std::mem::take(&mut *WARNINGS.lock().unwrap_or_else(|e| e.into_inner()));
-    (!all.is_empty()).then(|| all.join("\n"))
+/// The new problems. The pill shows them.
+pub fn take_warnings() -> Vec<GlintError> {
+    std::mem::take(&mut *WARNINGS.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .map(Into::into)
+        .collect()
 }
 
 pub fn data_dir() -> PathBuf {
