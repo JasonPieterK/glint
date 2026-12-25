@@ -799,6 +799,7 @@ impl Agent {
         let display = self.cfg.display;
         // a typing user or a question came between the list and the action
         let mut held = false;
+        let mut judged = None;
         let aimed = matches!(cmd, Command::Type(_) | Command::Press(_)) || cmd.target().is_some();
         let aimed_at = aimed.then(|| front_app(d));
         if cmd.is_input() {
@@ -808,6 +809,7 @@ impl Agent {
             }
             let front = d.foreground().unwrap_or_default();
             let (risk, reached) = judge(&cmd, d, controls, display, &front);
+            judged = Some(risk);
             let level = match self.cfg.autonomous {
                 true => AskBefore::Nothing,
                 false => self.cfg.ask_before,
@@ -876,6 +878,16 @@ impl Agent {
             },
             false => None,
         };
+        // the page can change under an open question: the yes was for the old risk
+        if held && let Some(risk) = judged {
+            let front = d.foreground().unwrap_or_default();
+            let (cmd, list) = relisted
+                .as_ref()
+                .map_or((&cmd, controls), |(c, l)| (c, l.as_slice()));
+            if judge(cmd, d, list, display, &front).0 != risk {
+                return Some(Err(MOVED.to_string()));
+            }
+        }
         let result = match &relisted {
             Some((cmd, list)) => exec(cmd, d, list, display).await,
             None => exec(&cmd, d, controls, display).await,

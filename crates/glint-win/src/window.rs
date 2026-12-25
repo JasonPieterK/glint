@@ -40,6 +40,17 @@ pub fn set_click_through(h: isize, on: bool) {
     }
 }
 
+/// Limit the window to `[left, top, right, bottom]`, in pixels from its top left corner.
+/// Outside of it nothing shows, and clicks go to the window below.
+pub fn set_region(h: isize, r: [i32; 4]) {
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+    // SAFETY: plain calls; the window owns the region after the call.
+    unsafe {
+        let region = CreateRectRgn(r[0], r[1], r[2], r[3]);
+        SetWindowRgn(hwnd(h), Some(region), false);
+    }
+}
+
 /// Let mouse clicks pass through the window and keep it out of focus and Alt+Tab.
 pub fn make_click_through(h: isize) {
     // SAFETY: read-modify-write of the extended style of a window handle.

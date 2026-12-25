@@ -3,11 +3,14 @@
 mod actionlog;
 mod apis;
 mod config;
+#[cfg(test)]
+mod demo;
 mod desktop;
 mod dict;
 mod icons;
 mod listen;
 mod live;
+mod morph;
 mod overlay;
 mod paint;
 mod record;
@@ -23,6 +26,7 @@ mod watch;
 mod winhost;
 
 use apis::{LiveApi, OverlayApi};
+use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{self, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glint_core::agent::{Outcome, Status};
 use glint_core::commands::{for_glint, local, parse_chain, parse_message};
@@ -56,7 +60,12 @@ const EDGE: f32 = 12.0;
 /// Logo, gaps, mic and close around the header label.
 const CHROME: f32 = EDGE + 24.0 + 10.0 + 12.0 + 3.0 * 32.0 + 2.0 * 4.0 + 10.0;
 const BODY_MAX_H: f32 = 262.0;
-const OMEGA: f32 = 18.0;
+/// Up to this height the pill is fully round: one or two header lines.
+const ROUND_H: f32 = BASE_H + 16.0;
+/// Header and body share this width while a task runs, so step text does not move the pill.
+const BUSY_W: f32 = 380.0;
+/// Largest pill the window holds from the start. Few views need more.
+const CANVAS: Vec2 = Vec2::new(640.0, 460.0);
 
 /// The window sits 1 px above the screen: Windows draws a 1 px line on its top row.
 fn win_size(pill: Vec2) -> Vec2 {
@@ -329,11 +338,11 @@ struct Pill {
     view: View,
     text: String,
     focus_text: bool,
-    size: Vec2,
-    vel: Vec2,
+    morph: morph::Morph,
+    head_fade: morph::Fade,
+    body_fade: morph::Fade,
     update: Option<String>,
     working: bool,
-    level: f32,
     reduce: bool,
     last_sys: f64,
     anchored: bool,
@@ -379,8 +388,8 @@ struct Pill {
     /// egui time of this pass, for note expiry.
     now: f64,
     settings: Option<SettingsViewport>,
-    /// Window size last sent, to send only changes.
-    sent: Vec2,
+    /// The part of the window that shows and takes clicks, to set only changes.
+    region: Option<[i32; 4]>,
     frames: u32,
     minimized: bool,
     tray: Option<Tray>,
@@ -420,9 +429,9 @@ impl Pill {
             view: View::Idle,
             text: String::new(),
             focus_text: false,
-            size: Vec2::new(MIN_W, BASE_H),
-            vel: Vec2::ZERO,
-            level: 0.0,
+            morph: morph::Morph::new(Vec2::new(MIN_W, BASE_H), ROUND_H),
+            head_fade: Default::default(),
+            body_fade: Default::default(),
             update: None,
             working: false,
             watch: Default::default(),
@@ -460,7 +469,7 @@ impl Pill {
             note: None,
             now: 0.0,
             settings: None,
-            sent: Vec2::ZERO,
+            region: None,
             frames: 0,
             minimized,
             tray: make_tray(ctx, tx, &c.language),
@@ -926,8 +935,6 @@ impl Pill {
                 // bring it home: it may sit on a monitor that is gone
                 self.anchored = true;
                 self.minimized = false;
-                // send the size again: a sleep or monitor change can leave the window stale
-                self.sent = Vec2::ZERO;
                 show_pill(matches!(cmd, Cmd::Reopen));
             }
             Cmd::ToggleBar => {
@@ -1132,32 +1139,20 @@ impl Pill {
         // another topmost window, a sleep or a monitor change can bury the pill
         if let Some(h) = pill_window() {
             glint_win::shell::topmost(h);
-            if !glint_win::shell::on_screen(h) {
-                self.anchored = true;
+            // the window is wider than the pill, so look for the pill itself
+            if let Some(r) = glint_win::shell::window_rect(h) {
+                let scale = glint_win::shell::scale_at((r.left + r.right) / 2, r.top);
+                let half = (self.morph.size().x / 2.0 * scale.unwrap_or(1.0)) as i32;
+                let (mid, y) = ((r.left + r.right) / 2, r.top + 24);
+                if [mid - half, mid, mid + half]
+                    .iter()
+                    .all(|x| glint_win::shell::scale_at(*x, y).is_none())
+                {
+                    self.anchored = true;
+                }
             }
         }
         self.desktop.overlay.set_speed(lock(&self.cfg).mouse_speed);
-    }
-
-    /// Critically damped spring. It keeps its velocity when the target moves, so it never jumps.
-    fn advance_size(&mut self, dt: f32, target: Vec2) -> bool {
-        if self.reduce {
-            self.size = target;
-            self.vel = Vec2::ZERO;
-            return false;
-        }
-        let h = dt / 4.0;
-        for _ in 0..4 {
-            let acc = -2.0 * OMEGA * self.vel - OMEGA * OMEGA * (self.size - target);
-            self.vel += acc * h;
-            self.size += self.vel * h;
-        }
-        if (self.size - target).abs().max_elem() < 0.3 && self.vel.abs().max_elem() < 3.0 {
-            self.size = target;
-            self.vel = Vec2::ZERO;
-            return false;
-        }
-        true
     }
 
     /// Header label, body text, text box and buttons of the current view.
@@ -1479,16 +1474,12 @@ impl eframe::App for Pill {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let (now, dt) = ctx.input(|i| (i.time, i.unstable_dt.clamp(0.001, 0.05)));
+        let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(morph::MAX_DT)));
         if now - self.last_sys > 1.0 {
             self.poll_system();
             self.last_sys = now;
         }
         self.show_settings(&ctx);
-
-        // fake mic level until the engines report a real one
-        let fake = 0.5 + 0.5 * (now as f32 * 2.3).sin() * (now as f32 * 0.9 + 1.0).sin();
-        self.level += (fake - self.level) * 0.2;
 
         let (lang, auto) = {
             let c = lock(&self.cfg);
@@ -1509,9 +1500,7 @@ impl eframe::App for Pill {
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         let max_w = monitor.map_or(1200.0, |m| m.x - 24.0 - 2.0 * PAD);
         let approval = matches!(self.view, View::Approval(..)) && !dict_on;
-        let icon_w = if listening {
-            30.0
-        } else if thinking || approval {
+        let icon_w = if listening || thinking || approval {
             26.0
         } else {
             0.0
@@ -1523,12 +1512,21 @@ impl eframe::App for Pill {
         } else {
             content.label.clone()
         };
-        let header = painter.layout(
+        let busy = matches!(self.view, View::Busy(_)) && !dict_on;
+        let label_w = if busy { BUSY_W.min(max_w) } else { max_w } - chrome;
+        let head_key = (header_label.clone(), listening, thinking, approval);
+        let full_label = header_label.clone();
+        let mut job = LayoutJob::simple(
             header_label,
             theme::semibold(14.0),
             pal.text,
-            (max_w - chrome).max(40.0),
+            label_w.max(40.0),
         );
+        // a note must be read at once, so it wraps
+        if busy && self.note.is_none() {
+            job.wrap = TextWrapping::truncate_at_width(label_w.max(40.0));
+        }
+        let header = painter.layout_job(job);
         let header_h = (header.size().y + 24.0).max(BASE_H);
         let button_w: Vec<f32> = content
             .buttons
@@ -1538,8 +1536,8 @@ impl eframe::App for Pill {
         let row_w = button_w.iter().map(|w| w + 8.0).sum::<f32>() - 8.0 + 2.0 * EDGE;
         let body_w = if content.input {
             420.0
-        } else if content.body.is_some() {
-            380.0
+        } else if content.body.is_some() || busy {
+            BUSY_W
         } else {
             0.0
         };
@@ -1578,27 +1576,38 @@ impl eframe::App for Pill {
             header_h + if extra > 0.0 { extra + EDGE - 8.0 } else { 0.0 },
         );
 
-        let animating = self.advance_size(dt, target);
-        let size = self.size;
-        let inner = win_size(size);
-        if self.sent != inner {
-            self.sent = inner;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner));
+        self.morph.aim(target);
+        if self.reduce {
+            self.morph.snap();
         }
+        let animating = self.morph.step(dt);
+        // The window keeps its size while the pill moves in it. It grows only for a target that
+        // does not fit, and the pill of this frame is already painted for the new size.
+        let ppp = ctx.pixels_per_point();
+        let hwnd = pill_window();
+        let need = win_size(target.max(CANVAS.min(Vec2::new(max_w, f32::INFINITY)))) * ppp;
+        // even, so the center is on a pixel edge
+        let need = ((need.x / 2.0).ceil() as i32 * 2, need.y.ceil() as i32);
+        let win = hwnd
+            .and_then(|h| glint_win::shell::grow(h, need.0, need.1))
+            .unwrap_or(need);
         // checked every frame: Windows moves windows after sleep and monitor changes
         if self.anchored
-            && let Some(h) = pill_window()
+            && let Some(h) = hwnd
         {
             glint_win::shell::anchor_top(h);
         }
 
-        let o = Pos2::new(PAD, TOP_MARGIN);
+        // whole pixels on both sides of the center: the edges move in step and the center rests
+        let mid = (win.0 / 2) as f32;
+        let half = (self.morph.size().x * ppp / 2.0).round();
+        let size = Vec2::new(half * 2.0 / ppp, self.morph.size().y);
+        let o = Pos2::new((mid - half) / ppp, TOP_MARGIN);
         let rect = Rect::from_min_size(o, size);
-        let radius = if size.y <= BASE_H + 16.0 {
-            size.y / 2.0
-        } else {
-            10.0
-        };
+        let radius = self.morph.radius();
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(win.0 as f32, win.1 as f32) / ppp);
+        ui.set_clip_rect(canvas);
+        let painter = ui.painter().clone();
         paint::draw_pill(&painter, rect, radius, &pal);
         // autonomous mode and watching are always marked in yellow
         if auto || self.watch.watching().is_some() {
@@ -1659,25 +1668,28 @@ impl eframe::App for Pill {
 
         // state icon (bars, spinner or warning) then label
         let ix = EDGE + 24.0 + 10.0;
+        let mut painter = painter.with_clip_rect(rect.with_max_x(close.left() - 74.0));
+        let (alpha, rise) = self
+            .head_fade
+            .begin(&painter, rect, head_key, now, self.reduce);
+        painter.set_opacity(alpha);
+        let cy = cy + rise;
+        let icon = |icon| {
+            let at = Rect::from_center_size(o + Vec2::new(ix + 9.0, cy), Vec2::splat(18.0));
+            let tex = icons::texture(&ctx, icon).id();
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(tex, at, uv, pal.accent_text);
+        };
         if listening {
-            for i in 0..5 {
-                let wave = if self.reduce {
-                    0.6
-                } else {
-                    0.55 + 0.45 * ((now * 7.0) as f32 + i as f32 * 1.3).sin()
-                };
-                let h = 4.0 + 14.0 * self.level * wave;
-                let x = ix + 3.0 + i as f32 * 5.0;
-                painter.rect_filled(
-                    Rect::from_center_size(o + Vec2::new(x, cy), Vec2::new(3.0, h)),
-                    1.5,
-                    pal.accent_text,
-                );
-            }
+            // shortcut: a still icon, until the audio engines report a microphone level
+            icon(Icon::Voice);
         } else if thinking {
-            // opacity only, so it also runs with reduced motion
             for i in 0..3 {
-                let a = 0.3 + 0.7 * (now as f32 * 5.0 - i as f32 * 0.9).sin().max(0.0);
+                let a = if self.reduce {
+                    1.0
+                } else {
+                    0.3 + 0.7 * (now as f32 * 5.0 - i as f32 * 0.9).sin().max(0.0)
+                };
                 painter.circle_filled(
                     o + Vec2::new(ix + 2.0 + i as f32 * 6.0, cy),
                     2.5,
@@ -1685,31 +1697,63 @@ impl eframe::App for Pill {
                 );
             }
         } else if approval {
-            icons::image(&ctx, Icon::Alert, 18.0, pal.accent_text).paint_at(
-                ui,
-                Rect::from_center_size(o + Vec2::new(ix + 9.0, cy), Vec2::splat(18.0)),
-            );
+            icon(Icon::Alert);
         }
-        painter.galley(
-            o + Vec2::new(ix + icon_w, cy - header.size().y / 2.0),
-            header,
-            pal.text,
-        );
+        let at = o + Vec2::new(ix + icon_w, cy - header.size().y / 2.0);
+        if header.elided {
+            let label = Rect::from_min_size(at, header.size());
+            ui.interact(label, ui.scope_id().with("step"), Sense::hover())
+                .on_hover_text(full_label);
+        }
+        painter.galley(at, header, pal.text);
+        self.head_fade.end(&painter);
 
+        // Only a change of the parts fades. Text that streams into the same parts does not.
+        let fixed = matches!(
+            self.view,
+            View::Reply { .. } | View::Approval(..) | View::Ask(..)
+        ) && self.listen.is_none()
+            && !dict_on;
+        let body_key = (
+            std::mem::discriminant(&self.view),
+            (dict_on, self.watch.watching().is_some(), muted),
+            (
+                content.input,
+                content.progress.is_some(),
+                content.keys.len(),
+            ),
+            content.buttons.iter().map(|b| &b.0).collect::<Vec<_>>(),
+            (content.body.is_some(), fixed.then_some(&content.body)),
+        );
+        // The padding stays free while the edge moves. A focus ring is 4 pt outside its widget, so
+        // the clip gives it room when the pill comes to rest.
+        let inset = EDGE - 5.0 + (self.morph.size() - target).abs().max_elem().min(5.0);
+        ui.shrink_clip_rect(Rect::from_min_max(
+            rect.min + Vec2::new(inset, 0.0),
+            rect.max - Vec2::splat(inset),
+        ));
+        let (alpha, rise) = self
+            .body_fade
+            .begin(ui.painter(), rect, body_key, now, self.reduce);
+        ui.set_opacity(alpha);
+        // a button that is cut by the edge looks broken, so it fades in with its visible part
+        let clip = ui.clip_rect();
+        let seen = |r: Rect| {
+            let v = r.intersect(clip).size() / r.size();
+            alpha * v.min_elem().clamp(0.0, 1.0)
+        };
+        let painter = ui.painter().clone();
+        let o = o + Vec2::new(0.0, rise);
         let mut y = header_h;
         if let Some(done) = content.progress {
-            let r =
-                Rect::from_min_size(o + Vec2::new(EDGE, y), Vec2::new(size.x - 2.0 * EDGE, 4.0));
+            let r = Rect::from_min_size(o + Vec2::new(EDGE, y), Vec2::new(w - 2.0 * EDGE, 4.0));
             theme::progress_bar(&painter, r, done, now, &pal);
             y += 12.0;
         }
         if body.is_some() {
-            let r = Rect::from_min_size(
-                o + Vec2::new(EDGE, y),
-                Vec2::new(size.x - 2.0 * EDGE, body_h),
-            );
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.intersect(rect)));
-            child.set_clip_rect(r.intersect(rect));
+            let r = Rect::from_min_size(o + Vec2::new(EDGE, y), Vec2::new(w - 2.0 * EDGE, body_h));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            child.set_clip_rect(r.intersect(ui.clip_rect()));
             egui::ScrollArea::vertical()
                 .max_height(body_h)
                 .show(&mut child, |ui| {
@@ -1743,7 +1787,7 @@ impl eframe::App for Pill {
         if content.input {
             let r = Rect::from_min_size(
                 o + Vec2::new(EDGE, y),
-                Vec2::new((size.x - 2.0 * EDGE - 44.0).max(10.0), 36.0),
+                Vec2::new((w - 2.0 * EDGE - 44.0).max(10.0), 36.0),
             );
             let edit = theme::input(&mut self.text)
                 .hint_text(s(&lang, "pill.placeholder"))
@@ -1756,6 +1800,7 @@ impl eframe::App for Pill {
                 act = Some(Act::Send);
             }
             let send = Rect::from_min_size(Pos2::new(r.right() + 8.0, r.top()), Vec2::splat(36.0));
+            ui.set_opacity(seen(send));
             if theme::icon_button_at(
                 ui,
                 send,
@@ -1795,12 +1840,14 @@ impl eframe::App for Pill {
             } else {
                 Kind::Secondary
             };
+            ui.set_opacity(seen(br));
             // by action: a press that began on Stop must not end as a click on Allow
             let id = ui.scope_id().with(("btn", *a as u8));
             if theme::button_at(ui, br, id, icon, name, kind).clicked() {
                 act = Some(*a);
             }
         }
+        self.body_fade.end(ui.painter());
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.dict.is_some() {
@@ -1835,7 +1882,7 @@ impl eframe::App for Pill {
 
         self.frames = self.frames.saturating_add(1);
         if self.frames == 2
-            && let Some(h) = pill_window()
+            && let Some(h) = hwnd
         {
             glint_win::shell::remove_dwm_frame(h);
             // screenshots for the model must not show the pill and its Allow button
@@ -1845,22 +1892,57 @@ impl eframe::App for Pill {
         if self.frames == 4 && self.minimized {
             hide_pill();
         }
+        // Outside this region the window does not exist for Windows, so clicks and window lookups
+        // go to the window below. It holds the shadow, and a moving pill never leaves it.
+        let tip = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .iter()
+                .any(|l| l.order == egui::Order::Tooltip)
+        });
+        let end = Rect::from_center_size(rect.center_top(), Vec2::new(target.x, 0.0));
+        let full = Rect::from_min_max(
+            Pos2::ZERO.max(rect.min.min(end.min) - Vec2::splat(PAD)),
+            rect.max.max(Pos2::new(end.max.x, TOP_MARGIN + target.y)) + Vec2::splat(PAD),
+        );
+        let px = if tip { canvas } else { full } * ppp;
+        let mut region = [
+            px.left().floor() as i32,
+            px.top().floor() as i32,
+            px.right().ceil() as i32,
+            px.bottom().ceil() as i32,
+        ];
+        if animating && let Some(r) = self.region {
+            region = [
+                region[0].min(r[0]),
+                region[1].min(r[1]),
+                region[2].max(r[2]),
+                region[3].max(r[3]),
+            ];
+        }
+        if let Some(h) = hwnd
+            && self.region != Some(region)
+        {
+            glint_win::window::set_region(h, region);
+            self.region = Some(region);
+        }
         // let clicks fall through the shadow padding; polled because a passthrough window gets no pointer events
-        let over = pill_window()
+        let over = hwnd
             .and_then(glint_win::shell::cursor_in_window)
             .is_none_or(|(x, y)| {
                 rect.expand(3.0)
-                    .contains(Pos2::new(x as f32, y as f32) / ctx.pixels_per_point())
+                    .contains(Pos2::new(x as f32, y as f32) / ppp)
             });
         // set directly: a winit passthrough command rewrites the whole style and brings the
         // title bar back. Writes only on a change.
-        if let Some(h) = pill_window() {
+        if let Some(h) = hwnd {
             glint_win::window::set_click_through(h, !over);
         }
 
-        if (animating || listening || thinking || content.progress.is_some() || self.frames < 6)
-            && !self.reduce
-        {
+        let loops = thinking || content.progress == Some(None);
+        let moves = animating || self.head_fade.active() || self.body_fade.active();
+        self.desktop.overlay.app_moves(moves);
+        if moves || self.frames < 6 || loops && !self.reduce {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));

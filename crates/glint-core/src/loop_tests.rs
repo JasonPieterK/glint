@@ -18,6 +18,7 @@ const GLINT: isize = 99;
 #[derive(Clone, Default)]
 struct Now {
     app: &'static str,
+    title: &'static str,
     front: isize,
     list: Vec<Control>,
     canvas: u8,
@@ -61,6 +62,7 @@ fn site(names: &[&str], react: fn(&str, &mut Now)) -> Site {
     Site {
         now: Mutex::new(Now {
             app: "app.exe",
+            title: "",
             front: 1,
             list: rows.map(|(i, n)| control(n, i as i32 * 100)).collect(),
             canvas: 0,
@@ -105,8 +107,10 @@ impl Desktop for Site {
         self.screenshot(0)
     }
     fn foreground(&self) -> DResult<WindowInfo> {
+        let now = self.now.lock().unwrap();
         Ok(WindowInfo {
-            app: self.now.lock().unwrap().app.into(),
+            app: now.app.into(),
+            title: now.title.into(),
             ..Default::default()
         })
     }
@@ -261,6 +265,7 @@ fn draws(_: &str, now: &mut Now) {
 fn opens_chrome(what: &str, now: &mut Now) {
     if what.starts_with("invoke Mail") {
         *now = Now {
+            title: now.title,
             app: "chrome.exe",
             front: 2,
             list: vec![control("Compose", 0)],
@@ -376,6 +381,25 @@ async fn an_approved_click_uses_a_new_list() {
     // it is gone: nothing is clicked
     let d = site(&["One", "Delete"], |_, now| now.list.truncate(1));
     run(&d, vec![vec![number()]]).await;
+    assert!(d.calls().is_empty(), "{:?}", d.calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_yes_does_not_cover_a_page_that_turned_into_a_checkout() {
+    let send = |react| {
+        let d = site(&["Send"], react);
+        d.now.lock().unwrap().app = "chrome.exe";
+        d
+    };
+    let d = send(nothing);
+    run(&d, vec![vec![click("Send")]]).await;
+    assert_eq!(d.calls(), ["invoke Send0"]);
+    let d = send(|what, now| {
+        if what == "approved" {
+            now.title = "Checkout - Shop";
+        }
+    });
+    run(&d, vec![vec![click("Send")]]).await;
     assert!(d.calls().is_empty(), "{:?}", d.calls());
 }
 

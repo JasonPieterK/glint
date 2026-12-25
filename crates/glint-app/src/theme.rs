@@ -239,6 +239,14 @@ pub enum Kind {
 
 const ICON: f32 = 18.0;
 
+/// `rect` at the press scale: down to 0.97 and back, 100 ms each way.
+fn pressed(ctx: &egui::Context, r: &Response, rect: Rect) -> Rect {
+    let time = if reduce_motion() { 0.0 } else { 0.1 };
+    let down = r.is_pointer_button_down_on() && !reduce_motion();
+    let t = ctx.animate_bool_with_time(r.id.with("press"), down, time);
+    Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * t))
+}
+
 pub fn button_width(ui: &Ui, text: &str) -> f32 {
     let t = ui
         .painter()
@@ -265,7 +273,6 @@ pub fn button_at(
     let r = ui.interact(rect, id, sense);
     info(&r, egui::Role::Button, false, text);
     let p = Palette::of(ui.ctx());
-    let down = r.is_pointer_button_down_on();
     let (mut fill, fg, edge) = match kind {
         Kind::Primary => (
             if r.hovered() {
@@ -283,12 +290,7 @@ pub fn button_at(
         fill = p.bg;
         fg = p.off;
     }
-    // press scale 0.97
-    let body = if down && !reduce_motion() {
-        Rect::from_center_size(rect.center(), rect.size() * 0.97)
-    } else {
-        rect
-    };
+    let body = pressed(ui.ctx(), &r, rect);
     ui.painter().rect_filled(body, 6.0, fill);
     let edge = if !ui.is_enabled() { p.line } else { edge };
     ui.painter()
@@ -337,11 +339,7 @@ pub fn icon_button_at(
         (false, true) => p.hover,
         (false, false) => Color32::TRANSPARENT,
     };
-    let body = if r.is_pointer_button_down_on() && !reduce_motion() {
-        Rect::from_center_size(rect.center(), rect.size() * 0.97)
-    } else {
-        rect
-    };
+    let body = pressed(ui.ctx(), &r, rect);
     ui.painter().rect_filled(body, radius, fill);
     focus_ring(ui, &r, body, radius);
     let color = if on { p.on_accent } else { p.text };

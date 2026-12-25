@@ -29,11 +29,51 @@ pub fn is_visible(h: isize) -> bool {
     unsafe { IsWindowVisible(hwnd(h)).as_bool() }
 }
 
-/// False when the window lies on no monitor, for example after one is unplugged.
-pub fn on_screen(h: isize) -> bool {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
-    // SAFETY: read-only query on a window handle.
-    !unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONULL) }.is_invalid()
+/// Scale of the monitor at this screen point, 1.0 at 96 DPI. None where there is no monitor.
+pub fn scale_at(x: i32, y: i32) -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dx, mut dy) = (96u32, 96u32);
+    // SAFETY: read-only queries; both out pointers are valid.
+    unsafe {
+        let m = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+        if m.is_invalid() {
+            return None;
+        }
+        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    }
+    Some(dx as f32 / 96.0)
+}
+
+/// Window rectangle on the screen, in physical pixels.
+pub fn window_rect(h: isize) -> Option<RECT> {
+    let mut r = RECT::default();
+    // SAFETY: r is a valid out pointer.
+    unsafe { GetWindowRect(hwnd(h), &mut r) }.ok()?;
+    Some(r)
+}
+
+/// Make the window at least `w` x `ht` pixels. The top and the center stay. Gives its new size.
+pub fn grow(h: isize, w: i32, ht: i32) -> Option<(i32, i32)> {
+    let r = window_rect(h)?;
+    let (old_w, old_h) = (r.right - r.left, r.bottom - r.top);
+    let (w, ht) = (w.max(old_w), ht.max(old_h));
+    if (w, ht) != (old_w, old_h) {
+        // SAFETY: plain call on a window handle. Size and position change together.
+        unsafe {
+            SetWindowPos(
+                hwnd(h),
+                None,
+                r.left - (w - old_w) / 2,
+                r.top,
+                w,
+                ht,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .ok()?;
+    }
+    Some((w, ht))
 }
 
 /// Show without taking focus, or hide. Works while egui is not repainting.
