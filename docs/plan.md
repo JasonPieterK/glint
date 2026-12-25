@@ -18,4 +18,4 @@ Requirements: [parity.md](parity.md).
 macOS, Linux, release publication, marketing, code signing.
 
 ## Open placeholders
-REPLACE_ME_LEGAL_NAME, REPLACE_ME_CONTACT_EMAIL, REPLACE_ME_COUNTRY in PRIVACY.md and TERMS.md.
+None in PRIVACY.md and TERMS.md. docs/decisions.md lists the others.
