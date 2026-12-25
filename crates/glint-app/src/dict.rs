@@ -75,7 +75,7 @@ impl Dict {
                 Ok(Err(e)) => return Poll::Stopped(Some(e)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(_) => {
-                    return Poll::Stopped(Some("speech_stopped".into()));
+                    return Poll::Stopped(Some("Speech engine stopped while starting.".into()));
                 }
             }
         }

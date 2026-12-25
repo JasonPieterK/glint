@@ -226,6 +226,24 @@ const SEEK: &[&str] = &["search", "find", "look up", "cari"];
 /// Words that join two steps.
 const AND: &[&str] = &["and", "then", "dan", "lalu", "kemudian"];
 
+/// A new instruction comes on its own line, so it is a second step.
+fn one_step(goal: &str) -> bool {
+    !words(goal).iter().any(|w| AND.contains(&w.as_str())) && !goal.contains([',', '\n'])
+}
+
+/// The switch is already as the goal wants it, so a click would turn it the wrong way.
+fn already(goal: &str, c: &Control) -> bool {
+    let said = words(goal);
+    let has = |any: &[&str]| said.iter().any(|w| any.contains(&w.as_str()));
+    let turn = has(&["turn", "switch"]);
+    let on = turn && has(&["on"]) || has(&["enable", "nyalakan", "aktifkan"]);
+    let off = turn && has(&["off"]) || has(&["disable", "matikan", "nonaktifkan"]);
+    on != off
+        && matches!(c.role.as_str(), "CheckBox" | "Button")
+        && c.selected == Some(on)
+        && shared(goal, &things(goal), &c.name) > 0
+}
+
 /// The last step ended the goal, so the model need not say so. Small models repeat a click that
 /// worked. The screen still has the same controls, and each goal word on it is covered.
 fn finished(
@@ -239,11 +257,15 @@ fn finished(
     let now = d.controls().unwrap_or_default();
     // the goal is one step and says the whole name: "mute the call" and "Mute"
     let said = words(goal);
-    let one = !said.iter().any(|w| AND.contains(&w.as_str())) && !goal.contains(',');
-    let whole = |n: &String| words(n).iter().all(|w| said.contains(w));
     let last = clicked.last().map_or("", String::as_str);
-    let named = one && clicked.last().is_some_and(whole);
-    (typed || !needs_text(goal, last) && (!field || named))
+    let name = words(last);
+    let named = one_step(goal) && !name.is_empty() && name.iter().all(|w| said.contains(w));
+    // "change the title to Report" is not done when the field "Title" has the focus
+    let only = things(goal).iter().all(|w| {
+        matches!(w.as_str(), "field" | "box" | "bar" | "kolom" | "kotak")
+            || shared(w, std::slice::from_ref(w), last) > 0
+    });
+    (typed || !needs_text(goal, last) && (!field || named && only))
         && same_names(&before.1, &now)
         && (named || open_word(goal, clicked, d, &now).is_none())
 }
@@ -255,6 +277,10 @@ fn says(goal: &str, any: &[&str]) -> bool {
 
 /// The text of a search goal: "search this page for old invoices" gives "old invoices".
 fn query(goal: &str) -> Option<String> {
+    // new words can correct the text, so the model gives it
+    if goal.contains('\n') {
+        return None;
+    }
     let lower = goal.to_lowercase();
     // `lower` can have other byte offsets than `goal` in some languages
     let goal = if lower.len() == goal.len() {
@@ -375,13 +401,17 @@ impl Agent {
             tiers: Vec::new(),
         };
 
+        let told = || hooks.told().is_some_and(Told::waiting);
         for _ in 0..STEPS.min(self.cfg.max_steps) {
             if hooks.stop().is_set() || !self.wait_for_box(d, hooks).await {
                 return self.out(Status::Stopped, "pill.stopped", run.steps);
             }
             for line in hooks.told().map(Told::take).unwrap_or_default() {
                 goal.push_str(&format!("\n{line}"));
-                (typed, in_field) = (false, false);
+                (typed, in_field, tries) = (false, false, 0);
+                moves.clear();
+                // a field can take the new text, and a second click elsewhere would undo the first
+                failed.retain(|(_, role)| !op::takes_text(role));
             }
             let goal = goal.as_str();
             if tries >= TRIES {
@@ -418,6 +448,9 @@ impl Agent {
                 && history.is_empty()
                 && let Some(same) = equals(goal, &shown)
             {
+                if !self.wait_for_box(d, hooks).await || told() {
+                    continue;
+                }
                 asked = true;
                 let Some(pick) = op::choose(d, hooks, &same).await else {
                     let mut out = self.out(Status::Stopped, "error.need_cloud", run.steps);
@@ -530,7 +563,7 @@ impl Agent {
             if !send {
                 count(tokens, usage, estimate, &text, &[]);
             }
-            if hooks.told().is_some_and(Told::waiting) {
+            if told() {
                 continue;
             }
 
@@ -582,9 +615,10 @@ impl Agent {
                         let _ = d.scroll(Dir::Up, DEFAULT_SCROLL);
                         router::wait_change(d, &(here.0.clone(), new), 400).await;
                     }
-                    _ => {
+                    Some(Ok(_)) => {
                         run.steps.pop();
                     }
+                    Some(Err(_)) => {}
                 }
             }
             if action == "stuck" || action == "done" {
@@ -657,9 +691,21 @@ impl Agent {
                     false => controls.clone(),
                 };
                 let key = (target.name.clone(), target.role.clone());
+                if already(goal, &target) {
+                    clicked.push(target.name.clone());
+                    if open_word(goal, &clicked, d, &shown).is_none() {
+                        return done(run.steps);
+                    }
+                    last = format!("\"{}\" is already right.", target.name);
+                    history.push(last.clone());
+                    failed.push(key);
+                    continue;
+                }
                 match self.click_verified(&mut run, &listed, &target).await {
                     None => return self.out(Status::Stopped, "pill.stopped", run.steps),
                     Some(Err(e)) if e == declined => return crate::agent::fail(e, run.steps),
+                    // the click did not go out: look again with the new words
+                    Some(Err(_)) if told() => {}
                     Some(Err(e)) => {
                         // the pick was the best one, so any other control would be a guess
                         let lost = e == MOVED || e.ends_with(" is gone.");
@@ -738,10 +784,13 @@ impl Agent {
                     if what != NOTHING {
                         history.push(said);
                         typed |= matches!(cmd, Command::Type(_));
-                        if matches!(cmd, Command::Press(_))
-                            && finished(goal, &clicked, typed, false, &step.0, d)
-                        {
-                            return done(run.steps);
+                        if matches!(cmd, Command::Press(_)) {
+                            // Enter after the text of a search ends a goal of one step
+                            let sent = typed && says(goal, SEEK) && one_step(goal);
+                            if sent || finished(goal, &clicked, typed, false, &step.0, d) {
+                                return done(run.steps);
+                            }
+                            in_field = false;
                         }
                     }
                 }

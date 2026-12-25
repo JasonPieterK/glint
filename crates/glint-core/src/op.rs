@@ -316,6 +316,10 @@ pub(crate) async fn choose(
     hooks: &dyn UiHooks,
     list: &[Control],
 ) -> Option<Control> {
+    // the question would take the text that the user types now
+    while hooks.told().is_some_and(|t| t.is_open()) && !hooks.stop().is_set() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let window = d.foreground().map(|w| w.rect).unwrap_or_default();
     let shown = &list[..list.len().min(4)];
     let options: Vec<String> = shown

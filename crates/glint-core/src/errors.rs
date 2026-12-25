@@ -775,6 +775,7 @@ pub static CODES: &[Code] = &[
             "{name} did not show a window.",
             "{name} is not a known browser.",
             "{name} is not playing sound.",
+            "No app named {name}.",
         ],
     ),
     code(
@@ -783,8 +784,9 @@ pub static CODES: &[Code] = &[
         "next.which",
         false,
         &[
-            "More than one program matches {name}: {}. Say which one.",
-            "Say one of these devices: {name}.",
+            "More than one program matches {}: {names}. Say which one.",
+            "More than one app matches {}: {names}. Say the full name.",
+            "Say one of these devices: {names}.",
         ],
     ),
     code(
@@ -945,6 +947,13 @@ pub static CODES: &[Code] = &[
     ),
     code("GL-WIN-017", "err.win.old", "next.win_new", false, &[]),
     code(
+        "GL-WIN-018",
+        "err.win.closest",
+        "next.which",
+        false,
+        &["No app named {name}. Closest: {names}."],
+    ),
+    code(
         "GL-FIL-001",
         "err.fil.none",
         "next.full_path",
@@ -1094,6 +1103,13 @@ pub static CODES: &[Code] = &[
         "next.allow",
         false,
         &["You did not approve this step."],
+    ),
+    code(
+        "GL-SAF-007",
+        "err.saf.told",
+        "next.retry",
+        true,
+        &["Not run: the user gave a new instruction."],
     ),
     code(
         "GL-SAF-002",

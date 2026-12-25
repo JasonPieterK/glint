@@ -387,13 +387,6 @@ const ROWS: &[[&str; 5]] = &[
         "提醒：{text}",
         "提醒：{text}",
     ],
-    [
-        "speech_stopped",
-        "Speech engine stopped while starting.",
-        "음성 엔진이 시작 중에 멈췄습니다.",
-        "语音引擎在启动时停止。",
-        "語音引擎在啟動時停止。",
-    ],
     // steps in words
     [
         "do.click_item",

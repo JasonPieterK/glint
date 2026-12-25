@@ -120,7 +120,7 @@ Words in braces, for example `{name}`, change with each error. Retry says if the
 | GL-WIN-001 | A different window came to the front. Glint did nothing there. | A different window came to the front during the task. | Bring the correct window to the front, then try again. | Yes |
 | GL-WIN-002 | There is no window to use. | No window is open, or the window closed. | Bring the correct window to the front, then try again. | No |
 | GL-WIN-003 | Glint cannot find the program {name}. | No installed program or open window has that name. | Make sure that the program is installed and open, then use its exact name. | No |
-| GL-WIN-004 | More than one program matches {name}. | More than one program has that name. | Say which one you mean. | No |
+| GL-WIN-004 | More than one name matches: {names}. | More than one program or device has that name. | Say which one you mean. | No |
 | GL-WIN-005 | That screen is not connected. | The screen number has no connected monitor. | Choose a connected screen in Settings, Display. | No |
 | GL-WIN-006 | Glint could not take a picture of the screen. | Windows gave no picture of the screen. | Try again. | Yes |
 | GL-WIN-007 | Glint does not do this action, to protect Windows. | The action can end Windows, Glint or a system program. | Do this step yourself. | No |
@@ -134,6 +134,7 @@ Words in braces, for example `{name}`, change with each error. Retry says if the
 | GL-WIN-015 | Glint could not use the window layout. | Glint could not read, save or place the layout. | Save the layout first. | No |
 | GL-WIN-016 | Glint cannot find the browser tab or its menu item. | The browser shows no active tab or no such menu item. | Look at the screen. Do this step yourself if it is not done. | No |
 | GL-WIN-017 | This Windows version is too old for Glint. | The build number of Windows is below 17763. | Install Windows 10 version 1809 or newer. | No |
+| GL-WIN-018 | Glint cannot find {name}. The closest names are: {names}. | No installed program has that name, and some names are near it. | Say which one you mean. | No |
 
 ## FIL: Files
 
@@ -164,6 +165,7 @@ Words in braces, for example `{name}`, change with each error. Retry says if the
 | GL-SAF-004 | Glint does not do this action, because it is not safe. | The action is not on the list of safe commands, or the task did not ask for it. | Do this step yourself. | No |
 | GL-SAF-005 | You stopped the task. | You stopped the task with Stop, Esc twice or Ctrl+C. | Start the task again when you are ready. | No |
 | GL-SAF-006 | Glint needs your agreement before it sends data to {name}. | The provider has no consent yet. | Read the page in Settings, then start the task again. Commands that run on this PC still work. | No |
+| GL-SAF-007 | Glint stopped this step, because you gave a new instruction. | You gave an instruction while a question was open. | Try again. | Yes |
 
 ## WFL: Workflows and routines
 

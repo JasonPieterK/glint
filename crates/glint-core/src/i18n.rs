@@ -273,7 +273,11 @@ const EN: Table = &[
     ),
     ("err.win.none", "There is no window to use."),
     ("err.win.app", "Glint cannot find the program {name}."),
-    ("err.win.apps", "More than one program matches {name}."),
+    ("err.win.apps", "More than one name matches: {names}."),
+    (
+        "err.win.closest",
+        "Glint cannot find {name}. The closest names are: {names}.",
+    ),
     ("err.win.monitor", "That screen is not connected."),
     (
         "err.win.capture",
@@ -323,6 +327,10 @@ const EN: Table = &[
         "Glint cannot read that type of file or that folder.",
     ),
     ("err.saf.declined", "You did not allow that action."),
+    (
+        "err.saf.told",
+        "Glint stopped this step, because you gave a new instruction.",
+    ),
     (
         "err.saf.address",
         "Glint opens only http and https addresses.",
@@ -802,9 +810,10 @@ const KO: Table = &[
     ),
     ("err.win.none", "사용할 창이 없습니다."),
     ("err.win.app", "{name} 프로그램을 찾을 수 없습니다."),
+    ("err.win.apps", "일치하는 이름이 여러 개입니다: {names}."),
     (
-        "err.win.apps",
-        "{name}과(와) 일치하는 프로그램이 여러 개입니다.",
+        "err.win.closest",
+        "{name}을(를) 찾을 수 없습니다. 비슷한 이름: {names}.",
     ),
     ("err.win.monitor", "해당 화면이 연결되어 있지 않습니다."),
     ("err.win.capture", "화면을 캡처하지 못했습니다."),
@@ -852,6 +861,7 @@ const KO: Table = &[
     ("err.fil.picture", "해당 이름의 사진을 찾지 못했습니다."),
     ("err.fil.type", "이 파일 형식이나 폴더는 읽을 수 없습니다."),
     ("err.saf.declined", "해당 동작을 허용하지 않았습니다."),
+    ("err.saf.told", "새 지시를 받아 이 단계를 중지했습니다."),
     ("err.saf.address", "http 및 https 주소만 열 수 있습니다."),
     (
         "err.saf.live",
@@ -1271,7 +1281,11 @@ const ZH_HANS: Table = &[
     ),
     ("err.win.none", "没有可用的窗口。"),
     ("err.win.app", "Glint 找不到程序 {name}。"),
-    ("err.win.apps", "有多个程序与 {name} 匹配。"),
+    ("err.win.apps", "有多个名称匹配：{names}。"),
+    (
+        "err.win.closest",
+        "Glint 找不到 {name}。相近的名称：{names}。",
+    ),
     ("err.win.monitor", "该屏幕未连接。"),
     ("err.win.capture", "Glint 无法截取屏幕。"),
     ("err.win.protected", "为保护 Windows，Glint 不执行此操作。"),
@@ -1300,6 +1314,7 @@ const ZH_HANS: Table = &[
     ("err.fil.picture", "Glint 未找到该名称的图片。"),
     ("err.fil.type", "Glint 无法读取该类型的文件或该文件夹。"),
     ("err.saf.declined", "你未允许该操作。"),
+    ("err.saf.told", "你给出了新指示，因此 Glint 停止了此步骤。"),
     ("err.saf.address", "Glint 只打开 http 和 https 地址。"),
     (
         "err.saf.live",
@@ -1656,7 +1671,11 @@ const ZH_HANT: Table = &[
     ),
     ("err.win.none", "沒有可用的視窗。"),
     ("err.win.app", "Glint 找不到程式 {name}。"),
-    ("err.win.apps", "有多個程式與 {name} 相符。"),
+    ("err.win.apps", "有多個名稱相符：{names}。"),
+    (
+        "err.win.closest",
+        "Glint 找不到 {name}。相近的名稱：{names}。",
+    ),
     ("err.win.monitor", "該螢幕未連接。"),
     ("err.win.capture", "Glint 無法擷取畫面。"),
     ("err.win.protected", "為保護 Windows，Glint 不執行此操作。"),
@@ -1685,6 +1704,7 @@ const ZH_HANT: Table = &[
     ("err.fil.picture", "Glint 找不到該名稱的圖片。"),
     ("err.fil.type", "Glint 無法讀取該類型的檔案或該資料夾。"),
     ("err.saf.declined", "你未允許該操作。"),
+    ("err.saf.told", "你給出了新指示，因此 Glint 停止了此步驟。"),
     ("err.saf.address", "Glint 只開啟 http 和 https 位址。"),
     (
         "err.saf.live",

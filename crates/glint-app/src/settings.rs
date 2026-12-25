@@ -1305,7 +1305,7 @@ impl App {
                         if yes && let Some(id) = id {
                             match glint_ai::delete_key(id) {
                                 Ok(()) => self.note.clear(),
-                                Err(e) => self.say(Tone::Bad, e.to_string()),
+                                Err(e) => self.fail(e),
                             }
                             self.refresh_key();
                         }

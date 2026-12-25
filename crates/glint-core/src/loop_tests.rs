@@ -715,6 +715,74 @@ async fn the_small_loop_reads_new_words() {
     );
 }
 
+/// One small-loop run: the controls, the goal and the replies of the model.
+async fn small(d: &Site, goal: &str, hooks: &Talk, replies: &[&str]) -> Outcome {
+    let says = |json: &&str| (vec![], vec![ChatEvent::TextDelta(json.to_string())]);
+    let model = Slow {
+        told: hooks.told.clone(),
+        replies: Mutex::new(replies.iter().map(says).collect()),
+        asked: Mutex::default(),
+        local: true,
+    };
+    let agent = Agent::new(AgentConfig::default());
+    let (mut tokens, mut tiers) = Default::default();
+    agent
+        .small_loop(goal, "", &model, d, hooks, &mut tokens, &mut tiers)
+        .await
+}
+
+const FIRST: &str = r#"{"action":"click","number":1}"#;
+const STUCK: &str = r#"{"action":"stuck","number":0}"#;
+
+#[tokio::test(start_paused = true)]
+async fn the_small_loop_does_not_turn_a_switch_the_wrong_way() {
+    for (goal, on, clicks) in [
+        ("turn on captions", true, false),
+        ("turn off captions", false, false),
+        ("turn off captions", true, true),
+        ("turn on captions", false, true),
+    ] {
+        let d = site(&["Captions"], |_, now| {
+            let c = &mut now.list[0];
+            c.selected = c.selected.map(|on| !on);
+        });
+        {
+            let c = &mut d.now.lock().unwrap().list[0];
+            (c.role, c.selected) = ("CheckBox".into(), Some(on));
+        }
+        let (hooks, _) = talk(("", ""), true, vec![]);
+        let out = small(&d, goal, &hooks, &[FIRST]).await;
+        assert_eq!(out.status, Status::Done, "{goal} {on}: {}", out.text);
+        assert_eq!(!d.calls().is_empty(), clicks, "{goal} {on}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_field_with_the_focus_is_not_the_text_in_it() {
+    for (goal, done) in [
+        ("change the title to Report", false),
+        ("click the title field", true),
+    ] {
+        let d = site(&["Title"], nothing);
+        d.now.lock().unwrap().list[0].role = "Edit".into();
+        let (hooks, _) = talk(("", ""), true, vec![]);
+        let out = small(&d, goal, &hooks, &[FIRST, STUCK]).await;
+        assert_eq!(out.status == Status::Done, done, "{goal}: {}", out.text);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_words_near_an_approval_do_not_end_the_small_loop() {
+    let d = site(&["One", "Two"], next_page);
+    let (hooks, _) = talk(("approval", "use Two"), true, vec![]);
+    // the small loop asks before Enter
+    let enter = r#"{"action":"enter","number":0}"#;
+    let out = small(&d, "press enter", &hooks, &[enter, STUCK]).await;
+    assert_eq!(hooks.questions.lock().unwrap().len(), 1);
+    assert_ne!(out.text, crate::agent::TOLD);
+    assert!(d.calls().is_empty(), "{:?}", d.calls());
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_speed_changes_waits_and_no_check() {
     let mut took = Vec::new();

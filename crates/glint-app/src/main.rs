@@ -858,7 +858,14 @@ impl Pill {
         if let Some(line) = next.or_else(|| heard.and_then(|q| q.pop_front())) {
             let typed = std::mem::replace(&mut self.text, line);
             self.submit(ctx);
-            self.text = typed;
+            // without a consent the line is back in the box: keep all of the user's words there
+            let mut kept = vec![std::mem::take(&mut self.text)];
+            if !kept[0].is_empty() {
+                kept.extend(self.late.drain(..));
+            }
+            kept.push(typed);
+            kept.retain(|t| !t.is_empty());
+            self.text = kept.join(" ");
         }
     }
 

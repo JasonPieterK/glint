@@ -757,7 +757,7 @@ pub(crate) async fn unless_told<T>(
     }
 }
 
-const TOLD: &str = "Not run: the user gave a new instruction.";
+pub(crate) const TOLD: &str = "Not run: the user gave a new instruction.";
 
 pub const MOVED: &str = "The front window changed. Nothing was sent. Look again.";
 
@@ -1488,8 +1488,15 @@ impl Agent {
                                     .to_string();
                                 (kept, clicked) = (None, None);
                                 clock.end();
+                                // the question would take the text that the user types now
+                                if !self.wait_for_box(desktop, hooks).await {
+                                    return self.out(Status::Stopped, "pill.stopped", steps);
+                                }
                                 let window = desktop.front().filter(|_| !left_app(&lock, desktop));
-                                let answer = hooks.ask(&q).await;
+                                let answer = match told(hooks) {
+                                    true => None,
+                                    false => hooks.ask(&q).await,
+                                };
                                 if hooks.stop().is_set() {
                                     return self.out(Status::Stopped, "pill.stopped", steps);
                                 }
