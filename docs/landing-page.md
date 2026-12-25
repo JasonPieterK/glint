@@ -32,6 +32,12 @@ The feel of tasteskill.dev, with our own code, text, pictures and colors. Do not
 - Reduced motion: no movement. Each loop that is longer than 5 s has a pause button.
 - It works from 320 px, by keyboard, with contrast 4.5:1 or more.
 
+## Page for AI agents
+
+`site/agents.html` and `site/llms-full.txt` come from `docs/for-agents.md`, `docs/commands.md` and `docs/errors.md`.
+After a change in one of them, run `python scripts/build-agents-page.py`. Do not edit the two output files.
+`site/llms.txt` is a short index, written by hand. The README repeats the text of the landing page: change both together.
+
 ## Hosting
 
 Address: https://glint.360framed.com. cPanel, Git Version Control, branch `deploy-web`. That branch holds only `site/`.

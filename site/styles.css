@@ -233,6 +233,7 @@ button.pbtn { cursor: pointer; transition: transform .15s var(--out); }
 
 /* Questions */
 #questions { margin-top: 130px; }
+.agents { margin-top: 44px; text-align: center; }
 .qa { display: grid; grid-template-columns: 1fr 1fr; border-radius: 28px; background: #fff; overflow: hidden; box-shadow: 0 1px 2px #45360814, 0 12px 32px -18px #45360833; }
 .qa div { padding: 30px 34px; border-top: 1px solid var(--line); }
 .qa div:nth-child(-n+2) { border-top: 0; }

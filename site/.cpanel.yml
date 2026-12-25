@@ -3,4 +3,4 @@ deployment:
   tasks:
     - export DEPLOYPATH=/home/framedco/glint.360framed.com
     - /bin/mkdir -p $DEPLOYPATH
-    - /bin/cp -R index.html styles.css main.js assets $DEPLOYPATH/
+    - /bin/cp -R index.html agents.html llms.txt llms-full.txt styles.css main.js assets $DEPLOYPATH/
