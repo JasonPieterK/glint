@@ -1,6 +1,5 @@
 Glint
 Copyright (c) 2026 Glint contributors
-Copyright (c) 2026 Saad Kamal and Opensky contributors
 
 Glint is released under the MIT License below. Glint bundles third-party
 programs (whisper.cpp, llama.cpp, the LLVM OpenMP runtime and the Microsoft

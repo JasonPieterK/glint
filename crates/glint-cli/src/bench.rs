@@ -256,13 +256,13 @@ impl Desktop for FakeDesktop {
 }
 
 #[derive(Default)]
-struct Seen {
-    calls: usize,
+pub(crate) struct Seen {
+    pub(crate) calls: usize,
     tokens: u64,
     /// Tokens of the start that a request shares with the one before it.
     cached: u64,
     last: Option<ChatRequest>,
-    bytes: usize,
+    pub(crate) bytes: usize,
     first: Option<ToolCall>,
 }
 
@@ -288,8 +288,18 @@ fn cached(old: &ChatRequest, new: &ChatRequest) -> u64 {
         .unwrap_or(0)
 }
 
+/// Counts the requests to a real provider.
+pub(crate) fn meter(p: &dyn Provider, seen: std::sync::Arc<Mutex<Seen>>) -> Meter<'_> {
+    Meter {
+        script: Mutex::default(),
+        inner: Some(p),
+        seen,
+        steal: None,
+    }
+}
+
 /// Measures every request. Answers from a script, or passes it on to a real provider.
-struct Meter<'a> {
+pub(crate) struct Meter<'a> {
     /// One entry per model reply.
     script: Mutex<VecDeque<Vec<ToolCall>>>,
     inner: Option<&'a dyn Provider>,
@@ -300,6 +310,11 @@ struct Meter<'a> {
 
 #[async_trait::async_trait]
 impl Provider for Meter<'_> {
+    async fn warm(&self, req: ChatRequest) {
+        if let Some(p) = self.inner {
+            p.warm(req).await;
+        }
+    }
     fn id(&self) -> ProviderId {
         // The scripted model stands in for a cloud model.
         self.inner.map_or(ProviderId::Openai, |p| p.id())
@@ -354,16 +369,16 @@ impl Provider for Meter<'_> {
     }
 }
 
-struct Row {
-    task: String,
-    pass: bool,
-    note: String,
-    wrong: usize,
-    calls: usize,
-    tokens: u64,
-    cached: u64,
-    bytes: usize,
-    ms: f64,
+pub(crate) struct Row {
+    pub(crate) task: String,
+    pub(crate) pass: bool,
+    pub(crate) note: String,
+    pub(crate) wrong: usize,
+    pub(crate) calls: usize,
+    pub(crate) tokens: u64,
+    pub(crate) cached: u64,
+    pub(crate) bytes: usize,
+    pub(crate) ms: f64,
 }
 
 fn call(n: usize, name: &str, arguments: Value) -> ToolCall {
@@ -1116,7 +1131,7 @@ async fn local(provider: &dyn Provider) -> Vec<Row> {
     rows
 }
 
-fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
+pub(crate) fn report(kind: &str, rows: &[Row], dir: &Path) -> Result<String, String> {
     let mut csv = String::from(
         "task,pass,cause,wrong_actions,model_calls,est_input_tokens,request_bytes,ms_per_step,est_cached_tokens\n",
     );

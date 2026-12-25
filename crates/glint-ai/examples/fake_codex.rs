@@ -81,7 +81,7 @@ impl Fake {
             }
             return;
         }
-        if has("steps") && self.replies < 10 {
+        if has("steps") && self.replies < 26 {
             self.call(thread);
             self.usage(thread);
             return;
@@ -149,6 +149,12 @@ fn main() {
                     .into();
                 reply(json!({"turn": {"id": format!("u-{thread}")}}));
                 f.reply(&thread);
+            }
+            "turn/steer" => {
+                let input = params["input"].as_array().unwrap();
+                let t = f.threads.get_mut(&thread).unwrap();
+                t.images += input.iter().filter(|i| i["type"] == "image").count();
+                reply(json!({"turnId": format!("u-{thread}")}));
             }
             "turn/interrupt" => {
                 f.interrupted.push(thread.clone());

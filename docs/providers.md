@@ -6,7 +6,7 @@ State: 2026-12-22.
 
 | Service | Glint id | Default model | Reasoning or speed | Key env (Glint reads) | Key test |
 |---|---|---|---|---|---|
-| chatgpt | chatgpt | account default | effort low; speed Standard, Priority, Ultrafast | none (sign in) | model is in the account list |
+| chatgpt | chatgpt | account default | effort medium; speed Standard, Priority, Ultrafast | none (sign in) | model is in the account list |
 | openai | openai | gpt-6.1-terra | reasoning effort low; speed Standard or Fast (double price) | OPENAI_API_KEY | GET /models/{model} |
 | google | gemini | gemini-4-neon | thinking level low (Gemini 3 and later) | GEMINI_API_KEY | GET /models/{model} |
 | openrouter | openrouter | openai/gpt-6.1-terra | effort low for openai/gpt-6*, gemini-3.5-flash, gemini-4-neon | OPENROUTER_API_KEY | GET /key |

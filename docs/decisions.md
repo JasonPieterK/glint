@@ -21,7 +21,7 @@
 glint/
   Cargo.toml (workspace)
   crates/
-    glint-app      # eframe app, windows, pill, settings, review, setup, tray
+    glint-app      # eframe app, windows, pill, settings, review, setup
     glint-core     # state machine, commands, safety levels, workflows, config
     glint-ai       # providers: openai, gemini(+live), realtime, openrouter, vercel, deepseek, trustedrouter, codex, custom, local
     glint-win      # input (SendInput), UI Automation tree, window list, capture, hotkey, DPI

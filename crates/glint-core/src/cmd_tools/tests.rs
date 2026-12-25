@@ -496,3 +496,19 @@ fn write_saves_and_never_replaces() {
     assert!(!r.dirs.desktop.join("b.txt").exists());
     assert!(Rig::new("nodraft").run(p("save it as z").unwrap()).is_err());
 }
+
+#[test]
+fn a_note_pad_with_loose_commas_is_a_document() {
+    let line = "open note pad , write about what is photosintesis then save at desktop";
+    let Some(Tool::Write {
+        topic, name, place, ..
+    }) = parse(line, &Map::new())
+    else {
+        panic!("not a document");
+    };
+    assert_eq!(
+        (topic.as_str(), place),
+        ("what is photosintesis", Place::Desktop)
+    );
+    assert_eq!(name.as_deref(), Some("what is photosintesis"));
+}

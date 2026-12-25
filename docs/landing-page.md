@@ -32,6 +32,16 @@ The feel of tasteskill.dev, with our own code, text, pictures and colors. Do not
 - Reduced motion: no movement. Each loop that is longer than 5 s has a pause button.
 - It works from 320 px, by keyboard, with contrast 4.5:1 or more.
 
+## Motion
+
+Glint operates its own page. `site/motion.js` and `site/motion.css` hold all of it. Lenis (`site/assets/lenis.min.js`, MIT) makes the scroll smooth.
+
+- First screen: the words rise, a scan line puts numbered boxes on the real controls, then the Glint pointer clicks the download button. No click is sent.
+- The pointer goes with the reader and clicks one control in each section. The password field turns black on that click.
+- The four cards are a deck: each one stays while the next slides over it. This needs a window wider than 900 px and higher than 640 px.
+- Scroll drives these: the tilt of the demo, the words of "Where your data goes", the size of the local mode section, the install lines, the two rows of commands and the letters of "Glint".
+- Only `transform`, `opacity` and `clip-path` move. Without JavaScript, or with reduced motion, the page is complete and still.
+
 ## Page for AI agents
 
 `site/agents.html` and `site/llms-full.txt` come from `docs/for-agents.md`, `docs/commands.md` and `docs/errors.md`.

@@ -21,11 +21,7 @@ const EN: Table = &[
         "dictate.hint",
         "Speak. Your words go to the open text field.",
     ),
-    ("tray.show", "Show Glint"),
-    ("tray.settings", "Settings"),
-    ("tray.dictate", "Dictate"),
-    ("tray.updates", "Check for updates"),
-    ("tray.quit", "Quit"),
+    ("dictate", "Dictate"),
     ("approve.title", "Glint needs your OK"),
     ("approve.allow", "Allow"),
     ("approve.deny", "Do not allow"),
@@ -555,11 +551,7 @@ const KO: Table = &[
     ("dictate.start", "받아쓰기 켜짐"),
     ("dictate.stop", "받아쓰기 꺼짐"),
     ("dictate.hint", "말씀하세요. 열려 있는 입력란에 입력됩니다."),
-    ("tray.show", "Glint 표시"),
-    ("tray.settings", "설정"),
-    ("tray.dictate", "받아쓰기"),
-    ("tray.updates", "업데이트 확인"),
-    ("tray.quit", "종료"),
+    ("dictate", "받아쓰기"),
     ("approve.title", "Glint가 확인을 요청합니다"),
     ("approve.allow", "허용"),
     ("approve.deny", "허용 안 함"),
@@ -1080,11 +1072,7 @@ const ZH_HANS: Table = &[
     ("dictate.start", "听写已开启"),
     ("dictate.stop", "听写已关闭"),
     ("dictate.hint", "请说话。内容会输入到当前文本框。"),
-    ("tray.show", "显示 Glint"),
-    ("tray.settings", "设置"),
-    ("tray.dictate", "听写"),
-    ("tray.updates", "检查更新"),
-    ("tray.quit", "退出"),
+    ("dictate", "听写"),
     ("approve.title", "Glint 需要你的确认"),
     ("approve.allow", "允许"),
     ("approve.deny", "不允许"),
@@ -1470,11 +1458,7 @@ const ZH_HANT: Table = &[
     ("dictate.start", "聽寫已開啟"),
     ("dictate.stop", "聽寫已關閉"),
     ("dictate.hint", "請說話。內容會輸入到目前的文字欄位。"),
-    ("tray.show", "顯示 Glint"),
-    ("tray.settings", "設定"),
-    ("tray.dictate", "聽寫"),
-    ("tray.updates", "檢查更新"),
-    ("tray.quit", "結束"),
+    ("dictate", "聽寫"),
     ("approve.title", "Glint 需要你的確認"),
     ("approve.allow", "允許"),
     ("approve.deny", "不允許"),
@@ -1882,8 +1866,8 @@ mod tests {
 
     #[test]
     fn fallback() {
-        assert_eq!(t("ko", "tray.quit"), "종료");
-        assert_eq!(t("fr", "tray.quit"), "Quit");
+        assert_eq!(t("ko", "dictate"), "받아쓰기");
+        assert_eq!(t("fr", "dictate"), "Dictate");
         assert_eq!(t("en", "no.such.key"), "no.such.key");
         assert_eq!(tf("en", "pill.idle", &[]), "Ask Glint");
     }

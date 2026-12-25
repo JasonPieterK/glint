@@ -156,7 +156,14 @@ pub(super) fn parse_save_draft(text: &str) -> Option<Tool> {
 }
 
 pub(super) fn parse_write(text: &str) -> Option<Tool> {
-    let mut orig: Vec<&str> = text.split_whitespace().collect();
+    // "open note pad , write ..." as speech and quick typing give it
+    let text = text
+        .replace("note pad", "notepad")
+        .replace("Note pad", "Notepad");
+    let mut orig: Vec<&str> = text
+        .split_whitespace()
+        .filter(|w| !bare(w).is_empty())
+        .collect();
     let mut norm: Vec<String> = orig.iter().map(|w| words(bare(w)).join("")).collect();
     let is = |w: &str, list: &[&str]| list.contains(&w);
 

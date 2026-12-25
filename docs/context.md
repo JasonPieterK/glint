@@ -2,7 +2,7 @@
 
 ## Background
 - Glint is a voice and text AI agent that sees the screen, points, clicks, and types.
-- Windows only. Native Rust. NSIS installer, tray, autostart, uninstall.
+- Windows only. Native Rust. NSIS installer, taskbar button, autostart, uninstall.
 - The pill is sized from its content, so its text never clips.
 
 ## Risks

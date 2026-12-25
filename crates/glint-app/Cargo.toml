@@ -13,7 +13,6 @@ glint-win = { path = "../glint-win" }
 glint-vision = { path = "../glint-vision" }
 glint-audio = { path = "../glint-audio" }
 serde_json = "1.0.157"
-tray-icon = "0.28.0"
 cpal = "0.18.2"
 futures-util = "0.3.34"
 glint-ai = { path = "../glint-ai" }

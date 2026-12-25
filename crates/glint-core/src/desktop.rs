@@ -127,6 +127,10 @@ pub trait Desktop: Send + Sync {
     fn focused(&self) -> Option<Found> {
         None
     }
+    /// Text of the field with the keyboard. Used only here to check typing. Never sent to a model.
+    fn focused_value(&self) -> Option<String> {
+        None
+    }
     /// The element under a screen point. None when it cannot be read in a short time.
     fn element_at(&self, _x: i32, _y: i32) -> Option<Found> {
         None

@@ -3,6 +3,7 @@ mod bench;
 mod desktop_win;
 mod doctor;
 mod fresh;
+mod hard;
 mod measure;
 
 use clap::builder::PossibleValuesParser;
@@ -88,8 +89,9 @@ enum Cmd {
     /// Run the benchmark. Never sends input. Writes CSV and a summary.
     Bench {
         /// Use llama-server and the Qwen model instead of the mock. `local` reads the real screen,
-        /// `local-fake` runs the fake desktop.
-        #[arg(long, value_parser = ["local", "local-fake"])]
+        /// `local-fake` runs the fake desktop. `chatgpt` runs the hard set on a fake PC with the
+        /// signed-in ChatGPT account, and uses its quota.
+        #[arg(long, value_parser = ["local", "local-fake", "chatgpt"])]
         provider: Option<String>,
         #[arg(long, default_value = "bench/results")]
         out: PathBuf,
@@ -99,8 +101,12 @@ enum Cmd {
         /// With `local-fake`: use a server already running on this computer, not llama-server.
         #[arg(long, requires = "model")]
         url: Option<String>,
+        /// The model at `--url`, or the ChatGPT model.
         #[arg(long)]
         model: Option<String>,
+        /// How often the hard set runs.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=20))]
+        rounds: u8,
         /// Give the model at `--url` the full agent loop with screenshots.
         #[arg(long, requires = "url")]
         full: bool,
@@ -535,6 +541,26 @@ fn update_cmd(json: bool, install: bool) -> Res {
     Ok(0)
 }
 
+/// Hard tasks that run at once. Each has a Codex process of its own.
+const LANES: usize = 10;
+
+fn hard_cmd(json: bool, model: Option<String>, rounds: usize, out: &std::path::Path) -> Res {
+    let cfg: ProviderConfig = serde_json::from_value(json!({ "id": "chatgpt", "model": model }))
+        .map_err(|e| e.to_string())?;
+    let rows = runtime()?.block_on(async {
+        let start = (0..LANES).map(|_| ProviderRegistry::build(&cfg));
+        let lanes = futures_util::future::try_join_all(start)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(hard::run(&lanes, rounds).await)
+    })?;
+    let text = bench::report("hard-chatgpt", &rows, out)?;
+    let passed = rows.iter().filter(|r| r.pass).count();
+    let value = json!({ "summary": text.trim(), "passed": passed, "tasks": rows.len() });
+    emit(json, value, text);
+    Ok(0)
+}
+
 fn bench_cmd(
     json: bool,
     provider: Option<String>,
@@ -743,8 +769,12 @@ fn main() -> std::process::ExitCode {
             llama_dir,
             url,
             model,
+            rounds,
             full,
-        } => bench_cmd(json, provider, out, llama_dir, url.zip(model), full),
+        } => match provider.as_deref() {
+            Some("chatgpt") => hard_cmd(json, model, rounds.into(), &out),
+            _ => bench_cmd(json, provider, out, llama_dir, url.zip(model), full),
+        },
         Cmd::Measure { runs } => measure::run(runs.into())
             .map(|(text, value)| {
                 emit(json, value, text);

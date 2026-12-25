@@ -42,8 +42,6 @@ use std::time::Instant;
 use strings::{s, sf};
 use theme::{Kind, Palette};
 use tokio::sync::oneshot;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winhost::{SharedConfig, lock};
 
 const SHOW_EVENT: &str = "Local\\GlintShow";
@@ -51,15 +49,15 @@ const SHOW_EVENT: &str = "Local\\GlintShow";
 const SLOW_SECS: u64 = 10;
 const TOP_MARGIN: f32 = 8.0;
 const PAD: f32 = 30.0;
-const MIN_W: f32 = 236.0;
+const MIN_W: f32 = 272.0;
 const BASE_H: f32 = 52.0;
 /// Fixed: the config has no field for it.
 const LIVE_HOTKEY: &str = "ctrl+alt+l";
 /// Utterances that may wait for the running task.
 const QUEUE_MAX: usize = 5;
 const EDGE: f32 = 12.0;
-/// Logo, gaps, mic and close around the header label.
-const CHROME: f32 = EDGE + 24.0 + 10.0 + 12.0 + 3.0 * 32.0 + 2.0 * 4.0 + 10.0;
+/// Logo, gaps and the four icon buttons around the header label.
+const CHROME: f32 = EDGE + 24.0 + 10.0 + 12.0 + 4.0 * 32.0 + 3.0 * 4.0 + 10.0;
 const BODY_MAX_H: f32 = 262.0;
 /// Up to this height the pill is fully round: one or two header lines.
 const ROUND_H: f32 = BASE_H + 16.0;
@@ -99,7 +97,6 @@ fn main() -> eframe::Result {
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
-        .with_taskbar(false)
         .with_resizable(false)
         .with_inner_size(win_size(Vec2::new(MIN_W, BASE_H)))
         .with_position([0.0, -1.0])
@@ -148,16 +145,10 @@ fn closed(view: View) -> View {
 
 enum Cmd {
     ToggleBar,
-    Show,
     /// Glint was started again: show the pill back at its home position.
     Reopen,
     ToggleDictate,
     ToggleLive,
-    Settings,
-    Voice,
-    Autonomous,
-    KeepAutonomous,
-    Quit,
     /// A newer release exists. Glint only says so.
     Update(String),
 }
@@ -185,15 +176,16 @@ fn show_pill(focus: bool) {
         if focus {
             glint_win::shell::activate(h);
         } else {
-            glint_win::shell::show(h, true);
+            glint_win::shell::show(h);
         }
         glint_win::shell::topmost(h);
     }
 }
 
+/// The button in the taskbar stays and shows the pill again.
 fn hide_pill() {
     if let Some(h) = pill_window() {
-        glint_win::shell::show(h, false);
+        glint_win::shell::minimize(h);
     }
 }
 
@@ -217,66 +209,6 @@ fn bind_hotkey(
         }
     });
     Ok(hk)
-}
-
-struct Tray {
-    icon: TrayIcon,
-    auto: CheckMenuItem,
-    keep: CheckMenuItem,
-}
-
-/// Tray icon and menu. The handlers only send a command.
-fn make_tray(ctx: &egui::Context, tx: Sender<Cmd>, lang: &str) -> Option<Tray> {
-    let show = MenuItem::new(s(lang, "tray.show"), true, None);
-    let dictate = MenuItem::new(s(lang, "tray.dictate"), true, None);
-    let voice = MenuItem::new(s(lang, "voice"), true, None);
-    let live = MenuItem::new(s(lang, "live_mode"), true, None);
-    let auto = CheckMenuItem::new(s(lang, "tray_auto"), true, false, None);
-    let keep = CheckMenuItem::new(s(lang, "tray_keep"), true, false, None);
-    let settings = MenuItem::new(s(lang, "open_settings"), true, None);
-    let quit = MenuItem::new(s(lang, "tray.quit"), true, None);
-    let menu = Menu::new();
-    menu.append_items(&[
-        &show, &live, &dictate, &voice, &auto, &keep, &settings, &quit,
-    ])
-    .ok()?;
-    let ids: [(_, fn() -> Cmd); 8] = [
-        (live.id().clone(), || Cmd::ToggleLive),
-        (show.id().clone(), || Cmd::Show),
-        (dictate.id().clone(), || Cmd::ToggleDictate),
-        (voice.id().clone(), || Cmd::Voice),
-        (auto.id().clone(), || Cmd::Autonomous),
-        (keep.id().clone(), || Cmd::KeepAutonomous),
-        (settings.id().clone(), || Cmd::Settings),
-        (quit.id().clone(), || Cmd::Quit),
-    ];
-    let (c, t) = (ctx.clone(), tx.clone());
-    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-        if let Some((_, cmd)) = ids.iter().find(|(id, _)| *id == e.id) {
-            let _ = t.send(cmd());
-            c.request_repaint();
-        }
-    })));
-    let c = ctx.clone();
-    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = e
-        {
-            let _ = tx.send(Cmd::Show);
-            c.request_repaint();
-        }
-    }));
-    let icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_tooltip("Glint")
-        .with_icon(paint::tray_icon_image())
-        .build()
-        .ok()?;
-    Some(Tray { icon, auto, keep })
 }
 
 enum View {
@@ -349,7 +281,6 @@ struct Pill {
     head_fade: morph::Fade,
     body_fade: morph::Fade,
     update: Option<String>,
-    working: bool,
     reduce: bool,
     last_sys: f64,
     anchored: bool,
@@ -401,7 +332,6 @@ struct Pill {
     region: Option<[i32; 4]>,
     frames: u32,
     minimized: bool,
-    tray: Option<Tray>,
 }
 
 impl Pill {
@@ -442,7 +372,6 @@ impl Pill {
             head_fade: Default::default(),
             body_fade: Default::default(),
             update: None,
-            working: false,
             watch: Default::default(),
             reduce: false,
             last_sys: f64::NEG_INFINITY,
@@ -482,7 +411,6 @@ impl Pill {
             region: None,
             frames: 0,
             minimized,
-            tray: make_tray(ctx, tx, &c.language),
             cfg,
         };
         pill.bind_hotkeys(ctx);
@@ -566,7 +494,9 @@ impl Pill {
         // a hidden pill runs no UI pass, and the settings window is made in that pass
         show_pill(false);
         if self.settings.is_some() {
-            ctx.send_viewport_cmd_to(settings::viewport_id(), egui::ViewportCommand::Focus);
+            let id = settings::viewport_id();
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
             return;
         }
         let app = settings::App::new(self.cfg.clone(), setup, ctx.clone());
@@ -964,53 +894,21 @@ impl Pill {
         }
     }
 
-    fn toggle_autonomous(&mut self, ctx: &egui::Context) {
-        let (on, lang) = {
-            let c = lock(&self.cfg);
-            (c.autonomous, c.language.clone())
-        };
-        if on {
-            self.set_autonomous(false);
-        } else if self.job.is_none() {
-            // turning it on needs a yes on the pill
-            let (tx, rx) = oneshot::channel();
-            let (cfg, ctx) = (self.cfg.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                if rx.blocking_recv() == Ok(true) {
-                    let mut c = lock(&cfg);
-                    c.autonomous = true;
-                    config::save(&c);
-                    ctx.request_repaint();
-                }
-            });
-            self.view = View::Approval(s(&lang, "auto_q"), Some(tx), Instant::now());
-            show_pill(false);
-        }
-    }
-
-    fn set_autonomous(&mut self, on: bool) {
-        let mut c = lock(&self.cfg);
-        c.autonomous = on;
-        c.keep_autonomous &= on;
-        config::save(&c);
-    }
-
     fn cleanup(&mut self) {
         self.listen = None;
         self.stop();
         self.view = View::Idle;
         self.runner.quit();
         self.desktop.overlay.stop_recording();
-        self.tray = None;
     }
 
     fn handle(&mut self, ctx: &egui::Context, cmd: Cmd) {
         match cmd {
-            Cmd::Show | Cmd::Reopen => {
+            Cmd::Reopen => {
                 // bring it home: it may sit on a monitor that is gone
                 self.anchored = true;
                 self.minimized = false;
-                show_pill(matches!(cmd, Cmd::Reopen));
+                show_pill(true);
             }
             Cmd::ToggleBar if self.job.is_some() && matches!(self.view, View::Input) => {
                 self.close_box();
@@ -1041,22 +939,7 @@ impl Pill {
                     }
                 };
             }
-            Cmd::Settings => self.open_settings(ctx, false),
-            Cmd::Voice => {
-                self.listen = None;
-                self.start_voice(ctx);
-            }
-            Cmd::Autonomous => self.toggle_autonomous(ctx),
-            Cmd::KeepAutonomous => {
-                let mut c = lock(&self.cfg);
-                c.keep_autonomous = c.autonomous && !c.keep_autonomous;
-                config::save(&c);
-            }
             Cmd::Update(version) => self.update = Some(version),
-            Cmd::Quit => {
-                self.cleanup();
-                std::process::exit(0);
-            }
         }
     }
 
@@ -1647,25 +1530,11 @@ impl eframe::App for Pill {
                 .set_open(typing && glint_win::shell::foreground_is_self());
         }
         self.watch_poll();
-        let working = self.job.is_some() || self.live.is_some() || self.listen.is_some();
-        if working != self.working {
-            self.working = working;
-            if let Some(t) = &self.tray {
-                let tip = if self.listen.is_some() {
-                    s(&self.lang(), "hears")
-                } else if working {
-                    s(&self.lang(), "working")
-                } else {
-                    "Glint".into()
-                };
-                let _ = t.icon.set_tooltip(Some(tip));
-            }
-        }
-        if let Some(t) = &self.tray {
-            let c = lock(&self.cfg);
-            t.auto.set_checked(c.autonomous);
-            t.keep.set_checked(c.keep_autonomous);
-            t.keep.set_enabled(c.autonomous);
+        // the recording indicator cannot be hidden, also not from the taskbar
+        if self.watch.watching().is_some()
+            && pill_window().is_some_and(glint_win::shell::is_minimized)
+        {
+            show_pill(false);
         }
         self.desktop.overlay.frame(ctx);
         // hotkeys and Esc are polled here, also while nothing moves
@@ -1836,12 +1705,13 @@ impl eframe::App for Pill {
 
         let close =
             Rect::from_center_size(o + Vec2::new(size.x - 10.0 - 16.0, cy), Vec2::splat(32.0));
-        let mic = close.translate(Vec2::new(-36.0, 0.0));
+        let gear = close.translate(Vec2::new(-36.0, 0.0));
+        let mic = gear.translate(Vec2::new(-36.0, 0.0));
         let muted = self.listen.as_ref().map(|l| l.ears.muted());
         let (mic_icon, mic_tip, mic_on) = match muted {
             Some(true) => (Icon::MicOff, "unmute", false),
             Some(false) => (Icon::Mic, "mute", true),
-            None => (Icon::Mic, "tray.dictate", dict_on),
+            None => (Icon::Mic, "dictate", dict_on),
         };
         // left to right, so Tab follows the picture
         let live_r = theme::icon_button_at(
@@ -1860,6 +1730,14 @@ impl eframe::App for Pill {
             &s(&lang, mic_tip),
             mic_on,
         );
+        let gear_r = theme::icon_button_at(
+            ui,
+            gear,
+            ui.scope_id().with("settings"),
+            Icon::Settings,
+            &s(&lang, "open_settings"),
+            false,
+        );
         let close_r = theme::icon_button_at(
             ui,
             close,
@@ -1871,7 +1749,7 @@ impl eframe::App for Pill {
 
         // state icon (bars, spinner or warning) then label
         let ix = EDGE + 24.0 + 10.0;
-        let mut painter = painter.with_clip_rect(rect.with_max_x(close.left() - 74.0));
+        let mut painter = painter.with_clip_rect(rect.with_max_x(close.left() - 110.0));
         let (alpha, rise) = self
             .head_fade
             .begin(&painter, rect, head_key, now, self.reduce);
@@ -2070,6 +1948,9 @@ impl eframe::App for Pill {
         }
         if live_r.clicked() {
             self.handle(&ctx, Cmd::ToggleLive);
+        }
+        if gear_r.clicked() {
+            self.open_settings(&ctx, false);
         }
         if close_r.clicked() {
             // a running task goes on; leaving Input makes the next Ctrl+Space open it again

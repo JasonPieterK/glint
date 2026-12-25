@@ -103,7 +103,7 @@ To run without the installer: `cargo run -p glint-app`.
 
 | Crate | Purpose |
 |---|---|
-| `glint-app` | Pill, settings, tray, setup |
+| `glint-app` | Pill, settings, setup |
 | `glint-core` | Agent loop, built-in commands, safety rules |
 | `glint-ai` | Model providers |
 | `glint-win` | Windows input, capture and UI Automation |
@@ -114,7 +114,7 @@ To run without the installer: `cargo run -p glint-app`.
 
 ## Credits and licence
 
-Glint began as a Rust rewrite of Opensky (MIT). Released under the [MIT licence](LICENSE).
+Released under the [MIT licence](LICENSE).
 
 Icons are from [Hugeicons](https://hugeicons.com) and [LobeHub](https://github.com/lobehub/lobe-icons). Bundled third-party software keeps its own licences. See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 

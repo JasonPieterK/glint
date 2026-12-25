@@ -14,11 +14,13 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, broadcast, oneshot};
 use url::Url;
 
-use crate::defaults::MAX_SCREENS;
 use crate::error::{Error, Result};
 use crate::stream::{from_channel, within};
 use crate::types::{ChatEvent, ChatRequest, Message, Provider, ProviderId, Role, ToolCall};
 
+/// Screens in one thread. More than `defaults::MAX_SCREENS`: the thread is in the cache, and a new
+/// one forgets what the model read in the pictures.
+const MAX_SCREENS: usize = 24;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LOGIN_ORIGIN: &str = "https://auth.openai.com";
 
@@ -543,7 +545,7 @@ impl CodexProvider {
             audio: picked.audio,
             speed: None,
             server: Arc::new(server),
-            effort: "low".into(),
+            effort: "medium".into(),
             state: Arc::default(),
         })
     }
@@ -631,10 +633,6 @@ fn text_item(text: &str) -> Value {
     json!({"type": "inputText", "text": text})
 }
 
-fn image_item(jpeg: &[u8]) -> Value {
-    json!({"type": "inputImage", "imageUrl": image_url(jpeg)})
-}
-
 impl CodexProvider {
     /// Answer the open calls of the running turn. None when `req` needs a new thread.
     async fn go_on(
@@ -654,7 +652,7 @@ impl CodexProvider {
             .chain(screen)
             .map(|m| m.images.len())
             .sum::<usize>();
-        let (id, rx, lines) = {
+        let (id, turn, rx, lines) = {
             let mut state = self.state.lock().unwrap();
             let Some(t) = &mut state.thread else {
                 return Ok(None);
@@ -696,18 +694,32 @@ impl CodexProvider {
                     continue;
                 };
                 let mut items = vec![text_item(&m.text)];
-                items.extend(m.images.iter().map(|i| image_item(i)));
-                // The screen goes with the last result.
+                // The controls go with the last result.
                 if let Some(u) = screen.filter(|_| n + 1 == results.len()) {
                     items.push(text_item(&u.text));
-                    items.extend(u.images.iter().map(|i| image_item(i)));
                 }
                 lines.push(answer(&rpc, true, items));
             }
             lines.extend(t.waiting.drain().map(|(_, rpc)| refuse(&rpc)));
             t.screens += new;
-            (t.id.clone(), rx, lines)
+            (t.id.clone(), t.turn.clone(), rx, lines)
         };
+        // Codex passes a picture in a tool result to the model as text: about 27000 tokens, and the
+        // model sees nothing. As user input of the turn it is a picture of about 1100 tokens.
+        let mut input: Vec<Value> = results
+            .iter()
+            .chain(screen)
+            .flat_map(|m| &m.images)
+            .map(|i| json!({"type": "image", "url": image_url(i)}))
+            .collect();
+        if !input.is_empty() {
+            input.push(json!({"type": "text", "text": "The screen now.", "text_elements": []}));
+            let steer = json!({"threadId": id, "expectedTurnId": turn, "input": input});
+            // before the results: they start the next model call
+            if self.server.request("turn/steer", steer).await.is_err() {
+                return Ok(None);
+            }
+        }
         self.server.send_all(&lines).await?;
         Ok(Some((id, rx)))
     }

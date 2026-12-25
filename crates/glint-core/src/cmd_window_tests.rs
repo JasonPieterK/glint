@@ -380,3 +380,56 @@ fn the_close_question_names_program_and_window() {
     );
     assert!(closing("nosuch", &sys, &d).is_err());
 }
+
+#[test]
+fn a_grid_covers_the_screen_once() {
+    for area in [
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        },
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 1920,
+        },
+    ] {
+        for n in 1..=MAX_TILES {
+            let cells = grid(area, n);
+            assert_eq!(cells.len(), n);
+            let sum: i32 = cells.iter().map(|r| r.width() * r.height()).sum();
+            assert_eq!(sum, area.width() * area.height(), "{n}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_all_windows_of_a_monitor() {
+    for (text, mon) in [
+        (
+            "split all my windows on my first monitor",
+            Some(Mon::Index(0)),
+        ),
+        ("split all windows", None),
+        ("bagi semua jendela di layar 2", Some(Mon::Index(1))),
+    ] {
+        assert_eq!(p(text), Some(WinCmd::Tile(mon)), "{text}");
+    }
+    let sys = Fake::new(&["chrome", "word", "excel"]);
+    {
+        let mut w = sys.windows.lock().unwrap();
+        w.iter_mut().for_each(|w| w.monitor = 0);
+        w[1].minimized = true;
+    }
+    let d = MockDesktop::default();
+    run(&WinCmd::Tile(Some(Mon::Index(0))), &sys, &d)
+        .await
+        .unwrap();
+    assert_eq!(
+        sys.take(),
+        ["place 1 0,0,960,1032", "place 3 960,0,1920,1032"]
+    );
+}

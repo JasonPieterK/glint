@@ -231,16 +231,16 @@ async fn a_long_task_keeps_few_screens_and_its_history() {
     let p = provider().await;
     p.warm(goal("")).await;
     let mut req = goal("steps report");
-    for _ in 0..9 {
+    for _ in 0..25 {
         let c = calls(&drain(p.chat(req.clone()).await.unwrap()).await);
         assert_eq!(c.len(), 1);
         next_turn(&mut req, c);
     }
     let r = report(&drain(p.chat(req).await.unwrap()).await);
-    println!("codex, 10 replies: {r}");
-    // One thread for all ten replies reads 55 screens.
-    assert_eq!(r["images_read"], 1 + 2 + 3 + 4 + 1 + 2 + 3 + 4 + 1 + 2);
-    assert_eq!(r["threads"], 3);
+    println!("codex, 26 replies: {r}");
+    // One thread for all 26 replies reads 351 screens.
+    assert_eq!(r["images_read"], (1..=24).sum::<i32>() + 1 + 2);
+    assert_eq!(r["threads"], 2);
     let goal = r["goal"].as_str().unwrap();
     assert!(goal.starts_with("steps report\nYou called desktop"));
     assert!(goal.ends_with("Result: ok\nScreen now."), "{goal}");

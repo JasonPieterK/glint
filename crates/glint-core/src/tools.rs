@@ -1,7 +1,7 @@
 //! Tool schemas the model sees, and the parser from a tool call to a `Command`.
 use crate::commands::{Command, Target};
 use crate::desktop::Dir;
-use glint_ai::Tool;
+use glint_ai::{Message, Tool, ToolCall};
 use serde_json::{Value, json};
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Tool {
@@ -99,6 +99,112 @@ pub fn tool_list() -> Vec<Tool> {
     ]
 }
 
+/// The tool that carries many steps in one call.
+pub const STEPS: &str = "steps";
+/// A fact the model writes down. It stays in the history when the pictures are gone.
+pub const NOTE: &str = "note";
+
+/// `tool_list` as one tool with a list of steps. Some models send one call per reply, whatever the
+/// prompt says, and then every click costs a round trip.
+pub fn packed(pixels: bool) -> Tool {
+    let mut names: Vec<String> = tool_list().into_iter().map(|t| t.name).collect();
+    names.push(NOTE.into());
+    let mut props = json!({ "do": { "type": "string", "enum": names } });
+    for t in tool_list() {
+        for (k, v) in t.parameters["properties"].as_object().into_iter().flatten() {
+            props[k] = v.clone();
+        }
+    }
+    let unit = match pixels {
+        true => "in pixels of the screenshot",
+        false => "0 to 1000 across the screenshot, not pixels",
+    };
+    for k in ["x", "y", "w", "h"] {
+        props[k] = json!({ "type": "integer", "description": unit });
+    }
+    let what = "Run steps in order. Each step has do and the fields it needs. \
+        click, double_click, right_click, point: target, the name from the list. If the list has that name more than once: number, \
+        from the list that you saw last, not the row in the picture. Only for something that is not in the list: x and y. \
+        type_text: text, into the focused field. press_key: keys, for example enter, ctrl+l. \
+        scroll: direction, amount. open_app: name. open_url: url. wait: ms, until the screen changes. \
+        zoom: x, y, w, h, a closer picture. screenshot: a new picture. \
+        note: text, a fact from the screen that you need later. \
+        ask_user: question. done: summary, the result in one or two sentences.";
+    let item = json!({ "type": "object", "properties": props, "required": ["do"] });
+    let list = json!({ "steps": { "type": "array", "items": item } });
+    tool(STEPS, what, list, &["steps"])
+}
+
+/// Positions in pixels of a screenshot of this size, turned into the 0 to 1000 grid.
+pub fn to_grid(args: &Value, (width, height): (i32, i32)) -> Value {
+    let mut args = args.clone();
+    for (k, size) in [("x", width), ("w", width), ("y", height), ("h", height)] {
+        if let Some(n) = args.get(k).and_then(Value::as_f64) {
+            args[k] = json!((n * 1000.0 / f64::from(size.max(1))).round());
+        }
+    }
+    args
+}
+
+/// The single calls in a `steps` call. Any other call stays as it is.
+pub fn unpack(call: ToolCall) -> Vec<ToolCall> {
+    let steps = match (call.name.as_str(), call.arguments["steps"].as_array()) {
+        (STEPS, Some(steps)) if !steps.is_empty() => steps,
+        _ => return vec![call],
+    };
+    let one = |(n, step): (usize, &Value)| {
+        let mut arguments = step.clone();
+        let name = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove("do"))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
+        ToolCall {
+            id: format!("{}{MARK}{n}", call.id),
+            name,
+            arguments,
+            extra: call.extra.clone(),
+        }
+    };
+    steps.iter().enumerate().map(one).collect()
+}
+
+/// Between the id of a `steps` call and the number of the step.
+const MARK: &str = "#step";
+
+/// Undo `unpack` for the history: one call and one result for the steps that ran.
+pub fn pack(calls: Vec<ToolCall>, results: Vec<Message>) -> (Vec<ToolCall>, Vec<Message>) {
+    let (mut out, mut said): (Vec<ToolCall>, Vec<Message>) = (vec![], vec![]);
+    for (call, result) in calls.into_iter().zip(results) {
+        let Some((id, n)) = call.id.split_once(MARK) else {
+            out.push(call);
+            said.push(result);
+            continue;
+        };
+        let mut step = call.arguments.clone();
+        step["do"] = json!(call.name);
+        let line = format!("{}. {}", n.parse::<usize>().unwrap_or(0) + 1, result.text);
+        match (out.last_mut(), said.last_mut()) {
+            (Some(c), Some(m)) if c.id == id => {
+                if let Some(steps) = c.arguments["steps"].as_array_mut() {
+                    steps.push(step);
+                }
+                m.text.push_str(&format!("\n{line}"));
+            }
+            _ => {
+                said.push(Message::tool(id, line));
+                out.push(ToolCall {
+                    id: id.into(),
+                    name: STEPS.into(),
+                    arguments: json!({ "steps": [step] }),
+                    extra: call.extra.clone(),
+                });
+            }
+        }
+    }
+    (out, said)
+}
+
 fn int(a: &Value, k: &str) -> Option<i32> {
     a.get(k).and_then(Value::as_f64).map(|n| n.round() as i32)
 }
@@ -123,7 +229,18 @@ fn target(a: &Value) -> Result<Target, String> {
         return Ok(Target::Number(n as u32));
     }
     if let Ok(t) = text(a, "target") {
-        return Ok(Target::Name(t.to_string()));
+        // a model can copy the role from the list: "Title [Edit]", "Sound [CheckBox, on]"
+        let name = match t.strip_suffix(']').and_then(|t| t.rsplit_once(" [")) {
+            Some((name, role))
+                if role
+                    .split(", ")
+                    .all(|w| !w.is_empty() && w.chars().all(char::is_alphabetic)) =>
+            {
+                name
+            }
+            _ => t,
+        };
+        return Ok(Target::Name(name.to_string()));
     }
     match (int(a, "x"), int(a, "y")) {
         (Some(x), Some(y)) => Ok(Target::Pos(grid(x)?, grid(y)?)),
@@ -233,6 +350,59 @@ mod tests {
     }
 
     #[test]
+    fn pixels_become_grid_positions() {
+        let args = to_grid(&json!({ "x": 640, "y": 180, "number": 3 }), (1280, 720));
+        assert_eq!(args, json!({ "x": 500.0, "y": 250.0, "number": 3 }));
+        assert_eq!(
+            parse_call(
+                "click",
+                &to_grid(&json!({ "x": 640, "y": 180 }), (1280, 720))
+            ),
+            Ok(Command::Click(Target::Pos(500, 250)))
+        );
+    }
+
+    #[test]
+    fn steps_unpack_and_pack() {
+        let call = ToolCall {
+            id: "a".into(),
+            name: STEPS.into(),
+            arguments: json!({ "steps": [
+                { "do": "click", "number": 4 },
+                { "do": "type_text", "text": "x" },
+            ] }),
+            extra: None,
+        };
+        let one = unpack(call.clone());
+        assert_eq!(one.len(), 2);
+        assert_eq!(
+            parse_call(&one[0].name, &one[0].arguments),
+            Ok(Command::Click(Target::Number(4)))
+        );
+        let said = one
+            .iter()
+            .map(|c| Message::tool(c.id.clone(), "ok"))
+            .collect();
+        let (calls, results) = pack(one, said);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (&calls[0].id, &calls[0].arguments),
+            (&call.id, &call.arguments)
+        );
+        assert_eq!(results[0].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(results[0].text, "1. ok\n2. ok");
+        // the model sees every tool and every field in the one schema
+        let schema = packed(true).parameters["properties"]["steps"]["items"].clone();
+        for t in tool_list() {
+            let all = schema["properties"]["do"]["enum"].as_array().unwrap();
+            assert!(all.contains(&json!(t.name)));
+            for k in t.parameters["properties"].as_object().unwrap().keys() {
+                assert!(schema["properties"][k].is_object(), "{k}");
+            }
+        }
+    }
+
+    #[test]
     fn parse_calls() {
         assert_eq!(
             parse_call("click", &json!({ "target": "Save" })),
@@ -241,6 +411,14 @@ mod tests {
         assert_eq!(
             parse_call("click", &json!({ "number": 4 })),
             Ok(Command::Click(Target::Number(4)))
+        );
+        assert_eq!(
+            parse_call("click", &json!({ "target": "Start time [Edit]" })),
+            Ok(Command::Click(Target::Name("Start time".into())))
+        );
+        assert_eq!(
+            parse_call("click", &json!({ "target": "Sound [CheckBox, on]" })),
+            Ok(Command::Click(Target::Name("Sound".into())))
         );
         assert!(parse_call("click", &json!({})).is_err());
         assert!(parse_call("click", &json!({ "x": 2000, "y": 1 })).is_err());

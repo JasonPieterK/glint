@@ -6,6 +6,7 @@ Commands:
 glint-cli bench                    # mock suite, no model, no real input
 glint-cli measure --runs 20        # p50 and p95 of controls and capture; sends no input, saves no picture
 glint-cli bench --provider local-fake # llama-server on the fake desktop, or --url and --model
+glint-cli bench --provider chatgpt # the hard set with the signed-in ChatGPT account, no real input
 glint-cli bench --provider local   # llama-server + Qwen3VL-2B, reads the screen, sends no input
 ```
 
@@ -128,6 +129,40 @@ run and changed this to 26 and 31 with 9 and 3. Thus the first run is the clean 
 - "Log out of all other sessions" is refused. A small model may not click a control with that risk.
 - The 8B model passes 32 of 40 fresh tasks and 48 of 52 others, and it is slower. The 4B model is the better choice.
 - One run for each round. Two runs can differ by one task.
+
+## Hard set (ChatGPT, gpt-5.6-luna)
+
+Ten long tasks over five programs of a PC that exists only in memory: mail, a budget sheet, a calendar, a shop and
+settings. Prices, stars and mail texts are only in the picture. An update dialog comes up in the middle of some tasks,
+and one mail holds a false instruction. A task passes on the state that it leaves. `everything` has seven parts in one goal.
+
+```
+glint-cli bench --provider chatgpt --model gpt-5.6-luna --rounds 5   # uses your ChatGPT plan
+```
+
+Measured 2026-12-25. "One round" is ten tasks.
+
+| Version | Passed | Model calls | Input tokens, estimate (cached) |
+|---|---|---|---|
+| First run, one round | 7/10 | | |
+| Pixels turned into grid positions, dialogs named | 9/10 | | |
+| A repeated click gets a warning, three rounds | 27/30 | 299 | 1782791 (1468525) |
+| Names first, 24 pictures in one thread, three rounds | 25/30 | 252 | 2609884 (2452262) |
+| Switch states in the list, three rounds | 27/30 | 240 | 2331994 (2106154) |
+| Notes on lists with pages, proof before the end, five rounds | 48/50 | 438 | 4535621 (4155458) |
+| Hint for text typed behind old text, second look back, three rounds | 29/30 | 252 | 2592862 (2390944) |
+| Proof counts only after a new look at the screen, three rounds | 27/30 | 268 | 2762285 (2500674) |
+| Effort medium in place of low, three rounds | 29/30 | 295 | 3127049 (2718585) |
+| No second mail or payment in the look back, three rounds | 29/30 | 322 | 3491316 (3174650) |
+| **No second event or note in the look back, three rounds** | **30/30** | 314 | 3368622 (2948325) |
+
+Two runs of the same version can differ by a few tasks, so 30/30 is not a promise for each run. No run of three or more
+rounds had a wrong action. Almost all late failures were in `everything`, the task with seven parts:
+
+- The model wrote its proof from memory. Glint now accepts proof only after a new step.
+- In the look back, the model made an item a second time: a mail in one run, an event in one run. Glint now gives one
+  warning before it sends, pays or types the same text again. The log does not show if a warning came up in the last run.
+- With effort low the model forgot a price or a page more often. Medium needs about 10 to 25% more time for most tasks.
 
 ## Local model (Qwen3VL-2B, Q4)
 

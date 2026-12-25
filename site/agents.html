@@ -164,7 +164,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1</code></pre
 <tr><td><code>--provider</code></td><td><code>chatgpt</code>, <code>openai</code>, <code>gemini</code>, <code>openrouter</code>, <code>vercel</code>, <code>deepseek</code>, <code>trustedrouter</code>, <code>custom</code>, <code>local</code></td></tr>
 <tr><td><code>--model</code></td><td>A model id from <code>models</code></td></tr>
 <tr><td><code>--ask-before</code></td><td><code>nothing</code>, <code>costly</code>, <code>sensitive</code>, <code>everything</code>. The default is the setting of the user, usually <code>sensitive</code>.</td></tr>
-<tr><td><code>--max-steps</code></td><td>The default is 25</td></tr>
+<tr><td><code>--max-steps</code></td><td>The default is 60</td></tr>
 <tr><td><code>--dry-run</code></td><td>Looks at the screen and writes the clicks and keys, but does not send them. Window commands give an error. With a cloud provider, the task and the screen still go to that provider.</td></tr>
 <tr><td><code>--json</code></td><td>One JSON value on standard output. Progress and questions go to standard error.</td></tr>
 </table></div>
@@ -228,7 +228,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1</code></pre
 <li>If none fits, Glint reads the names and types of the controls in the active window through Windows UI Automation.</li>
 <li>It sends the task and that list to the model. It adds a screenshot when the model needs to see the screen.</li>
 <li>The model selects a tool. Glint checks the risk of the action and asks for approval if the rules say so.</li>
-<li>Glint does the action, looks at the result and goes to the next step. The limit is 25 steps.</li>
+<li>Glint does the action, looks at the result and goes to the next step. The limit is 60 steps.</li>
 </ol>
 <p>The model has these tools: <code>screenshot</code>, <code>zoom</code>, <code>click</code>, <code>point</code>, <code>double_click</code>, <code>right_click</code>, <code>type_text</code>, <code>press_key</code>, <code>scroll</code>, <code>open_app</code>, <code>open_url</code>, <code>wait</code>, <code>ask_user</code> and <code>done</code>. A cloud model can also propose one PowerShell line. Glint shows the line, and it runs only after the user approves it.</p>
 <h2 id="approvals-and-stop">Approvals and stop</h2>
@@ -299,7 +299,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1</code></pre
 <h2 id="work-on-the-code">Work on the code</h2>
 <div class="t" tabindex="0"><table>
 <tr><th scope="col">Folder</th><th scope="col">Purpose</th></tr>
-<tr><td><code>crates/glint-app</code></td><td>Pill, settings, tray, setup</td></tr>
+<tr><td><code>crates/glint-app</code></td><td>Pill, settings, setup</td></tr>
 <tr><td><code>crates/glint-core</code></td><td>Agent loop, built-in commands, safety rules</td></tr>
 <tr><td><code>crates/glint-ai</code></td><td>Model providers</td></tr>
 <tr><td><code>crates/glint-win</code></td><td>Windows input, capture and UI Automation</td></tr>
@@ -410,7 +410,7 @@ cargo test --workspace</code></pre>
 <h3 id="dictation-hotkey">Dictation hotkey</h3>
 <p>If another program uses the dictation hotkey, Glint tries <code>ctrl+alt+d</code>, <code>ctrl+alt+m</code>, then <code>ctrl+alt+shift+space</code>. The pill shows the key in use.</p>
 <h3 id="live-mode">Live mode</h3>
-<p>Press <code>ctrl+alt+l</code>, use the voice button on the pill, or use the tray menu. The microphone stays open. A pause of 0.6 s ends an utterance, and Glint runs it as a command. A new utterance waits for the running task. Say "stop", "berhenti" or "cancel" to stop the task. Mute stops listening only. Press Esc twice to stop all. Live mode asks for approval like typed commands do. With Autonomous mode on, it still asks before a payment, a saved secret, a PowerShell line, and a delete or close unless you turned that off. A spoken "yes" does not approve.</p>
+<p>Press <code>ctrl+alt+l</code>, or use the voice button on the pill. The microphone stays open. A pause of 0.6 s ends an utterance, and Glint runs it as a command. A new utterance waits for the running task. Say "stop", "berhenti" or "cancel" to stop the task. Mute stops listening only. Press Esc twice to stop all. Live mode asks for approval like typed commands do. With Autonomous mode on, it still asks before a payment, a saved secret, a PowerShell line, and a delete or close unless you turned that off. A spoken "yes" does not approve.</p>
 <h3 id="sums-browsers-and-free-commands">Sums, browsers and free commands</h3>
 <ul>
 <li>"cube root of 765", "akar pangkat tiga dari 27", "10 persen dari 50", "2 plus 3 times 4": answered without a model. After "open calculator and", the sum or result is typed there.</li>
@@ -423,6 +423,7 @@ cargo test --workspace</code></pre>
 <h3 id="windows">Windows</h3>
 <p>These commands move and close app windows. English and Indonesian.</p>
 <ul>
+<li><code>split all my windows on my first monitor</code>, <code>split all windows</code>, <code>bagi semua jendela di layar 2</code>. Each open window of that monitor gets a part of the screen, up to 12. Minimized windows stay minimized.</li>
 <li><code>split chrome and claude</code>, <code>bagi chrome dan claude</code>. Add <code>on my first monitor</code>, <code>on monitor 2</code>, <code>di layar 2</code>. <code>horizontally</code> or <code>side by side</code> puts them left and right. <code>vertically</code> or <code>atas bawah</code> puts them top and bottom. With neither, a portrait monitor uses top and bottom. You can name 2 to 4 apps.</li>
 <li><code>move chrome to monitor 2</code>, <code>move chrome to the other monitor</code>, <code>pindahkan chrome ke monitor 2</code>.</li>
 <li><code>move chrome to the left half</code> (also <code>right half</code>, <code>top half</code>, <code>bottom half</code>, <code>left third</code>, <code>middle third</code>, <code>right third</code>, <code>center</code>, <code>full screen</code>). <code>geser chrome ke kiri</code>. <code>center chrome</code>.</li>
@@ -438,7 +439,7 @@ cargo test --workspace</code></pre>
 <h3 id="system-and-settings">System and settings</h3>
 <p>These commands use no AI model. English and Indonesian.</p>
 <ul>
-<li>Theme and look: <code>dark mode</code>, <code>light mode</code> (<code>mode gelap</code>, <code>mode terang</code>). <code>turn on|off</code> <code>transparency</code>, <code>animations</code>, <code>night light</code>.</li>
+<li>Theme and look: <code>dark mode</code>, <code>light mode</code> (<code>mode gelap</code>, <code>mode terang</code>), also with <code>turn on|off</code>. <code>turn on|off</code> <code>transparency</code>, <code>animations</code>, <code>night light</code>.</li>
 <li>Brightness: <code>brightness 50</code>, <code>brightness up|down</code>. Only a built-in screen supports it.</li>
 <li>Switches: <code>turn on|off</code> <code>wifi</code>, <code>bluetooth</code>, <code>do not disturb</code>, <code>airplane mode</code>, <code>hotspot</code>, <code>taskbar auto hide</code>.</li>
 <li>Taskbar and Explorer: <code>center the taskbar</code>, <code>taskbar left</code>, <code>show|hide file extensions</code>, <code>show|hide hidden files</code>, <code>show|hide desktop icons</code>.</li>
@@ -456,6 +457,8 @@ cargo test --workspace</code></pre>
 <li><code>pause music</code>, <code>resume</code>, <code>next song</code>, <code>previous song</code>, <code>stop all media</code>, <code>what is playing</code>, <code>skip forward 30 seconds</code>, <code>rewind 10 seconds</code>.</li>
 <li><code>volume 40</code>, <code>max volume</code>, <code>spotify volume 30</code>, <code>mute chrome</code>, <code>unmute chrome</code>. <code>volume up|down</code> and <code>mute</code> work as before.</li>
 <li><code>switch output to &lt;device name&gt;</code>, <code>switch mic to &lt;device name&gt;</code>, <code>mute mic</code>, <code>unmute mic</code>, <code>mic status</code>.</li>
+<li><code>go to youtube and search for jazz</code> searches on YouTube. <code>open chrome, go to youtube, then search for jazz</code> does it in Chrome.</li>
+<li><code>open the website agoda</code> searches the web for the name. With an address (<code>agoda.com</code>) it opens the address.</li>
 <li><code>play &lt;song&gt; on spotify</code> opens the search in Spotify. Glint does not press play. <code>play &lt;song&gt; on youtube</code> opens the results page.</li>
 </ul>
 <h3 id="status">Status</h3>
