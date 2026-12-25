@@ -527,9 +527,17 @@ fn search_url(base: &str, query: &str) -> Option<Command> {
         " lalu ",
         " terus ",
         " kemudian ",
+        // the program in front has it, not the web
+        " on this ",
+        " in this ",
+        " on the page ",
+        " halaman ini ",
+        " di sini ",
     ]
     .iter()
-    .any(|w| lower.contains(w));
+    .any(|w| lower.contains(w))
+        // "di toko ini", "di daftar ini"
+        || lower.contains(" di ") && lower.ends_with(" ini ");
     let q = query.trim_end_matches(['.', '!', '?', ' ']);
     let q = strip_tails(q, &[" please", " pls", " plz", " dong"]);
     (!task && !q.is_empty()).then(|| url_with(base, q))
@@ -677,6 +685,17 @@ fn typed(input: &str) -> Option<(&str, &str)> {
     Some((body, ""))
 }
 
+/// The text ends with the place that it goes to.
+fn names_field(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let last = [" field", " box", " textbox"];
+    let place = [" in the ", " into the ", " in ", " into "];
+    last.iter().any(|w| low.ends_with(w)) && place.iter().any(|w| low.contains(w))
+        || low
+            .rsplit_once(" di ")
+            .is_some_and(|(_, p)| p.starts_with("kolom ") || p.starts_with("kotak "))
+}
+
 /// Local commands the bar accepts.
 pub fn parse(input: &str) -> Option<Command> {
     let input = clean(input);
@@ -689,6 +708,8 @@ pub fn parse(input: &str) -> Option<Command> {
     if type_body(input).is_some() {
         return typed(input)
             .filter(|(text, after)| !text.is_empty() && after.is_empty())
+            // "type X in the Y field" names the field, so X alone is the text
+            .filter(|(text, _)| input.ends_with(['"', '\'', '”', '’']) || !names_field(text))
             .map(|(text, _)| Command::Type(text.to_string()));
     }
     let mut text = spoken(input);
@@ -1233,6 +1254,14 @@ mod tests {
         assert_eq!(parse("search for cats"), parse("cari cats"));
         assert!(parse("search for cats").is_some());
         assert_eq!(parse("cari email lalu hapus"), None);
+        assert_eq!(parse("cari resep nasi di halaman ini"), None);
+        assert_eq!(parse("search for cats on this page"), None);
+        assert_eq!(parse("cari sepatu merah di toko ini"), None);
+        assert_eq!(parse("type a@b.com in the to field"), None);
+        assert_eq!(
+            parse("type hello in there"),
+            Some(Command::Type("hello in there".into()))
+        );
         assert_eq!(parse("go to Example.com/A"), url("https://Example.com/A"));
         assert_eq!(parse("buka google.com"), url("https://google.com"));
         assert_eq!(parse("buka google.com dong"), url("https://google.com"));

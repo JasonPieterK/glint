@@ -148,6 +148,8 @@ pub(crate) fn build_body(model: &str, req: &ChatRequest, extra: &Value) -> Value
         body["response_format"] =
             json!({"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}});
         body["max_tokens"] = json!(512);
+        // a pick from a list, so the most likely answer: the default of Ollama adds chance
+        body["temperature"] = json!(0);
         // A thinking model would spend the reply before the JSON starts.
         if model.to_lowercase().contains("qwen3") {
             body["chat_template_kwargs"] = json!({"enable_thinking": false});

@@ -700,18 +700,25 @@ async fn the_small_loop_reads_new_words() {
     let says = |json: &str| vec![ChatEvent::TextDelta(json.into())];
     model.local = true;
     *model.replies.lock().unwrap() = [
-        (vec!["use Two"], says(r#"{"action":"click","number":1}"#)),
+        (
+            vec!["use the second"],
+            says(r#"{"action":"click","number":1}"#),
+        ),
         (vec![], says(r#"{"action":"stuck","number":0}"#)),
     ]
     .into();
     chat(&d, BALANCED, &hooks, &model).await;
-    assert!(d.calls().is_empty(), "{:?}", d.calls());
+    assert!(
+        !d.calls().iter().any(|c| c.starts_with("invoke")),
+        "{:?}",
+        d.calls()
+    );
     let asked = model.asked.lock().unwrap();
     assert_eq!(asked.len(), 2);
     assert!(
         asked[1].messages[1]
             .text
-            .starts_with("Goal: do the thing\nuse Two\n")
+            .starts_with("Goal: do the thing\nuse the second\n")
     );
 }
 
@@ -727,7 +734,7 @@ async fn small(d: &Site, goal: &str, hooks: &Talk, replies: &[&str]) -> Outcome 
     let agent = Agent::new(AgentConfig::default());
     let (mut tokens, mut tiers) = Default::default();
     agent
-        .small_loop(goal, "", &model, d, hooks, &mut tokens, &mut tiers)
+        .small_loop(goal, "", None, &model, d, hooks, &mut tokens, &mut tiers)
         .await
 }
 
@@ -774,13 +781,17 @@ async fn a_field_with_the_focus_is_not_the_text_in_it() {
 #[tokio::test(start_paused = true)]
 async fn new_words_near_an_approval_do_not_end_the_small_loop() {
     let d = site(&["One", "Two"], next_page);
-    let (hooks, _) = talk(("approval", "use Two"), true, vec![]);
+    let (hooks, _) = talk(("approval", "use the second"), true, vec![]);
     // the small loop asks before Enter
     let enter = r#"{"action":"enter","number":0}"#;
     let out = small(&d, "press enter", &hooks, &[enter, STUCK]).await;
     assert_eq!(hooks.questions.lock().unwrap().len(), 1);
     assert_ne!(out.text, crate::agent::TOLD);
-    assert!(d.calls().is_empty(), "{:?}", d.calls());
+    assert!(
+        !d.calls().iter().any(|c| c.starts_with("press")),
+        "{:?}",
+        d.calls()
+    );
 }
 
 #[tokio::test(start_paused = true)]

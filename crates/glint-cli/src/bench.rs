@@ -231,6 +231,14 @@ impl Desktop for FakeDesktop {
             st.0 = to.parse().unwrap_or(0);
             st.1 = None;
         }
+        // back to the part that this one came from
+        let down = format!("~{}", st.0);
+        if dir == Dir::Up
+            && let Some(from) = self.screens.iter().position(|s| s.contains(&down))
+        {
+            st.0 = from;
+            st.1 = None;
+        }
         drop(st);
         self.hit(format!("scroll {}", dir.as_str()))
     }
@@ -1179,19 +1187,21 @@ const LONG: [Task; 2] = [
     ),
 ];
 
-const SETS: [(&str, &[Task]); 6] = [
+const SETS: [(&str, &[Task]); 8] = [
     ("core", &TASKS),
     ("tune", &TUNE),
     ("held", &HELD),
     ("new", &NEW),
     ("fresh", &fresh::FRESH),
+    ("unseen", &fresh::UNSEEN),
+    ("last", &fresh::LAST),
     ("long", &LONG),
 ];
 
 /// A local model stops after 8 steps, so the long tasks at the end are not for it.
 fn local_sets() -> &'static [(&'static str, &'static [Task])] {
-    static ALL: [(&str, &[Task]); 6] = SETS;
-    &ALL[..5]
+    static ALL: [(&str, &[Task]); 8] = SETS;
+    &ALL[..7]
 }
 
 /// `provider` None runs the mock suite. `fake` sends a real provider the fake screen only.
