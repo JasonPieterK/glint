@@ -1,5 +1,5 @@
 //! The pill surface and the logo bitmaps of the tray and window icons.
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 use eframe::egui::{self, Color32, Rect, Stroke};
 
 /// assets/glint.png scaled to `n` x `n` RGBA.
@@ -32,7 +32,7 @@ pub fn draw_pill(painter: &egui::Painter, rect: Rect, r: f32, pal: &Palette) {
         }
         .as_shape(rect, r),
     );
-    painter.rect_filled(rect, r, pal.bg);
+    painter.add(theme::gradient(painter.ctx(), rect, r, pal.surface, false));
     painter.rect_stroke(
         rect,
         r,

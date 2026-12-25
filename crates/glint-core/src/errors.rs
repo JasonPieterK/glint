@@ -104,10 +104,7 @@ pub static CODES: &[Code] = &[
         "err.cfg.hotkey_taken",
         "next.hotkey",
         false,
-        &[
-            "Another app uses this hotkey. Pick another one.",
-            "hotkey thread died",
-        ],
+        &["hotkey thread died"],
     ),
     code(
         "GL-CFG-008",
@@ -1137,6 +1134,13 @@ pub static CODES: &[Code] = &[
         &["Stopped."],
     ),
     code(
+        "GL-SAF-006",
+        "err.saf.consent",
+        "next.consent",
+        false,
+        &["Glint needs your agreement before it sends data to {name}."],
+    ),
+    code(
         "GL-WFL-001",
         "err.wfl.none",
         "next.wf_list",
@@ -1333,7 +1337,7 @@ impl GlintError {
 
     /// The solution is in Settings.
     pub fn in_settings(&self) -> bool {
-        ["GL-CFG", "GL-KEY", "GL-LOC", "GL-MIC"]
+        ["GL-CFG", "GL-KEY", "GL-LOC", "GL-MIC", "GL-SAF-006"]
             .iter()
             .any(|g| self.id().starts_with(g))
     }
@@ -1541,6 +1545,7 @@ mod tests {
                 } else if p.extension().is_some_and(|x| x == "rs")
                     && !p.ends_with("errors.rs")
                     && !p.ends_with("i18n.rs")
+                    && !p.ends_with("strings.rs")
                 {
                     out.push_str(&std::fs::read_to_string(p).unwrap());
                 }

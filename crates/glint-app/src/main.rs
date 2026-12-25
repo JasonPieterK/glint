@@ -163,14 +163,15 @@ enum Cmd {
 }
 
 /// The question before a routine changes. None for every other tool.
-fn routine_question(tool: &glint_core::cmd_tools::Tool) -> Option<String> {
+fn routine_question(lang: &str, tool: &glint_core::cmd_tools::Tool) -> Option<String> {
     use glint_core::cmd_tools::Tool;
     match tool {
-        Tool::SaveRoutine(name, steps) => Some(format!(
-            "Save the routine \"{name}\"? Steps: {}.",
-            steps.join(", ")
+        Tool::SaveRoutine(name, steps) => Some(sf(
+            lang,
+            "routine_save",
+            &[("name", name), ("steps", &steps.join(", "))],
         )),
-        Tool::DeleteRoutine(name) => Some(format!("Delete the routine \"{name}\"?")),
+        Tool::DeleteRoutine(name) => Some(sf(lang, "routine_delete", &[("name", name)])),
         _ => None,
     }
 }
@@ -226,14 +227,14 @@ struct Tray {
 
 /// Tray icon and menu. The handlers only send a command.
 fn make_tray(ctx: &egui::Context, tx: Sender<Cmd>, lang: &str) -> Option<Tray> {
-    let show = MenuItem::new("Show Glint", true, None);
-    let dictate = MenuItem::new("Dictate", true, None);
+    let show = MenuItem::new(s(lang, "tray.show"), true, None);
+    let dictate = MenuItem::new(s(lang, "tray.dictate"), true, None);
     let voice = MenuItem::new(s(lang, "voice"), true, None);
-    let live = MenuItem::new("Live mode", true, None);
+    let live = MenuItem::new(s(lang, "live_mode"), true, None);
     let auto = CheckMenuItem::new(s(lang, "tray_auto"), true, false, None);
     let keep = CheckMenuItem::new(s(lang, "tray_keep"), true, false, None);
     let settings = MenuItem::new(s(lang, "open_settings"), true, None);
-    let quit = MenuItem::new("Quit", true, None);
+    let quit = MenuItem::new(s(lang, "tray.quit"), true, None);
     let menu = Menu::new();
     menu.append_items(&[
         &show, &live, &dictate, &voice, &auto, &keep, &settings, &quit,
@@ -575,6 +576,25 @@ impl Pill {
         });
     }
 
+    /// True when the provider needs a consent first. The page for it opens, and nothing is sent.
+    fn needs_consent(&mut self, ctx: &egui::Context) -> bool {
+        let cfg = lock(&self.cfg).clone();
+        if config::may_send(&cfg) {
+            return false;
+        }
+        let name = config::service_name(&cfg);
+        self.show_error(format!(
+            "Glint needs your agreement before it sends data to {name}."
+        ));
+        let opened = self.settings.is_none();
+        self.open_settings(ctx, false);
+        if let Some(v) = &self.settings {
+            let mut app = v.app.lock().unwrap_or_else(|e| e.into_inner());
+            app.ask_consent(opened);
+        }
+        true
+    }
+
     fn show_settings(&mut self, ctx: &egui::Context) {
         if self
             .settings
@@ -594,8 +614,8 @@ impl Pill {
             .with_min_inner_size([640.0, 460.0])
             .with_icon(paint::window_icon());
         ctx.show_viewport_deferred(settings::viewport_id(), viewport, move |ui, _| {
-            app.lock().unwrap_or_else(|e| e.into_inner()).draw(ui);
-            if ui.ctx().input(|i| i.viewport().close_requested()) {
+            // the window stays while it asks about unsaved edits
+            if app.lock().unwrap_or_else(|e| e.into_inner()).draw(ui) {
                 closed.store(true, Ordering::SeqCst);
                 ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
             }
@@ -637,7 +657,7 @@ impl Pill {
         }
         let tool = glint_core::cmd_tools::parse(&line, &lock(&self.cfg).extra);
         if let Some(tool) = &tool
-            && let Some(question) = routine_question(tool)
+            && let Some(question) = routine_question(&self.lang(), tool)
         {
             self.ask_routine(ctx, tool.clone(), question);
             return;
@@ -678,6 +698,11 @@ impl Pill {
         } else if let Some(cmds) = parse_chain(&line, &glint_win::apps::is_app) {
             Job::Local(cmds)
         } else {
+            if self.needs_consent(ctx) {
+                // the task waits in the text box
+                self.text = line;
+                return;
+            }
             Job::Agent(line)
         };
         let chosen = match &job {
@@ -909,6 +934,9 @@ impl Pill {
             self.stop();
             return;
         }
+        if self.needs_consent(ctx) {
+            return;
+        }
         let hooks = Hooks::new(self.events_tx.clone(), ctx.clone());
         let flag = hooks.stop().clone();
         let voice = live::LiveVoice::new(
@@ -1046,18 +1074,14 @@ impl Pill {
     fn event(&mut self, ev: UiEv) {
         match ev {
             UiEv::Status(text) => {
-                let action = strings::step_words(&text);
+                let action = strings::step_words(&self.lang(), &text);
                 self.acting = action.is_some();
                 self.status_at = Instant::now();
                 let text = match action {
                     Some(words) => {
                         self.steps += 1;
                         self.history.push(words.clone());
-                        if self.lang().starts_with("en") {
-                            words
-                        } else {
-                            text
-                        }
+                        words
                     }
                     None => text,
                 };
@@ -1109,7 +1133,10 @@ impl Pill {
                 };
                 let text = if self.job.is_some() && self.steps > 0 {
                     let secs = self.started.elapsed().as_secs();
-                    format!("{text}\n\n{}", after_summary(&self.history, secs, failed))
+                    format!(
+                        "{text}\n\n{}",
+                        after_summary(&self.lang(), &self.history, secs, failed)
+                    )
                 } else {
                     text
                 };
@@ -1238,24 +1265,25 @@ impl Pill {
         let waiting = matches!(self.view, View::Approval(..) | View::Ask(..));
         // the indicator stays for as long as anything is recorded
         if let Some(n) = self.watch.watching().filter(|_| !waiting) {
-            c.label = "Watching you".into();
-            c.body = Some(format!("{n} steps. Say \"stop watching\" when done."));
-            c.buttons.push(("Stop watching".into(), Act::StopWatching));
+            c.label = s(lang, "watching");
+            c.body = Some(sf(lang, "watch_body", &[("n", &n.to_string())]));
+            c.buttons
+                .push((s(lang, "stop_watching"), Act::StopWatching));
             return c;
         }
         if let Some(d) = self.dict.as_ref().filter(|_| !waiting) {
             let text = d.text();
-            c.label = if d.starting() {
-                "Starting dictation"
+            let key = if d.starting() {
+                "dict_start"
             } else {
-                "Dictating"
-            }
-            .into();
+                "dict_on"
+            };
+            c.label = s(lang, key);
             c.body = (!text.is_empty()).then_some(text);
             if d.starting() {
                 c.progress = Some(None);
                 if self.dict_at.elapsed().as_secs() >= SLOW_SECS {
-                    c.body = Some("The speech model is slow to load. Esc cancels.".into());
+                    c.body = Some(s(lang, "speech_slow_esc"));
                 }
             }
             if self.job.is_some() {
@@ -1265,10 +1293,10 @@ impl Pill {
         }
         match &self.view {
             View::Idle if !self.warm.load(Ordering::SeqCst) => {
-                c.label = "Loading speech model".into();
+                c.label = s(lang, "speech_load");
                 c.progress = Some(None);
                 if self.launched.elapsed().as_secs() >= SLOW_SECS {
-                    c.body = Some("The speech model is slow to load. Typing works now.".into());
+                    c.body = Some(s(lang, "speech_slow"));
                 }
             }
             View::Idle => c.label = s(lang, "pill.idle"),
@@ -1283,10 +1311,10 @@ impl Pill {
                 c.label = step.clone();
                 if self.job.is_some() {
                     let secs = self.started.elapsed().as_secs();
-                    let mut body = live_summary(&self.history, self.total, secs, self.acting);
+                    let mut body = live_summary(lang, &self.history, self.total, secs, self.acting);
                     if self.status_at.elapsed().as_secs() >= SLOW_SECS {
                         body.push('\n');
-                        body.push_str(slow_line(self.steps, self.acting));
+                        body.push_str(&s(lang, slow_line(self.steps, self.acting)));
                     }
                     c.body = Some(body);
                     // the running step is not done yet
@@ -1301,10 +1329,10 @@ impl Pill {
                 c.label = s(lang, "pill.listening");
                 c.body = (!text.is_empty()).then(|| text.clone());
                 if !self.voice_ready {
-                    c.label = "Connecting voice".into();
+                    c.label = s(lang, "voice_connect");
                     c.progress = Some(None);
                     if self.voice_at.elapsed().as_secs() >= SLOW_SECS {
-                        c.body = Some("The voice service is slow to answer. Stop cancels.".into());
+                        c.body = Some(s(lang, "voice_slow"));
                     }
                 }
                 c.buttons.push((s(lang, "pill.stop"), Act::Stop));
@@ -1345,13 +1373,16 @@ impl Pill {
             }
         }
         if let View::Taken { keys, fallback } = &self.view {
-            c.label = "Hotkey already in use".into();
+            c.label = s(lang, "hk_title");
             let e = GlintError::new(HOTKEY_TAKEN, "");
             c.body = Some(e.text(lang));
             c.code = e.id().into();
-            c.keys = keys.iter().map(|k| (k.clone(), "taken")).collect();
+            c.keys = keys
+                .iter()
+                .map(|k| (k.clone(), s(lang, "hk_taken")))
+                .collect();
             if let Some(key) = fallback {
-                c.keys.push((key.to_string(), "starts dictation for now"));
+                c.keys.push((key.to_string(), s(lang, "hk_fallback")));
             }
             c.buttons.push((s(lang, "open_settings"), Act::Settings));
             c.buttons.push((s(lang, "dismiss"), Act::Dismiss));
@@ -1360,29 +1391,29 @@ impl Pill {
             && !waiting
         {
             let muted = l.ears.muted();
-            c.label = match (l.ready, muted) {
-                (false, _) => "Starting live mode",
-                (true, true) => "Muted",
-                (true, false) => "Listening",
-            }
-            .into();
+            let key = match (l.ready, muted) {
+                (false, _) => "live_start",
+                (true, true) => "muted",
+                (true, false) => "pill.listening",
+            };
+            c.label = s(lang, key);
             if !l.ready {
                 c.progress = Some(None);
             }
             let mut lines = Vec::new();
             if !l.heard.is_empty() {
-                lines.push(format!("Heard: {}", l.heard));
+                lines.push(sf(lang, "heard", &[("text", &l.heard)]));
             }
             if !l.queue.is_empty() {
-                lines.push(format!("Waiting: {}", l.queue.len()));
+                lines.push(sf(lang, "waiting", &[("n", &l.queue.len().to_string())]));
             }
             lines.extend(c.body.take());
             c.body = (!lines.is_empty()).then(|| lines.join("\n"));
             c.buttons
                 .retain(|(_, a)| matches!(a, Act::Stop | Act::Settings));
             c.buttons
-                .push((if muted { "Unmute" } else { "Mute" }.into(), Act::Mute));
-            c.buttons.push(("End live".into(), Act::EndLive));
+                .push((s(lang, if muted { "unmute" } else { "mute" }), Act::Mute));
+            c.buttons.push((s(lang, "end_live"), Act::EndLive));
         }
         // a note takes over the header only, so it never hides buttons; a question keeps its title
         if let Some((n, _)) = self.note.as_ref().filter(|_| !waiting) {
@@ -1401,8 +1432,25 @@ fn tell(job: &Hooks, lang: &str, line: String, now: f64) -> (String, f64) {
     (note, now + 5.0)
 }
 
+/// The text below the header. A transcript follows its last line, until the user scrolls up.
+fn scroll_text(
+    ui: &mut egui::Ui,
+    text: LayoutJob,
+    height: f32,
+    follow: bool,
+) -> egui::containers::scroll_area::ScrollAreaOutput<()> {
+    egui::ScrollArea::vertical()
+        // its own place: the position in an old reply means nothing here
+        .id_salt(follow)
+        .max_height(height)
+        .stick_to_bottom(follow)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(text).selectable(true).wrap());
+        })
+}
+
 /// The last three steps in words. The newest is "Now" while it runs.
-fn step_lines(history: &[String], newest: &str) -> String {
+fn step_lines(lang: &str, history: &[String], newest: &str) -> String {
     let skip = history.len().saturating_sub(3);
     history[skip..]
         .iter()
@@ -1411,9 +1459,9 @@ fn step_lines(history: &[String], newest: &str) -> String {
             let mark = if skip + i + 1 == history.len() {
                 newest
             } else {
-                "Done"
+                "pill.done"
             };
-            format!("\n{mark}: {step}")
+            format!("\n{}: {step}", s(lang, mark))
         })
         .collect()
 }
@@ -1429,35 +1477,55 @@ fn body_text(text: &str, code: &str, width: f32, pal: &Palette) -> LayoutJob {
 }
 
 /// The text under the progress bar while a job runs.
-fn live_summary(history: &[String], total: Option<u32>, secs: u64, acting: bool) -> String {
-    let n = history.len();
+fn live_summary(
+    lang: &str,
+    history: &[String],
+    total: Option<u32>,
+    secs: u64,
+    acting: bool,
+) -> String {
+    let n = history.len().to_string();
+    let secs = sf(lang, "secs", &[("s", &secs.to_string())]);
     let head = match total {
-        _ if n == 0 => format!("{secs} s"),
-        Some(t) => format!("Step {n} of {t} · {secs} s"),
-        None => format!("Step {n} · {secs} s"),
+        _ if history.is_empty() => secs,
+        Some(t) => {
+            let step = sf(lang, "step_of", &[("n", &n), ("t", &t.to_string())]);
+            format!("{step} · {secs}")
+        }
+        None => format!("{} · {secs}", sf(lang, "step_n", &[("n", &n)])),
     };
-    head + &step_lines(history, if acting { "Now" } else { "Done" })
+    head + &step_lines(lang, history, if acting { "now" } else { "pill.done" })
 }
 
 /// The text after a job: steps, seconds and the step that failed.
-fn after_summary(history: &[String], secs: u64, failed: bool) -> String {
-    let n = history.len();
+fn after_summary(lang: &str, history: &[String], secs: u64, failed: bool) -> String {
     let (head, newest) = if failed {
-        ("Not finished", "Failed at")
+        ("not_finished", "failed_at")
     } else {
-        ("Finished", "Done")
+        ("finished", "pill.done")
     };
-    let steps = if n == 1 { "step" } else { "steps" };
-    format!("{head}: {n} {steps}, {secs} s") + &step_lines(history, newest)
+    let key = if history.len() == 1 {
+        "sum_one"
+    } else {
+        "sum_many"
+    };
+    let vars = [
+        ("head", s(lang, head)),
+        ("n", history.len().to_string()),
+        ("s", secs.to_string()),
+    ];
+    sf(lang, key, &vars.each_ref().map(|(k, v)| (*k, v.as_str())))
+        + &step_lines(lang, history, newest)
 }
 
+/// Key of the line that says what is slow.
 fn slow_line(steps: u32, acting: bool) -> &'static str {
     if steps == 0 {
-        "The AI model is still loading or answering. Stop cancels."
+        "slow_model"
     } else if acting {
-        "This action is slow. Stop cancels."
+        "slow_action"
     } else {
-        "The AI model or the screen read is slow. Stop cancels."
+        "slow_read"
     }
 }
 
@@ -1472,7 +1540,7 @@ struct Content {
     /// A bar under the header. The inner value is the done share, when known.
     progress: Option<Option<f32>>,
     /// Hotkeys drawn as keycaps, each with a short caption.
-    keys: Vec<(String, &'static str)>,
+    keys: Vec<(String, String)>,
 }
 
 impl eframe::App for Pill {
@@ -1577,7 +1645,7 @@ impl eframe::App for Pill {
             self.working = working;
             if let Some(t) = &self.tray {
                 let tip = if self.listen.is_some() {
-                    "Glint is listening".into()
+                    s(&self.lang(), "hears")
                 } else if working {
                     s(&self.lang(), "working")
                 } else {
@@ -1740,13 +1808,14 @@ impl eframe::App for Pill {
             painter.rect_stroke(
                 rect,
                 radius,
-                Stroke::new(2.0, pal.accent),
+                Stroke::new(2.0, pal.accent_text),
                 egui::StrokeKind::Inside,
             );
         }
 
         // the whole surface drags the pill; a click on the resting pill opens the text box
-        let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::click_and_drag());
+        // no focus: Tab must not stop on something that shows no ring
+        let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::CLICK | Sense::DRAG);
         if bg.drag_started() {
             self.anchored = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -1763,25 +1832,26 @@ impl eframe::App for Pill {
         let mic = close.translate(Vec2::new(-36.0, 0.0));
         let muted = self.listen.as_ref().map(|l| l.ears.muted());
         let (mic_icon, mic_tip, mic_on) = match muted {
-            Some(true) => (Icon::MicOff, "Unmute", false),
-            Some(false) => (Icon::Mic, "Mute", true),
-            None => (Icon::Mic, "Dictate", dict_on),
+            Some(true) => (Icon::MicOff, "unmute", false),
+            Some(false) => (Icon::Mic, "mute", true),
+            None => (Icon::Mic, "tray.dictate", dict_on),
         };
-        let mic_r = theme::icon_button_at(
-            ui,
-            mic,
-            ui.scope_id().with("mic"),
-            mic_icon,
-            mic_tip,
-            mic_on,
-        );
+        // left to right, so Tab follows the picture
         let live_r = theme::icon_button_at(
             ui,
             mic.translate(Vec2::new(-36.0, 0.0)),
             ui.scope_id().with("live"),
             Icon::Voice,
-            "Live mode (Ctrl+Alt+L)",
+            &format!("{} (Ctrl+Alt+L)", s(&lang, "live_mode")),
             muted.is_some(),
+        );
+        let mic_r = theme::icon_button_at(
+            ui,
+            mic,
+            ui.scope_id().with("mic"),
+            mic_icon,
+            &s(&lang, mic_tip),
+            mic_on,
         );
         let close_r = theme::icon_button_at(
             ui,
@@ -1880,11 +1950,8 @@ impl eframe::App for Pill {
             let r = Rect::from_min_size(o + Vec2::new(EDGE, y), Vec2::new(w - 2.0 * EDGE, body_h));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
             child.set_clip_rect(r.intersect(ui.clip_rect()));
-            egui::ScrollArea::vertical()
-                .max_height(body_h)
-                .show(&mut child, |ui| {
-                    ui.add(egui::Label::new(job).selectable(true).wrap());
-                });
+            let follow = matches!(self.view, View::Voice(_));
+            scroll_text(&mut child, job, body_h, follow);
             y += body_h + 8.0;
         }
         for (hotkey, caption) in &content.keys {
@@ -1953,17 +2020,29 @@ impl eframe::App for Pill {
                 Act::Mute => Icon::MicOff,
                 Act::EndLive => Icon::Cancel,
             };
-            // with a text box the Send button is the primary one
-            let kind = if i == 0 && !content.input {
-                Kind::Primary
+            // With a text box the Send button is the primary one, in a question it is Allow.
+            let main = if matches!(self.view, View::Approval(..)) {
+                *a == Act::Allow
             } else {
-                Kind::Secondary
+                i == 0 && !content.input
             };
+            let kind = if main { Kind::Primary } else { Kind::Secondary };
             ui.set_opacity(seen(br));
             // by action: a press that began on Stop must not end as a click on Allow
             let id = ui.scope_id().with(("btn", *a as u8));
-            if theme::button_at(ui, br, id, icon, name, kind).clicked() {
+            let r = theme::button_at(ui, br, id, icon, name, kind);
+            if r.clicked() {
                 act = Some(*a);
+            }
+            // each new question starts on "Do not allow", so a stray Enter allows nothing
+            if *a == Act::Deny
+                && let View::Approval(.., asked) = &self.view
+            {
+                let key = egui::Id::unique("asked");
+                if ctx.data(|d| d.get_temp::<Instant>(key)) != Some(*asked) {
+                    ctx.data_mut(|d| d.insert_temp(key, *asked));
+                    r.request_focus();
+                }
             }
         }
         self.body_fade.end(ui.painter());
@@ -2075,28 +2154,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transcript_follows_only_from_the_bottom() {
+        let ctx = egui::Context::default();
+        let frame = |lines: usize, wheel: f32| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(300.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            input
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(10.0, 50.0)));
+            if wheel != 0.0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, wheel),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut left = 0.0;
+            ctx.run_ui(input, |ui| {
+                let text = "line\n".repeat(lines);
+                let font = FontId::proportional(14.0);
+                let job = LayoutJob::simple(text, font, egui::Color32::WHITE, 300.0);
+                let out = scroll_text(ui, job, 100.0, true);
+                left =
+                    out.content_size.y - out.inner_rect.height() - out.state.unclamped_offset().y;
+            })
+            .textures_delta
+            .clear();
+            left
+        };
+        let settle = |lines| (0..20).fold(0.0, |_, _| frame(lines, 0.0));
+        settle(20);
+        assert!(settle(30).abs() < 1.0, "new text shows");
+        frame(30, 60.0);
+        let up = settle(30);
+        assert!(up > 20.0, "the wheel scrolls up: {up}");
+        assert!(settle(40) > up, "new text does not pull the user down");
+    }
+
+    #[test]
     fn routines_ask_first() {
         use glint_core::cmd_tools::Tool;
         let save = Tool::SaveRoutine("work".into(), vec!["open notepad".into()]);
-        assert!(routine_question(&save).unwrap().contains("open notepad"));
-        assert!(routine_question(&Tool::DeleteRoutine("work".into())).is_some());
-        assert!(routine_question(&Tool::ListRoutines).is_none());
+        assert!(
+            routine_question("en", &save)
+                .unwrap()
+                .contains("open notepad")
+        );
+        assert!(routine_question("en", &Tool::DeleteRoutine("work".into())).is_some());
+        assert!(routine_question("en", &Tool::ListRoutines).is_none());
     }
 
     #[test]
     fn summaries_and_paste_feature() {
         let h: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
-        assert_eq!(live_summary(&[], None, 2, false), "2 s");
+        assert_eq!(live_summary("en", &[], None, 2, false), "2 s");
         assert_eq!(
-            live_summary(&h, Some(5), 9, true),
+            live_summary("en", &h, Some(5), 9, true),
             "Step 4 of 5 · 9 s\nDone: b\nDone: c\nNow: d"
         );
         assert_eq!(
-            live_summary(&h[..1], None, 3, false),
+            live_summary("en", &h[..1], None, 3, false),
             "Step 1 · 3 s\nDone: a"
         );
         assert_eq!(
-            after_summary(&h[..2], 7, true),
+            after_summary("en", &h[..2], 7, true),
             "Not finished: 2 steps, 7 s\nDone: a\nFailed at: b"
         );
         // without this feature Ctrl+V does nothing in every text box

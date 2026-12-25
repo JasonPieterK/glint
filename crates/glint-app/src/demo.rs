@@ -2,12 +2,21 @@
 //! tray or agent job, and sends no input. Run it on a desktop:
 //! `cargo test -p glint-app pill_demo -- --ignored --nocapture`
 //! GLINT_DEMO_ZOOM=1.5 imitates 150% display scale. GLINT_DEMO_FRAMES=1 prints each frame.
+//! GLINT_DEMO_THEME=light or dark selects the theme.
 //! GLINT_DEMO_REDUCED=1 forces reduced motion. GLINT_DEMO_SHOTS=<folder> saves frames as PNG.
 use super::*;
 use eframe::egui::{ScreenshotCallback, Shape, ViewportCommand};
 
 const LONG: &str = "The report is saved in Documents. It has three parts: a summary, a table \
 of costs and a list of open questions. Two costs have no source, so check them before you send it.";
+
+pub fn pick_theme(ctx: &egui::Context) {
+    match std::env::var("GLINT_DEMO_THEME").as_deref() {
+        Ok("light") => ctx.set_theme(egui::Theme::Light),
+        Ok("dark") => ctx.set_theme(egui::Theme::Dark),
+        _ => {}
+    }
+}
 
 struct Demo {
     pill: Pill,
@@ -23,6 +32,8 @@ struct Demo {
     centers: Arc<Mutex<Vec<f32>>>,
     shots: Option<std::path::PathBuf>,
     reduced: bool,
+    /// How many keys of the current step are sent.
+    keys: usize,
 }
 
 fn pill(ctx: &egui::Context) -> Pill {
@@ -88,6 +99,15 @@ fn pill(ctx: &egui::Context) -> Pill {
     }
 }
 
+/// Answers of the two approval questions.
+static ANSWERS: Mutex<Vec<tokio::sync::oneshot::Receiver<bool>>> = Mutex::new(Vec::new());
+
+fn question(p: &mut Pill) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ANSWERS.lock().unwrap().push(rx);
+    p.view = View::Approval("Send the message to Ana?".into(), Some(tx), Instant::now());
+}
+
 type Step = (&'static str, u64, fn(&mut Pill, &egui::Context));
 
 /// Name, milliseconds on screen, state.
@@ -135,9 +155,8 @@ const STEPS: &[Step] = &[
     ("still ring", 700, |p, _| p.desktop.overlay.clear()),
     ("card to rest, first part", 60, |p, _| p.view = View::Idle),
     ("new target in mid-flight", 700, |p, _| p.view = View::Input),
-    ("approval", 700, |p, _| {
-        p.view = View::Approval("Send the message to Ana?".into(), None, Instant::now())
-    }),
+    ("approval, Enter", 900, |p, _| question(p)),
+    ("approval, Tab and Enter", 900, |p, _| question(p)),
     ("end", 700, |p, _| p.view = View::Idle),
 ];
 
@@ -193,6 +212,33 @@ impl eframe::App for Demo {
         self.pill.logic(ctx, f);
     }
 
+    /// Keys for the approval questions, after the 400 ms in which Allow takes no press.
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        use egui::Key;
+        let keys: &[Key] = match STEPS[self.at].0 {
+            "approval, Enter" => &[Key::Enter],
+            "approval, Tab and Enter" => &[Key::Tab, Key::Enter],
+            _ => return,
+        };
+        // the window of the demo never takes the focus, and a ring shows only with it
+        input.focused = true;
+        let due = 500 + 100 * self.keys as u128;
+        if let Some(key) = keys.get(self.keys)
+            && self.since.elapsed().as_millis() >= due
+        {
+            self.keys += 1;
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let (name, ..) = STEPS[self.at];
@@ -214,6 +260,7 @@ impl eframe::App for Demo {
             };
             (step.2)(&mut self.pill, &ctx);
             self.since = Instant::now();
+            self.keys = 0;
             send_later(&self.event, &ctx, step.1);
         }
         if self.reduced {
@@ -225,11 +272,10 @@ impl eframe::App for Demo {
             self.late = at.elapsed().as_secs_f32() * 1000.0;
         }
 
-        let bg = Palette::of(&ctx).bg;
         let mut rect = None;
         ui.painter().for_each_shape(|s| {
             if let Shape::Rect(r) = &s.shape
-                && r.fill == bg
+                && r.brush.is_some()
                 && rect.is_none()
             {
                 rect = Some(r.rect);
@@ -246,7 +292,7 @@ impl eframe::App for Demo {
 
         let t = self.since.elapsed().as_millis();
         if let Some(dir) = &self.shots
-            && t < 400
+            && t < 490
         {
             let path = dir.join(format!("{:02}-{t:04}.png", self.at));
             let save = ScreenshotCallback::new(move |img| {
@@ -303,6 +349,7 @@ fn pill_demo() {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
+            pick_theme(&cc.egui_ctx);
             if let Some(z) = std::env::var("GLINT_DEMO_ZOOM")
                 .ok()
                 .and_then(|z| z.parse().ok())
@@ -322,10 +369,22 @@ fn pill_demo() {
                 centers: out,
                 shots: std::env::var_os("GLINT_DEMO_SHOTS").map(Into::into),
                 reduced: std::env::var_os("GLINT_DEMO_REDUCED").is_some(),
+                keys: 0,
             }))
         }),
     )
     .unwrap();
+    let answers: Vec<_> = ANSWERS
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .map(|a| a.try_recv())
+        .collect();
+    assert_eq!(
+        answers,
+        [Ok(false), Ok(true)],
+        "Enter denies, Tab then Enter allows"
+    );
     let c = lock_centers(&centers);
     // the first step moves the window to its place
     let (lo, hi) = c[2..]

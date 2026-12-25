@@ -491,6 +491,13 @@ async fn workflow(
 
 pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     let id = crate::settings::provider_id(&cfg.provider).ok_or("Pick a provider in Settings.")?;
+    // tasks, tools and the early connection all come through here
+    if !config::may_send(cfg) {
+        let name = config::service_name(cfg);
+        return Err(format!(
+            "Glint needs your agreement before it sends data to {name}."
+        ));
+    }
     let opt = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
     let local = if id == glint_ai::ProviderId::Local {
         Some(serde_json::from_value(config::local_json(cfg)?).map_err(|e| e.to_string())?)
@@ -685,6 +692,17 @@ mod tests {
         assert!(text.contains("refused the API key") && text.contains("Settings"));
         let (text, code, _) = parts(failed("Stopped.", "en"));
         assert_eq!((text.as_str(), code.as_str()), ("Stopped", ""));
+    }
+
+    #[test]
+    fn nothing_connects_without_consent() {
+        let mut cfg = Config::default();
+        assert!(provider_config(&cfg).is_err());
+        let mut provider: Cached = None;
+        block(warm(&cfg, &mut provider));
+        assert!(provider.is_none());
+        cfg.consent.push("openai".into());
+        assert!(provider_config(&cfg).is_ok());
     }
 
     #[test]

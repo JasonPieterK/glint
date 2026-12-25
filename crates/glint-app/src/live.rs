@@ -43,6 +43,7 @@ pub enum LiveNote {
     /// Reply text, one piece at a time.
     Text(String),
     TurnDone,
+    /// A text or its key in `strings`.
     Error(String),
     Ended,
 }
@@ -302,9 +303,14 @@ impl LiveApi for LiveVoice {
         if i.active.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let (provider, display, extra) = {
+        let (provider, display, extra, allowed) = {
             let c = lock(&i.cfg);
-            (c.provider.clone(), c.display_index, c.instructions.clone())
+            (
+                c.provider.clone(),
+                c.display_index,
+                c.instructions.clone(),
+                crate::config::may_send(&c),
+            )
         };
         let id = match provider.as_str() {
             "openai" => ProviderId::Openai,
@@ -315,6 +321,14 @@ impl LiveApi for LiveVoice {
                 return Err("Live voice needs the OpenAI, Gemini or OpenRouter provider.".into());
             }
         };
+        // the pill asks first; this holds also when Settings changed the provider meanwhile
+        if !allowed {
+            i.active.store(false, Ordering::SeqCst);
+            let name = crate::config::service_name(&lock(&i.cfg));
+            return Err(format!(
+                "Glint needs your agreement before it sends data to {name}."
+            ));
+        }
         let key = match glint_ai::resolve_key(id, None) {
             Ok(Some(k)) => k,
             _ => {

@@ -1,5 +1,6 @@
 //! Runs `glint_core::cmd_tools` on this PC.
 use crate::runner::{Cached, Hooks, UiEv, ask_level, connect, local_commands, provider_config};
+use crate::strings::{s, sf};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use glint_ai::{ChatEvent, ChatRequest, Message};
@@ -66,6 +67,7 @@ impl Host for Pc<'_> {
     }
     fn start_timer(&self, secs: u64, label: String) {
         let hooks = self.hooks.clone();
+        let lang = self.cfg.language.clone();
         // shortcut: timers live in this process only, save them to disk if users need more
         std::thread::spawn(move || {
             // wall clock, so time asleep counts
@@ -74,9 +76,9 @@ impl Host for Pc<'_> {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let text = if label.is_empty() {
-                "Time is up.".to_string()
+                s(&lang, "time_up")
             } else {
-                format!("Reminder: {label}")
+                sf(&lang, "reminder", &[("text", &label)])
             };
             hooks.send(UiEv::Alert(text, String::new()));
         });

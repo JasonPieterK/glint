@@ -163,6 +163,7 @@ Words in braces, for example `{name}`, change with each error. Retry says if the
 | GL-SAF-003 | Glint does not click or type in its own windows or while a question is open. | A question is open, or the target is a Glint window. | Answer the open question first, or do this step yourself. | No |
 | GL-SAF-004 | Glint does not do this action, because it is not safe. | The action is not on the list of safe commands, or the task did not ask for it. | Do this step yourself. | No |
 | GL-SAF-005 | You stopped the task. | You stopped the task with Stop, Esc twice or Ctrl+C. | Start the task again when you are ready. | No |
+| GL-SAF-006 | Glint needs your agreement before it sends data to {name}. | The provider has no consent yet. | Read the page in Settings, then start the task again. Commands that run on this PC still work. | No |
 
 ## WFL: Workflows and routines
 

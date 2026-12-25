@@ -1,5 +1,6 @@
 //! "Watch me, then repeat" in the pill. The recorder and the replay live in `glint_core::teach`.
 use crate::runner::Job;
+use crate::strings::sf;
 use crate::{Pill, View, config, show_pill};
 use eframe::egui;
 use glint_core::errors::GlintError;
@@ -99,10 +100,8 @@ impl Pill {
             return;
         }
         let steps = r.finish();
-        let text = format!(
-            "I watched {} steps. Say: save steps as <name>.",
-            steps.len()
-        );
+        let n = steps.len().to_string();
+        let text = sf(&self.lang(), "watch_saw", &[("n", &n)]);
         self.watch.pending = Some(steps);
         self.watch_reply(text, true);
     }
@@ -119,7 +118,8 @@ impl Pill {
         match store().save(&w) {
             Ok(()) => {
                 self.watch.pending = None;
-                self.watch_reply(format!("Saved. Say: run workflow {name}"), false);
+                let text = sf(&self.lang(), "saved_wf", &[("name", name)]);
+                self.watch_reply(text, false);
             }
             Err(e) => self.show_error(GlintError::new("GL-WFL-009", e.to_string())),
         }

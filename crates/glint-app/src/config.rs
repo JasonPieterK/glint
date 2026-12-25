@@ -54,6 +54,38 @@ pub fn save(c: &Config) {
     }
 }
 
+/// The name of the consent that the provider of `c` needs. A custom address needs its own.
+/// None when the model runs on this PC or on the network of the user.
+pub fn consent_key(c: &Config) -> Option<String> {
+    match c.provider.as_str() {
+        "local" => None,
+        "custom" if glint_ai::is_local_url(&c.base_url) => None,
+        "custom" => {
+            let url = c.base_url.trim();
+            let url = glint_ai::normalize_base_url(url).unwrap_or_else(|_| url.to_string());
+            Some(format!("custom {url}"))
+        }
+        id => Some(id.to_string()),
+    }
+}
+
+/// False: no request may go to the provider of `c`, also not an early connection.
+pub fn may_send(c: &Config) -> bool {
+    consent_key(c).is_none_or(|k| c.consent.contains(&k))
+}
+
+/// The company or address that gets the data, in the words of the consent page.
+pub fn service_name(c: &Config) -> String {
+    match c.provider.as_str() {
+        "chatgpt" => "OpenAI (ChatGPT)".into(),
+        "gemini" => "Google Gemini".into(),
+        "custom" => c.base_url.trim().to_string(),
+        id => crate::settings::provider_id(id)
+            .map_or(id, |id| glint_ai::defaults(id).label)
+            .to_string(),
+    }
+}
+
 /// The `vendor` folder next to the exe, or two levels up for a cargo build.
 pub fn vendor_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -67,10 +99,12 @@ fn or_vendor(set: &str, sub: &str, file: &str) -> PathBuf {
     if !set.is_empty() {
         return set.into();
     }
+    // the full path also when the file is missing: an error text can show it
     vendor_dir()
-        .map(|v| v.join(sub).join(file))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| format!("REPLACE_ME_{}", file.to_uppercase()).into())
+        .or_else(|| Some(std::env::current_exe().ok()?.parent()?.join("vendor")))
+        .unwrap_or_default()
+        .join(sub)
+        .join(file)
 }
 
 pub fn last_audio() -> PathBuf {
@@ -151,7 +185,7 @@ pub fn local_json(c: &Config) -> Result<serde_json::Value, String> {
         Some(c.llama_model.clone().into())
     };
     match (server, model) {
-        (Some(s), Some(m)) if s.exists() && m.exists() => {
+        (Some(exe), Some(m)) if exe.exists() && m.exists() => {
             // the vision projector sits beside the model and is optional
             let mm = m
                 .parent()
@@ -163,8 +197,40 @@ pub fn local_json(c: &Config) -> Result<serde_json::Value, String> {
                             .is_some_and(|n| n.to_lowercase().starts_with("mmproj"))
                     })
                 });
-            Ok(serde_json::json!({ "server_path": s, "model_path": m, "mmproj_path": mm }))
+            Ok(serde_json::json!({ "server_path": exe, "model_path": m, "mmproj_path": mm }))
         }
         _ => Err("The local model files were not found. Set them in Settings.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consent_is_for_one_service() {
+        let mut c = Config {
+            provider: "gemini".into(),
+            ..Default::default()
+        };
+        assert!(!may_send(&c));
+        c.consent.extend(consent_key(&c));
+        assert!(may_send(&c));
+        c.provider = "openai".into();
+        assert!(!may_send(&c));
+        // the model on this PC sends nothing
+        c.provider = "local".into();
+        assert!(may_send(&c));
+        c.provider = "custom".into();
+        c.base_url = "http://localhost:11434/v1".into();
+        assert!(may_send(&c));
+        // a new address is a new service
+        c.base_url = "https://a.example.com/v1".into();
+        assert!(!may_send(&c));
+        c.consent.extend(consent_key(&c));
+        c.base_url = "https://a.example.com/v1/".into();
+        assert!(may_send(&c));
+        c.base_url = "https://b.example.com/v1".into();
+        assert!(!may_send(&c));
     }
 }

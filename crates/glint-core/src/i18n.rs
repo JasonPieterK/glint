@@ -336,6 +336,14 @@ const EN: Table = &[
         "Glint does not do this action, because it is not safe.",
     ),
     ("err.saf.stopped", "You stopped the task."),
+    (
+        "err.saf.consent",
+        "Glint needs your agreement before it sends data to {name}.",
+    ),
+    (
+        "next.consent",
+        "Read the page in Settings, then start the task again. Commands that run on this PC still work.",
+    ),
     ("err.wfl.none", "There is no workflow named {name}."),
     ("err.wfl.empty", "There are no steps to save."),
     ("err.wfl.step", "Step {n} failed. {e}"),
@@ -851,6 +859,14 @@ const KO: Table = &[
     ),
     ("err.saf.command", "안전하지 않아 이 동작을 하지 않습니다."),
     ("err.saf.stopped", "작업을 중지했습니다."),
+    (
+        "err.saf.consent",
+        "{name}(으)로 데이터를 보내려면 먼저 동의가 필요합니다.",
+    ),
+    (
+        "next.consent",
+        "설정의 안내를 읽은 다음 작업을 다시 시작하세요. 이 PC에서 실행되는 명령은 계속 작동합니다.",
+    ),
     ("err.wfl.none", "{name} 워크플로가 없습니다."),
     ("err.wfl.empty", "저장할 단계가 없습니다."),
     ("err.wfl.step", "{n}단계가 실패했습니다. {e}"),
@@ -1291,6 +1307,14 @@ const ZH_HANS: Table = &[
     ),
     ("err.saf.command", "此操作不安全，Glint 不执行。"),
     ("err.saf.stopped", "你停止了任务。"),
+    (
+        "err.saf.consent",
+        "Glint 需要你同意后才能向 {name} 发送数据。",
+    ),
+    (
+        "next.consent",
+        "请阅读设置中的页面，然后重新开始任务。在本机运行的命令仍可使用。",
+    ),
     ("err.wfl.none", "没有名为 {name} 的工作流。"),
     ("err.wfl.empty", "没有可保存的步骤。"),
     ("err.wfl.step", "第 {n} 步失败。{e}"),
@@ -1668,6 +1692,14 @@ const ZH_HANT: Table = &[
     ),
     ("err.saf.command", "此操作不安全，Glint 不執行。"),
     ("err.saf.stopped", "你停止了任務。"),
+    (
+        "err.saf.consent",
+        "Glint 需要你同意後才能向 {name} 傳送資料。",
+    ),
+    (
+        "next.consent",
+        "請閱讀設定中的頁面，然後重新開始任務。在本機執行的指令仍可使用。",
+    ),
     ("err.wfl.none", "沒有名為 {name} 的工作流程。"),
     ("err.wfl.empty", "沒有可儲存的步驟。"),
     ("err.wfl.step", "第 {n} 步失敗。{e}"),
