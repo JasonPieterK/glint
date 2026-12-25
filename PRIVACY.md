@@ -5,7 +5,7 @@
 
 This policy tells you which data Glint uses, where the data goes, and how you can delete it.
 
-"We" means REPLACE_ME_LEGAL_NAME, REPLACE_ME_COUNTRY, the publisher of Glint.
+"We" means Jason Pieter Kusumajaya, Indonesia, the publisher of Glint.
 Glint is a free, open-source program that runs on your Windows PC.
 
 ## Summary
@@ -109,5 +109,5 @@ We can change this policy. We put the new version and its date in this file.
 
 ## Contact
 
-REPLACE_ME_LEGAL_NAME, REPLACE_ME_COUNTRY
-Email: REPLACE_ME_CONTACT_EMAIL
+Jason Pieter Kusumajaya, Indonesia
+Email: jasonpieterk@gmail.com

@@ -3,7 +3,7 @@
 > **DRAFT.** This document is a draft until the owner approves it. It is not legal advice.
 > Draft date: 2026-12-24. Effective date: none until approval.
 
-REPLACE_ME_LEGAL_NAME ("we") publishes Glint, a free and open-source desktop agent for Windows.
+Jason Pieter Kusumajaya ("we") publishes Glint, a free and open-source desktop agent for Windows.
 
 ## 1. The MIT licence comes first
 
@@ -47,9 +47,9 @@ We can change these terms. We put the new version and its date in this file. A c
 
 ## 8. Law
 
-The law of REPLACE_ME_COUNTRY applies to these terms. If you are a consumer, you keep the protection of the law in the country where you live.
+The law of Indonesia applies to these terms. If you are a consumer, you keep the protection of the law in the country where you live.
 
 ## 9. Contact
 
-REPLACE_ME_LEGAL_NAME, REPLACE_ME_COUNTRY
-Email: REPLACE_ME_CONTACT_EMAIL
+Jason Pieter Kusumajaya, Indonesia
+Email: jasonpieterk@gmail.com
