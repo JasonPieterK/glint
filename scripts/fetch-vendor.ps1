@@ -3,6 +3,8 @@
 # Hashes: model hashes are pinned below. Zip hashes come from the
 # GitHub release API (asset digest). Any entry with an empty hash is recorded
 # in scripts\vendor.sha256 after the first download and checked on later runs.
+# The CUDA build and the large Whisper model are for a local cargo build and the word error
+# rate test. The installer does not contain them.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $store = Join-Path $PSScriptRoot 'vendor.sha256'

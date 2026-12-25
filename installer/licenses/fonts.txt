@@ -1,0 +1,8 @@
+Copyright records in the name tables of the font files (epaint_default_fonts crate):
+
+Hack-Regular.ttf: Copyright (c) 2018 Source Foundry Authors / Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.
+NotoEmoji-Regular.ttf: Copyright 2013 Google Inc. All Rights Reserved. Licence: SIL Open Font License 1.1.
+Ubuntu-Light.ttf: Copyright 2011 Canonical Ltd.  Licensed under the Ubuntu Font Licence 1.0
+egui-icons.ttf and emoji-icon-font.ttf: the MIT licence of emoji-icon-font.
+
+The licence texts are in the crate section below, under epaint_default_fonts.

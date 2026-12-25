@@ -62,20 +62,16 @@ Copy-Item "$bin\glint.exe" $stage
 if ($haveCli) { Copy-Item "$bin\glint-cli.exe" $stage }
 Copy-Item "$root\assets\glint.ico" $stage
 Copy-Item "$root\installer\LICENSE.txt" $stage
+Copy-Item "$root\THIRD-PARTY-NOTICES.txt" $stage
 
 # Pruned vendor: only what whisper-server and llama-server need.
-$wk = 'whisper-server.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu-*.dll', 'ggml-base-q5_1.bin', 'ggml-large-v3-turbo-q5_0.bin'
+# No CUDA build: its NVIDIA DLLs have their own licence terms. Glint uses the large model
+# only with that build, so the model stays out too.
+$wk = 'whisper-server.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu-*.dll', 'ggml-base-q5_1.bin'
 foreach ($p in $wk) {
   $hit = Get-ChildItem "$root\vendor\whisper\$p" -File -ErrorAction SilentlyContinue
   if (-not $hit) { throw "vendor\whisper\$p not found. Run scripts\fetch-vendor.ps1" }
   $hit | Copy-Item -Destination "$stage\vendor\whisper"
-}
-New-Item -ItemType Directory -Force "$stage\vendor\whisper\cuda" | Out-Null
-$ck = 'whisper-server.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu-*.dll', 'ggml-cuda.dll', 'cublas64_12.dll', 'cublasLt64_12.dll', 'cudart64_12.dll'
-foreach ($p in $ck) {
-  $hit = Get-ChildItem "$root\vendor\whisper\cuda\$p" -File -ErrorAction SilentlyContinue
-  if (-not $hit) { throw "vendor\whisper\cuda\$p not found. Run scripts\fetch-vendor.ps1" }
-  $hit | Copy-Item -Destination "$stage\vendor\whisper\cuda"
 }
 $lk = 'llama-server.exe', 'llama-server-impl.dll', 'llama-common.dll', 'llama.dll', 'mtmd.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu-*.dll', 'libomp.dll', 'LICENSE-LLVM-OpenMP'
 foreach ($p in $lk) {
@@ -85,7 +81,6 @@ foreach ($p in $lk) {
 }
 # Smoke test: both servers must start from the pruned folders.
 Run "$stage\vendor\whisper\whisper-server.exe" @('--help') -Quiet
-Run "$stage\vendor\whisper\cuda\whisper-server.exe" @('--help') -Quiet
 Run "$stage\vendor\llama\llama-server.exe" @('--version') -Quiet
 Write-Host 'pruned servers start ok'
 

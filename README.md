@@ -17,7 +17,7 @@ An open-source desktop agent in Rust that reads the screen, points, clicks and t
 ## What it does
 
 - **Pill at the top of the screen:** shows the current step, the last steps and a Stop button.
-- **Text or voice:** `Ctrl+Space` opens the input, `Ctrl+Alt+Space` starts dictation. Speech to text runs on your PC.
+- **Text or voice:** `Ctrl+Space` opens the input, `Ctrl+Alt+Space` starts dictation. Dictation runs on your PC.
 - **Built-in commands:** open apps, Windows settings pages and folders with no AI model. See [docs/commands.md](docs/commands.md).
 - **Your choice of model:** a ChatGPT sign-in, an API key or a local model.
 - **Approvals:** Glint asks before risky actions. Press `Esc` twice to stop.
@@ -30,9 +30,14 @@ The local model is small. Use a cloud model for long or unfamiliar tasks.
 
 ## Privacy
 
-- With a cloud provider, your task, the list of controls and screenshots go to that provider.
-- Password fields are blacked out in screenshots.
-- API keys are stored in Windows Credential Manager.
+- With a cloud provider, your task, the names of controls and screenshots go to that provider.
+- Live voice also sends microphone audio and pictures of your screen to the provider while the session is on.
+- Password fields are blacked out in screenshots. Other private content on the screen can be visible.
+- Dictation runs on your PC. If the local speech program does not start, Glint uses Windows speech, which can use Microsoft online speech recognition.
+- Glint asks GitHub for a new version at most one time each day. You can turn this off in Settings.
+- API keys are stored in Windows Credential Manager. Glint has no telemetry.
+
+Details: [privacy policy](PRIVACY.md) and [terms of use](TERMS.md). Both are drafts until the owner approves them.
 
 ## Build from source
 
@@ -63,4 +68,8 @@ To run without the installer: `cargo run -p glint-app`.
 
 ## Credits and licence
 
-Icons are from [Hugeicons](https://hugeicons.com). Released under the [MIT licence](LICENSE). Bundled third-party programs keep their own licences.
+Glint began as a Rust rewrite of Opensky (MIT). Released under the [MIT licence](LICENSE).
+
+Icons are from [Hugeicons](https://hugeicons.com) and [LobeHub](https://github.com/lobehub/lobe-icons). Bundled third-party software keeps its own licences. See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+Glint is an independent open-source project. It is not affiliated with, endorsed by or sponsored by OpenAI, Google or any other provider. Names and logos belong to their owners.
