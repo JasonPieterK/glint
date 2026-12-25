@@ -8,7 +8,7 @@
 | UI fidelity | Redraw the look from `design/tokens.json` (gradient #22365f to #101c3a, radius 22, 1px line #ffffff1f, motion 200/400/700 ms, ease cubic-bezier(.2,.8,.2,1)) | Pure Rust cannot reuse HTML and CSS. A close match, not pixel-identical. |
 | Windows API | `windows` crate (SendInput, UI Automation, GDI/DXGI capture, hotkey, layered windows) | Official bindings for every system call. |
 | Screen capture | Windows Graphics Capture or DXGI through `windows-capture` | Fast. No ffmpeg. |
-| Audio | `cpal` capture. Local `whisper-server.exe` child process. Dictation uses it first; Windows speech is the fallback | Whisper large-v3-turbo on CUDA is more accurate and offline. |
+| Audio | `cpal` capture. Local `whisper-server.exe` child process. Dictation uses it first; Windows speech is the fallback | Whisper is offline. The installer has the CPU server and the base model. A source build can use large-v3-turbo on CUDA, which is more accurate. |
 | Network and AI | `tokio`, `reqwest`, `tokio-tungstenite` | Realtime and Live WebSockets. |
 | Secrets | Windows Credential Manager (`keyring`) or DPAPI | Encrypted by Windows for this user. |
 | OCR | `tesseract` or `ocrs` crate | Reads text on screen. |

@@ -1,6 +1,6 @@
 //! Minimal `Desktop` for the CLI on glint-win. glint-app had no shared one when this was written.
 //! No overlay here: badges and pointer labels do nothing. With `dry` set, input is logged and skipped.
-use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Rect, WindowInfo};
+use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Found, Rect, WindowInfo};
 use glint_win::{apps, capture, input, uia::Uia};
 use std::cell::RefCell;
 
@@ -73,6 +73,21 @@ impl Desktop for WinDesktop {
     fn screenshot(&self, monitor: usize) -> DResult<Vec<u8>> {
         capture::capture_monitor(monitor).map_err(e)
     }
+    fn glance(&self) -> Option<Vec<u8>> {
+        capture::glance(apps::foreground()?.rect)
+    }
+    fn window_titles(&self) -> Vec<String> {
+        apps::list_windows()
+            .into_iter()
+            .map(|w| format!("{} {}", w.title, w.process_name))
+            .collect()
+    }
+    fn front(&self) -> Option<isize> {
+        apps::foreground().map(|w| w.hwnd)
+    }
+    fn focus(&self, window: isize) {
+        glint_win::shell::set_foreground(window);
+    }
     fn crop(&self, r: Rect) -> DResult<Vec<u8>> {
         capture::capture_crop(win_rect(r)).map_err(e)
     }
@@ -86,6 +101,10 @@ impl Desktop for WinDesktop {
     }
     fn controls(&self) -> DResult<Vec<Control>> {
         let hwnd = apps::foreground().ok_or("No front window.")?.hwnd;
+        // reading a hung program would block the agent
+        if apps::is_hung(hwnd) {
+            return Err("The front program does not answer.".into());
+        }
         let nodes = with_uia(|u| u.snapshot(hwnd))?;
         Ok(nodes
             .into_iter()
@@ -98,6 +117,12 @@ impl Desktop for WinDesktop {
                 selected: n.selected,
             })
             .collect())
+    }
+    fn focused(&self) -> Option<Found> {
+        glint_win::uia::focused()
+    }
+    fn element_at(&self, x: i32, y: i32) -> Option<Found> {
+        glint_win::uia::element_at(x, y)
     }
     fn invoke(&self, id: &str) -> DResult<()> {
         if self.skip(format!("invoke {id}")) {

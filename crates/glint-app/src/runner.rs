@@ -10,7 +10,8 @@ use glint_core::agent::{Agent, AgentConfig, Outcome, Status, settle};
 use glint_core::commands::Command;
 use glint_core::config::{AskBefore, Config};
 use glint_core::desktop::Desktop;
-use glint_core::safety::{Risk, StopFlag, UiHooks};
+use glint_core::errors::{CRASH, GlintError, STOPPED};
+use glint_core::safety::{Risk, StopFlag, Told, UiHooks};
 use glint_core::workflows::{Store, Workflow, WorkflowCmd, replay};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -25,13 +26,15 @@ pub enum UiEv {
     Ask(String, oneshot::Sender<String>),
     Done {
         text: String,
+        /// The code of an error, else empty.
+        code: String,
         outcome: Option<Outcome>,
         need_settings: bool,
         /// The job stopped or an error ended it.
         failed: bool,
     },
-    /// A timer ran out.
-    Alert(String),
+    /// A timer ran out or a setting has a problem: the text and the error code, if any.
+    Alert(String, String),
 }
 
 pub enum Job {
@@ -60,6 +63,7 @@ impl Drop for Asking {
 #[derive(Clone)]
 pub struct Hooks {
     pub stop: StopFlag,
+    pub told: Told,
     tx: Sender<UiEv>,
     ctx: egui::Context,
     /// Answer every question with yes.
@@ -70,6 +74,7 @@ impl Hooks {
     pub fn new(tx: Sender<UiEv>, ctx: egui::Context) -> Self {
         Self {
             stop: StopFlag::default(),
+            told: Told::default(),
             tx,
             ctx,
             yes: false,
@@ -89,6 +94,9 @@ impl UiHooks for Hooks {
     }
     fn status(&self, text: &str) {
         self.send(UiEv::Status(text.to_string()));
+    }
+    fn told(&self) -> Option<&Told> {
+        Some(&self.told)
     }
     fn approval_open(&self) -> bool {
         OPEN_APPROVALS.load(Ordering::SeqCst) > 0
@@ -121,6 +129,8 @@ enum Msg {
     Run(Job, Box<Config>, Hooks),
     /// Settings changed: stop a local model that is not needed any more.
     Trim(Box<Config>),
+    /// The text box is open: a task will probably follow.
+    Warm(Box<Config>),
     Quit,
 }
 
@@ -151,6 +161,10 @@ impl Runner {
         let _ = self.tx.send(Msg::Trim(Box::new(cfg)));
     }
 
+    pub fn warm(&self, cfg: Config) {
+        let _ = self.tx.send(Msg::Warm(Box::new(cfg)));
+    }
+
     /// Drop the provider (which stops llama-server). Set the stop flag of a running job first.
     pub fn quit(&self) {
         let _ = self.tx.send(Msg::Quit);
@@ -162,12 +176,15 @@ impl Runner {
     }
 }
 
-pub(crate) type Cached = Option<(String, Box<dyn Provider>)>;
+/// Shared with the task that opens its connection early.
+pub(crate) type Cached = Option<(String, Arc<dyn Provider>)>;
 /// The small model of the hybrid router, kept loaded between jobs.
 type Local = Option<(String, LazyProvider)>;
 
 fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        // the one thread keeps a connection alive while this one waits for a job
+        .worker_threads(1)
         .enable_all()
         .build()
     else {
@@ -185,23 +202,69 @@ fn work(rx: Receiver<Msg>, desktop: Arc<AppDesktop>) {
                 trim(&cfg, &mut provider, &mut local);
                 continue;
             }
+            Msg::Warm(cfg) => {
+                let work = std::panic::AssertUnwindSafe(|| rt.block_on(warm(&cfg, &mut provider)));
+                if std::panic::catch_unwind(work).is_err() {
+                    let _guard = rt.enter();
+                    provider = None;
+                }
+                continue;
+            }
             Msg::Quit => break,
         };
-        {
-            let _guard = rt.enter();
+        let work = async {
             trim(&cfg, &mut provider, &mut local);
-        }
-        let done = rt.block_on(async {
-            tokio::select! {
-                d = run(job, &cfg, &hooks, &desktop, &mut provider, &mut local) => d,
-                _ = stopped(&hooks.stop) => ended(s(&cfg.language, "pill.stopped"), true),
+            run(job, &cfg, &hooks, &desktop, &mut provider, &mut local).await
+        };
+        let done = match finish(&rt, &hooks.stop, &cfg.language, work) {
+            Some(done) => done,
+            None => {
+                // the panic may have left them half changed
+                let _guard = rt.enter();
+                (provider, local) = (None, None);
+                failed(
+                    GlintError::new(CRASH, "panic, see crash.log"),
+                    &cfg.language,
+                )
             }
-        });
+        };
         hooks.send(done);
     }
     // the provider owns child processes; drop it inside the runtime
     let _guard = rt.enter();
     drop((provider, local));
+}
+
+/// Run one job until it ends or the user stops it. None when it panicked.
+fn finish(
+    rt: &tokio::runtime::Runtime,
+    stop: &StopFlag,
+    lang: &str,
+    job: impl Future<Output = UiEv>,
+) -> Option<UiEv> {
+    // a blocking child process holds this thread, so `stopped` below cannot run meanwhile
+    let flag = stop.clone();
+    glint_win::ps::set_stop(Some(Box::new(move || flag.is_set())));
+    let text = || ended(s(lang, "pill.stopped"), true);
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            tokio::select! {
+                d = job => d,
+                _ = stopped(stop) => text(),
+            }
+        })
+    }))
+    .ok();
+    glint_win::ps::set_stop(None);
+    match done {
+        // a child process that Stop killed comes back as an error of the job
+        Some(UiEv::Done {
+            failed: true,
+            outcome: None,
+            ..
+        }) if stop.is_set() => Some(text()),
+        done => done,
+    }
 }
 
 /// A cloud provider without hybrid keeps no llama-server running.
@@ -235,8 +298,25 @@ fn ended(text: impl Into<String>, failed: bool) -> UiEv {
     UiEv::Done {
         failed,
         text: text.into(),
+        code: String::new(),
         outcome: None,
         need_settings: false,
+    }
+}
+
+/// The end of a job with an error. The cause goes to the log only.
+fn failed(e: impl Into<GlintError>, lang: &str) -> UiEv {
+    let e = e.into();
+    crate::actionlog::error("ended", &e);
+    if e.id() == STOPPED {
+        return ended(s(lang, "pill.stopped"), true);
+    }
+    UiEv::Done {
+        failed: true,
+        text: e.text(lang),
+        code: e.id().into(),
+        outcome: None,
+        need_settings: e.in_settings(),
     }
 }
 
@@ -259,7 +339,7 @@ async fn run(
     let ended_with = match job {
         Job::Local(cmds) => match local_commands(&cmds, cfg, hooks, desktop).await {
             Ok(text) => done(text),
-            Err(e) => ended(e, true),
+            Err(e) => failed(e, &cfg.language),
         },
         Job::Message(m) => {
             let agent = Agent::new(AgentConfig {
@@ -268,21 +348,28 @@ async fn run(
                 language: cfg.language.clone(),
                 autonomous: cfg.autonomous,
                 skip_delete_confirm: cfg.skip_delete_confirm,
+                speed: cfg.action_speed,
                 ..Default::default()
             });
             let out = agent.send_message(&m, desktop, hooks).await;
-            ended(out.text, out.status != Status::Done)
+            match out.status {
+                Status::Done => done(out.text),
+                _ => failed(out.text, &cfg.language),
+            }
         }
         Job::Tool(tool) => match crate::tools::job(tool, cfg, hooks, desktop, provider).await {
             Ok(text) => done(text),
-            Err(e) => ended(e, true),
+            Err(e) => failed(e, &cfg.language),
         },
-        Job::Workflow(wf, last) => done(workflow(wf, last, cfg, hooks, desktop).await),
+        Job::Workflow(wf, last) => match workflow(wf, last, cfg, hooks, desktop).await {
+            Ok(text) => done(text),
+            Err(e) => failed(e, &cfg.language),
+        },
         Job::Agent(goal) => agent(goal, cfg, hooks, desktop, provider, local).await,
     };
-    if let UiEv::Done { failed, text, .. } = &ended_with {
-        // a good reply can hold clipboard or file text, so only an error is written out
-        crate::actionlog::note("ended", if *failed { text } else { "ok" });
+    // a good reply can hold clipboard or file text, so only `failed` writes a text
+    if let UiEv::Done { failed: false, .. } = &ended_with {
+        crate::actionlog::note("ended", "ok");
     }
     ended_with
 }
@@ -306,7 +393,7 @@ pub(crate) async fn local_commands(
             &cfg.language,
             cfg.skip_delete_confirm,
             cfg.autonomous,
-            false,
+            None,
         )
         .await;
         text = match out {
@@ -320,7 +407,7 @@ pub(crate) async fn local_commands(
             Err(e) => return Err(e),
         };
         if i + 1 < cmds.len()
-            && let Err(e) = settle(cmd, desktop, before, hooks.stop()).await
+            && let Err(e) = settle(cmd, desktop, before, hooks.stop(), cfg.action_speed).await
         {
             return Err(e);
         }
@@ -345,16 +432,19 @@ async fn workflow(
     cfg: &Config,
     hooks: &Hooks,
     desktop: &dyn Desktop,
-) -> String {
+) -> Result<String, GlintError> {
     let lang = cfg.language.as_str();
+    let missing = |name: &str| GlintError::from(format!("No workflow named {name}."));
     let store = Store::new(&config::data_dir().join("workflows"));
-    match cmd {
+    Ok(match cmd {
         WorkflowCmd::Save(name) => match last.and_then(|o| Workflow::from_outcome(&name, &o)) {
-            Some(w) => store.save(&w).map_or_else(
-                |e| e.to_string(),
-                |_| sf(lang, "saved_wf", &[("name", &w.name)]),
-            ),
-            None => s(lang, "wf_none"),
+            Some(w) => {
+                store
+                    .save(&w)
+                    .map_err(|e| GlintError::new("GL-WFL-009", e.to_string()))?;
+                sf(lang, "saved_wf", &[("name", &w.name)])
+            }
+            None => return Err("Nothing to save yet. Finish a task first.".into()),
         },
         WorkflowCmd::List => {
             let names = store.list();
@@ -364,29 +454,18 @@ async fn workflow(
                 sf(lang, "wf_list", &[("names", &names.join(", "))])
             }
         }
-        WorkflowCmd::Delete(name) => sf(
-            lang,
-            if store.delete(&name) {
-                "wf_deleted"
-            } else {
-                "wf_missing"
-            },
-            &[("name", &name)],
-        ),
+        WorkflowCmd::Delete(name) if store.delete(&name) => {
+            sf(lang, "wf_deleted", &[("name", &name)])
+        }
+        WorkflowCmd::Delete(name) => return Err(missing(&name)),
         WorkflowCmd::Next(name, item) => {
-            let Some(w) = store.load(&name) else {
-                return sf(lang, "wf_missing", &[("name", &name)]);
-            };
+            let w = store.load(&name).ok_or_else(|| missing(&name))?;
             let tries = glint_core::teach::TRIES;
-            match glint_core::teach::replay(&w.taught, item, desktop, hooks, lang, tries).await {
-                Ok(()) => s(lang, "wf_done"),
-                Err(e) => e,
-            }
+            glint_core::teach::replay(&w.taught, item, desktop, hooks, lang, tries).await?;
+            s(lang, "wf_done")
         }
         WorkflowCmd::Run(name) => {
-            let Some(w) = store.load(&name) else {
-                return sf(lang, "wf_missing", &[("name", &name)]);
-            };
+            let w = store.load(&name).ok_or_else(|| missing(&name))?;
             // replay skips the per-step approvals, so ask once
             let q = sf(
                 lang,
@@ -394,9 +473,9 @@ async fn workflow(
                 &[("name", &w.name), ("n", &w.steps.len().to_string())],
             );
             if !cfg.autonomous && !hooks.approve(&q, Risk::Run).await {
-                return s(lang, "error.declined");
+                return Err(s(lang, "error.declined").into());
             }
-            match replay(
+            replay(
                 &w,
                 desktop,
                 cfg.display_index,
@@ -404,17 +483,21 @@ async fn workflow(
                 cfg.skip_delete_confirm,
                 lang,
             )
-            .await
-            {
-                Ok(()) => s(lang, "wf_done"),
-                Err(e) => e,
-            }
+            .await?;
+            s(lang, "wf_done")
         }
-    }
+    })
 }
 
 pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     let id = crate::settings::provider_id(&cfg.provider).ok_or("Pick a provider in Settings.")?;
+    // tasks, tools and the early connection all come through here
+    if !config::may_send(cfg) {
+        let name = config::service_name(cfg);
+        return Err(format!(
+            "Glint needs your agreement before it sends data to {name}."
+        ));
+    }
     let opt = |v: &str| (!v.trim().is_empty()).then(|| v.trim().to_string());
     let local = if id == glint_ai::ProviderId::Local {
         Some(serde_json::from_value(config::local_json(cfg)?).map_err(|e| e.to_string())?)
@@ -436,6 +519,49 @@ pub(crate) fn provider_config(cfg: &Config) -> Result<ProviderConfig, String> {
     })
 }
 
+/// Build the provider unless the last job left the same one.
+pub(crate) async fn connect(cfg: &ProviderConfig, provider: &mut Cached) -> glint_ai::Result<()> {
+    let key = serde_json::to_string(cfg).unwrap_or_default();
+    if provider.as_ref().is_none_or(|(k, _)| *k != key) {
+        *provider = None;
+        *provider = Some((key, ProviderRegistry::build(cfg).await?.into()));
+    }
+    Ok(())
+}
+
+fn agent_for(cfg: &Config) -> Agent {
+    Agent::new(AgentConfig {
+        ask_before: ask_level(cfg),
+        display: cfg.display_index,
+        language: cfg.language.clone(),
+        autonomous: cfg.autonomous,
+        secret_names: crate::vault::list(),
+        secret_question: s(&cfg.language, "secret_q"),
+        instructions: cfg.instructions.clone(),
+        hybrid: cfg.hybrid_on(),
+        local_loop: cfg.local_loop,
+        free_commands: cfg.free_commands,
+        skip_delete_confirm: cfg.skip_delete_confirm,
+        speed: cfg.action_speed,
+        ..Default::default()
+    })
+}
+
+/// Open the connection to a cloud model. A failure is silent: the task reports it.
+async fn warm(cfg: &Config, provider: &mut Cached) {
+    let Ok(pcfg) = provider_config(cfg) else {
+        return;
+    };
+    if pcfg.id == glint_ai::ProviderId::Local || connect(&pcfg, provider).await.is_err() {
+        return;
+    }
+    if let Some((_, p)) = provider {
+        let (agent, p) = (agent_for(cfg), p.clone());
+        // a task that starts meanwhile does not wait for this
+        tokio::spawn(async move { agent.warm(p.as_ref()).await });
+    }
+}
+
 async fn agent(
     goal: String,
     cfg: &Config,
@@ -445,28 +571,24 @@ async fn agent(
     local: &mut Local,
 ) -> UiEv {
     let lang = cfg.language.as_str();
-    let failed = |text: String| UiEv::Done {
-        text,
-        outcome: None,
-        need_settings: true,
-        failed: true,
+    // the provider does not work: its settings are one click away
+    let no_provider = |e: GlintError| {
+        let mut ev = failed(e, lang);
+        if let UiEv::Done { need_settings, .. } = &mut ev {
+            *need_settings = true;
+        }
+        ev
     };
     let pcfg = match provider_config(cfg) {
         Ok(p) => p,
-        Err(e) => return failed(e),
+        Err(e) => return no_provider(e.into()),
     };
-    let key = serde_json::to_string(&pcfg).unwrap_or_default();
-    if provider.as_ref().is_none_or(|(k, _)| *k != key) {
-        *provider = None;
-        hooks.status(&s(lang, "pill.thinking"));
-        match ProviderRegistry::build(&pcfg).await {
-            Ok(p) => *provider = Some((key, p)),
-            Err(glint_ai::Error::MissingKey(_)) => return failed(s(lang, "add_key")),
-            Err(e) => return failed(e.to_string()),
-        }
+    hooks.status(&s(lang, "pill.thinking"));
+    if let Err(e) = connect(&pcfg, provider).await {
+        return no_provider(e.into());
     }
     let Some((_, p)) = provider.as_ref() else {
-        return failed(s(lang, "error.generic"));
+        return no_provider("No model.".into());
     };
     let hybrid = cfg.hybrid_on();
     let lcfg = config::local_json(cfg)
@@ -482,37 +604,28 @@ async fn agent(
     if local.as_ref().is_none_or(|(k, _)| *k != lkey) {
         *local = lcfg.map(|c| (lkey, LazyProvider::new(c)));
     }
-    let agent = Agent::new(AgentConfig {
-        ask_before: ask_level(cfg),
-        display: cfg.display_index,
-        language: cfg.language.clone(),
-        autonomous: cfg.autonomous,
-        secret_names: crate::vault::list(),
-        secret_question: s(lang, "secret_q"),
-        instructions: cfg.instructions.clone(),
-        hybrid,
-        local_loop: cfg.local_loop,
-        free_commands: cfg.free_commands,
-        skip_delete_confirm: cfg.skip_delete_confirm,
-        ..Default::default()
-    });
+    let agent = agent_for(cfg);
     let small = local.as_ref().map(|(_, l)| l as &dyn Provider);
     let out = agent
         .run_with_local(&goal, p.as_ref(), small, desktop, hooks)
         .await;
+    for (i, turn) in p.take_turns().iter().enumerate() {
+        desktop.timing(&format!("model turn={} {turn}", i + 1));
+    }
     let used = format!("{}{}", cfg.provider, if hybrid { "+local" } else { "" });
     desktop.log_tokens(out.tokens, &out.tiers, &used);
-    let text = out.text.clone();
     if out.status == Status::Failed {
         // a broken connection or dead local server: build the provider again next time
         *provider = None;
     }
-    UiEv::Done {
-        text,
-        failed: out.status != Status::Done,
-        outcome: Some(out),
-        need_settings: false,
+    let mut ev = match out.status {
+        Status::Done => done(&out.text),
+        _ => failed(out.text.as_str(), lang),
+    };
+    if let UiEv::Done { outcome, .. } = &mut ev {
+        *outcome = Some(out);
     }
+    ev
 }
 
 #[cfg(test)]
@@ -525,6 +638,71 @@ mod tests {
             .build()
             .unwrap()
             .block_on(f)
+    }
+
+    #[test]
+    fn a_panic_or_a_stopped_child_leaves_the_runner_ready() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let text = |ev: Option<UiEv>| match ev {
+            Some(UiEv::Done { text, failed, .. }) => Some((text, failed)),
+            _ => None,
+        };
+        let stop = StopFlag::default();
+        let bad = finish(&rt, &stop, "en", async { panic!("test panic") });
+        assert!(bad.is_none());
+        let good = || finish(&rt, &stop, "en", async { done("fine") });
+        assert_eq!(text(good()), Some(("fine".into(), false)));
+
+        let flag = stop.clone();
+        let user = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            flag.request();
+            std::time::Instant::now()
+        });
+        let blocked = finish(&rt, &stop, "en", async {
+            match glint_win::ps::run("Start-Sleep 30") {
+                Ok(t) => done(t),
+                Err(e) => ended(e.message(), true),
+            }
+        });
+        let took = user.join().unwrap().elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert_eq!(text(blocked), Some(("Stopped".into(), true)));
+        stop.clear();
+        assert_eq!(text(good()), Some(("fine".into(), false)));
+    }
+
+    #[test]
+    fn an_error_has_a_code_and_a_stop_has_none() {
+        let parts = |ev| match ev {
+            UiEv::Done {
+                text,
+                code,
+                need_settings,
+                failed: true,
+                ..
+            } => (text, code, need_settings),
+            _ => panic!("not an error"),
+        };
+        let (text, code, settings) = parts(failed("Check your OpenAI API key.", "en"));
+        assert_eq!((code.as_str(), settings), ("GL-KEY-002", true));
+        assert!(text.contains("refused the API key") && text.contains("Settings"));
+        let (text, code, _) = parts(failed("Stopped.", "en"));
+        assert_eq!((text.as_str(), code.as_str()), ("Stopped", ""));
+    }
+
+    #[test]
+    fn nothing_connects_without_consent() {
+        let mut cfg = Config::default();
+        assert!(provider_config(&cfg).is_err());
+        let mut provider: Cached = None;
+        block(warm(&cfg, &mut provider));
+        assert!(provider.is_none());
+        cfg.consent.push("openai".into());
+        assert!(provider_config(&cfg).is_ok());
     }
 
     #[test]

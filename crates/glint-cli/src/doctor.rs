@@ -1,5 +1,6 @@
 //! `doctor`: read-only diagnostics. Nothing here changes settings or sends input.
 use glint_core::config::Config;
+use glint_core::errors::{GlintError, UNKNOWN};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -274,19 +275,45 @@ pub fn run(cfg_path: &Path, c: &Config, force: bool) -> Vec<Check> {
     ]
 }
 
-pub fn table(checks: &[Check]) -> String {
+/// The error of a failed check.
+fn error(c: &Check) -> Option<GlintError> {
+    let id = match c.name {
+        _ if c.level != Level::Fail => return None,
+        "Displays" => "GL-WIN-005",
+        "Windows version" => "GL-WIN-017",
+        "Whisper exe" | "Whisper model" => "GL-LOC-003",
+        "Whisper start" => "GL-LOC-004",
+        "Llama exe" | "Llama model" => "GL-LOC-001",
+        "Llama start" => "GL-LOC-002",
+        _ => UNKNOWN,
+    };
+    Some(GlintError::new(id, c.detail.as_str()))
+}
+
+pub fn table(checks: &[Check], lang: &str) -> String {
     let w = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
     checks
         .iter()
-        .map(|c| format!("{:<4}  {:<w$}  {}\n", c.level.label(), c.name, c.detail))
+        .map(|c| {
+            let e = error(c).map_or(String::new(), |e| format!(". {} {}", e.next(lang), e.id()));
+            format!("{:<4}  {:<w$}  {}{e}\n", c.level.label(), c.name, c.detail)
+        })
         .collect()
 }
 
-pub fn json(checks: &[Check]) -> Value {
+pub fn json(checks: &[Check], lang: &str) -> Value {
     json!(
         checks
             .iter()
-            .map(|c| json!({"check": c.name, "status": c.level.label(), "detail": c.detail}))
+            .map(|c| {
+                let mut v = json!({"check": c.name, "status": c.level.label(), "detail": c.detail});
+                if let Some(e) = error(c) {
+                    v["code"] = json!(e.id());
+                    v["error"] = json!(e.message(lang));
+                    v["next"] = json!(e.next(lang));
+                }
+                v
+            })
             .collect::<Vec<_>>()
     )
 }

@@ -100,7 +100,7 @@ fn jpeg_b64(b: &[u8]) -> String {
 }
 
 /// `wss` always. Plain `ws` only for loopback or private hosts (local test servers).
-fn secure_or_local(url: &Url) -> bool {
+pub(crate) fn secure_or_local(url: &Url) -> bool {
     url.scheme() == "wss"
         || (url.scheme() == "ws"
             && url
@@ -437,7 +437,7 @@ pub(crate) fn gemini_decode(e: &Value) -> Vec<LiveEvent> {
 
 // ---- shared runtime ----
 
-type Socket =
+pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Result<Socket> {
@@ -460,12 +460,14 @@ async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Re
     match tokio::time::timeout(Duration::from_secs(10), connect).await {
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
-            Err(Error::Http(match r.status().as_u16() {
+            let status = r.status().as_u16();
+            let text = match status {
                 401 | 403 => "The key was refused for this live model.".into(),
                 402 => "The OpenRouter account has no credit left.".into(),
                 429 => "Too many requests or quota used up. Wait, then retry.".into(),
                 s => format!("The live connection was refused ({s})."),
-            }))
+            };
+            Err(Error::Status(status, text))
         }
         Ok(Err(_)) => Err(Error::Http(
             "Glint could not open the live connection. Are you online?".into(),
@@ -476,7 +478,7 @@ async fn open(url: Url, bearer: Option<&str>, title: Option<&'static str>) -> Re
     }
 }
 
-fn parse_frame(m: &Ws) -> Option<Value> {
+pub(crate) fn parse_frame(m: &Ws) -> Option<Value> {
     match m {
         Ws::Text(t) => serde_json::from_str(t.as_str()).ok(),
         // Gemini Live sends JSON in binary frames.

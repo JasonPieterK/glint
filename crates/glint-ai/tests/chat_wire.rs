@@ -134,12 +134,12 @@ async fn responses_streams_text_tools_and_replays_output() {
     assert_eq!(
         (
             b["store"].clone(),
-            b["instructions"].clone(),
+            b["input"][0]["content"][0]["text"].clone(),
             b["tools"][0]["name"].clone()
         ),
         (json!(false), json!("sys"), json!("desktop"))
     );
-    assert_eq!(b["input"][0]["content"][1]["type"], "input_image");
+    assert_eq!(b["input"][1]["content"][1]["type"], "input_image");
     assert_eq!(b["reasoning"]["effort"], "low");
 
     // The next request replays the reasoning item and answers the call.
@@ -149,8 +149,8 @@ async fn responses_streams_text_tools_and_replays_output() {
     again.messages.extend([a, Message::tool("call_1", "done")]);
     let _ = collect(p.chat(again).await.unwrap()).await;
     let b = mock.last().json();
-    assert_eq!(b["input"][1]["type"], "reasoning");
-    assert_eq!(b["input"][3]["type"], "function_call_output");
+    assert_eq!(b["input"][2]["type"], "reasoning");
+    assert_eq!(b["input"][4]["type"], "function_call_output");
 }
 
 #[tokio::test]

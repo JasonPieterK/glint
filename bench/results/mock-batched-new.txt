@@ -1,0 +1,1 @@
+mock-batched-new: 12/12 passed, 0 wrong actions, 3 model calls, 3236 est. input tokens, 14764 request bytes, 344.5 ms per step

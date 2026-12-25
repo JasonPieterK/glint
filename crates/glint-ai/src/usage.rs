@@ -1,7 +1,131 @@
-//! Request size and token estimates, for logs and the benchmark.
+//! Time and token figures of each turn, and estimates for logs and the benchmark.
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use futures_util::{StreamExt, stream::BoxStream};
 use serde_json::json;
 
-use crate::types::ChatRequest;
+use crate::error::Result;
+use crate::types::{ChatEvent, ChatRequest, Provider, ProviderId};
+
+/// Figures of one `chat` call. Times run from the call, in milliseconds. Holds no prompt text.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnStats {
+    /// Response headers or first WebSocket message. For ChatGPT, the first event.
+    pub first_byte_ms: Option<u64>,
+    /// First complete tool call.
+    pub first_call_ms: Option<u64>,
+    /// Last event read. Includes actions that ran while the reply streamed.
+    pub total_ms: u64,
+    pub input: u64,
+    /// The cached part of `input`. 0 when the counts are estimates.
+    pub cached: u64,
+    pub output: u64,
+    /// The provider sent no token counts for this turn.
+    pub estimated: bool,
+}
+
+impl std::fmt::Display for TurnStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |v: Option<u64>| v.map_or("-".into(), |v| v.to_string());
+        write!(
+            f,
+            "first_byte_ms={} first_call_ms={} total_ms={} in={} cached={} out={} counts={}",
+            ms(self.first_byte_ms),
+            ms(self.first_call_ms),
+            self.total_ms,
+            self.input,
+            self.cached,
+            self.output,
+            if self.estimated { "estimated" } else { "real" }
+        )
+    }
+}
+
+/// Turns kept until `take_turns`.
+const MAX_TURNS: usize = 100;
+
+/// A provider that measures each turn. The registry wraps every provider in one.
+pub struct Metered {
+    inner: Box<dyn Provider>,
+    turns: Mutex<VecDeque<Arc<Mutex<TurnStats>>>>,
+}
+
+impl Metered {
+    pub fn new(inner: Box<dyn Provider>) -> Self {
+        Self {
+            inner,
+            turns: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Metered {
+    fn id(&self) -> ProviderId {
+        self.inner.id()
+    }
+    fn is_local(&self) -> bool {
+        self.inner.is_local()
+    }
+    async fn chat(&self, req: ChatRequest) -> Result<BoxStream<'static, ChatEvent>> {
+        let start = Instant::now();
+        let ms = move || start.elapsed().as_millis() as u64;
+        let turn = Arc::new(Mutex::new(TurnStats {
+            input: estimate_tokens(&req),
+            estimated: true,
+            ..Default::default()
+        }));
+        {
+            let mut turns = self.turns.lock().unwrap();
+            turns.push_back(turn.clone());
+            if turns.len() > MAX_TURNS {
+                turns.pop_front();
+            }
+        }
+        let reply = self.inner.chat(req).await;
+        turn.lock().unwrap().total_ms = ms();
+        let reply = reply?;
+        // Codex confirms a request before the model answers, so there only an event counts.
+        if self.id() != ProviderId::Chatgpt {
+            turn.lock().unwrap().first_byte_ms = Some(ms());
+        }
+        let mut chars = 0;
+        let watched = reply.inspect(move |e| {
+            let mut t = turn.lock().unwrap();
+            t.total_ms = ms();
+            t.first_byte_ms.get_or_insert(ms());
+            match e {
+                ChatEvent::TextDelta(s) => chars += s.len(),
+                ChatEvent::ToolCall(c) => {
+                    t.first_call_ms.get_or_insert(ms());
+                    chars += c.name.len() + c.arguments.to_string().len();
+                }
+                ChatEvent::Usage {
+                    input,
+                    cached,
+                    output,
+                } => {
+                    (t.input, t.cached, t.output) = (*input, *cached, *output);
+                    t.estimated = false;
+                }
+                _ => {}
+            }
+            if t.estimated {
+                t.output = chars as u64 / 4;
+            }
+        });
+        Ok(watched.boxed())
+    }
+    async fn warm(&self, req: ChatRequest) {
+        self.inner.warm(req).await;
+    }
+    fn take_turns(&self) -> Vec<TurnStats> {
+        let turns = std::mem::take(&mut *self.turns.lock().unwrap());
+        turns.iter().map(|t| t.lock().unwrap().clone()).collect()
+    }
+}
 
 /// Width and height from a JPEG header.
 pub fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {

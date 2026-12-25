@@ -1,17 +1,21 @@
 //! The agent loop: look at the screen, ask the model, run its tool calls, repeat.
 use crate::commands::{self, Command, Target};
-use crate::config::AskBefore;
+use crate::config::{ActionSpeed, AskBefore};
 use crate::desktop::{Badge, Button, Control, Desktop, NOT_CLICKED, Rect, WindowInfo};
 use crate::i18n::t;
 use crate::router;
+use crate::router::Look;
 use crate::safety::{
-    Risk, StopFlag, UiHooks, classify, classify_in, confirm_destructive, needs_approval,
+    Risk, SCREEN_IS_DATA, StopFlag, Told, UiHooks, classify, classify_in, confirm_destructive,
+    is_browser, is_foreign_url, needs_approval,
 };
 use crate::small;
 use crate::tools;
-use futures_util::StreamExt;
+use futures_util::future::{Either, select};
+use futures_util::{StreamExt, stream, stream::BoxStream};
 use glint_ai::{ChatEvent, ChatRequest, Message, Provider, Role, ToolCall, estimate_tokens};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const SYSTEM: &str = "You control a Windows computer for the user. \
 Each turn you get a numbered list of controls, usually with a screenshot. Use the tools. \
@@ -56,6 +60,7 @@ pub struct AgentConfig {
     pub local_loop: bool,
     /// The user turned off the question before delete or close.
     pub skip_delete_confirm: bool,
+    pub speed: ActionSpeed,
 }
 
 impl Default for AgentConfig {
@@ -70,6 +75,7 @@ impl Default for AgentConfig {
             hybrid: false,
             local_loop: false,
             skip_delete_confirm: false,
+            speed: ActionSpeed::default(),
             secret_names: Vec::new(),
             instructions: String::new(),
             secret_question: "Type saved secret {names} into {app}?".into(),
@@ -101,6 +107,8 @@ pub struct Outcome {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tokens {
     pub input: u64,
+    /// The part of `input` that the provider read from its prompt cache.
+    pub cached: u64,
     pub output: u64,
     /// True when at least one request had no count from the provider.
     pub estimated: bool,
@@ -231,6 +239,58 @@ pub fn target_name(
             Target::Name(n) => Some(n.clone()),
             _ => None,
         },
+    }
+}
+
+const FOCUS_SETTLES: Duration = Duration::from_millis(150);
+
+/// Risk of a command on the screen as it is now, and the name of what it reaches.
+pub fn judge(
+    cmd: &Command,
+    d: &dyn Desktop,
+    controls: &[Control],
+    display: usize,
+    front: &WindowInfo,
+) -> (Risk, String) {
+    let listed = cmd
+        .target()
+        .and_then(|t| target_name(t, d, controls, display));
+    let on = match cmd {
+        Command::Press(_) => d.focused(),
+        Command::Type(t) if is_browser(&front.app) || t.contains(['\n', '\r']) => d.focused(),
+        _ => match cmd.target() {
+            Some(t @ Target::Pos(..)) => resolve(t, d, controls, display)
+                .ok()
+                .and_then(|h| d.element_at(h.x, h.y)),
+            _ => None,
+        },
+    };
+    let mut on = on;
+    let mut risk = classify_in(cmd, listed.as_deref(), on.as_ref(), front);
+    // a browser moves the focus a moment after the click into a field
+    if risk != Risk::Other && is_browser(&front.app) && matches!(cmd, Command::Type(_)) {
+        std::thread::sleep(FOCUS_SETTLES);
+        on = d.focused();
+        risk = classify_in(cmd, listed.as_deref(), on.as_ref(), front);
+    }
+    let name = on.map(|f| f.name).filter(|n| !n.trim().is_empty());
+    (risk, name.or(listed).unwrap_or_default())
+}
+
+/// The step in an approval question. `reached` is added when the line does not name it.
+pub fn step_text(cmd: &Command, reached: &str) -> String {
+    let line = cmd.to_line().unwrap_or_default();
+    let name: String = reached
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    match name.trim() {
+        "" => line,
+        n if line.contains(n) => line,
+        n => format!("{line} ({n})"),
     }
 }
 
@@ -436,26 +496,82 @@ fn is_window_of(name: &str, w: &WindowInfo) -> bool {
     }
 }
 
+/// The parts of a turn that the action log times.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Part {
+    Controls,
+    Capture,
+    Model,
+    Recheck,
+    /// Holds the time an approval or a typing user takes.
+    Act,
+    Settle,
+}
+
+/// Adds up the time of each part of one turn. It writes its line when dropped, so a turn that Stop
+/// or an error ends is in the log too.
+pub(crate) struct Clock<'a> {
+    d: &'a dyn Desktop,
+    turn: usize,
+    spent: [Duration; 6],
+    open: Option<(Part, Instant)>,
+}
+
+impl<'a> Clock<'a> {
+    pub(crate) fn new(d: &'a dyn Desktop, turn: usize) -> Self {
+        Self {
+            d,
+            turn,
+            spent: Default::default(),
+            open: None,
+        }
+    }
+    /// End the part that runs and begin `part`.
+    pub(crate) fn start(&mut self, part: Part) {
+        self.end();
+        self.open = Some((part, Instant::now()));
+    }
+    pub(crate) fn end(&mut self) {
+        if let Some((part, at)) = self.open.take() {
+            self.spent[part as usize] += at.elapsed();
+        }
+    }
+}
+
+impl Drop for Clock<'_> {
+    fn drop(&mut self) {
+        self.end();
+        let [controls, capture, model, recheck, act, settle] = self.spent.map(|t| t.as_millis());
+        self.d.timing(&format!(
+            "time turn={} controls={controls} capture={capture} model={model} recheck={recheck} act={act} settle={settle} ms",
+            self.turn
+        ));
+    }
+}
+
 /// After a chain step, wait until what it opened is in front, so the next step lands there.
 pub async fn settle(
     cmd: &Command,
     d: &dyn Desktop,
     before: Option<WindowInfo>,
     stop: &StopFlag,
+    speed: ActionSpeed,
 ) -> Result<(), String> {
+    speed.rest().await;
     let name = match cmd {
         Command::Open(n) | Command::OpenIn(n, _) => n.as_str(),
         Command::OpenUrl(_) => "",
         _ => {
-            hold_still(d, 1000).await;
+            hold_still(d, speed.limit(1000)).await;
             return Ok(());
         }
     };
+    let start = Instant::now();
     let id = |w: &WindowInfo| (w.app.clone(), w.title.clone());
     let before = before.as_ref().map(id);
     let mut last = None;
-    for tick in 0..50 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    while start.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
         if stop.is_set() {
             return Ok(());
         }
@@ -466,8 +582,9 @@ pub async fn settle(
             || now.as_ref().is_some_and(|w| is_window_of(name, w));
         let changed = key.is_some() && key != before && key == last && right;
         // already in front: nothing changes, so go on after 3 seconds
-        if changed || tick >= 15 && now.as_ref().is_some_and(|w| is_window_of(name, w)) {
-            hold_still(d, 1500).await;
+        let waited = start.elapsed() >= Duration::from_secs(3);
+        if changed || waited && now.as_ref().is_some_and(|w| is_window_of(name, w)) {
+            hold_still(d, speed.limit(1500)).await;
             return Ok(());
         }
         last = key;
@@ -477,15 +594,8 @@ pub async fn settle(
 
 /// Return once two looks in a row are equal, or after `max_ms`.
 async fn hold_still(d: &dyn Desktop, max_ms: u64) {
-    let mut last = router::screen(d);
-    for _ in 0..max_ms / 200 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let now = router::screen(d);
-        if now == last {
-            return;
-        }
-        last = now;
-    }
+    let limit = Instant::now() + Duration::from_millis(max_ms);
+    router::hold_still(d, Look::new(d), limit).await;
 }
 
 /// Run a local command: read the controls first, then `exec`.
@@ -574,11 +684,42 @@ pub(crate) fn left_app(lock: &Lock, d: &dyn Desktop) -> bool {
         .is_some_and(|l| d.foreground().map(|w| window_id(&w)).ok().as_ref() != Some(l))
 }
 
+/// The lock on the window that Glint's own click on `clicked`, sent at `at`, brought to the
+/// front. None when the user may have changed the window, or when the click closed or hid the old
+/// one: what then shows was not opened by the task.
+pub(crate) fn follow(lock: &Lock, d: &dyn Desktop, clicked: &str, at: Instant) -> Option<Lock> {
+    // a Windows sign-in or permission prompt is for the user only
+    const NEVER: &[&str] = &["credentialuibroker.exe", "consent.exe", "lockapp.exe"];
+    let (from, _) = lock.as_ref()?;
+    let front = d.foreground().ok()?;
+    let to = window_id(&front);
+    let first = small::words(clicked).into_iter().next().unwrap_or_default();
+    let still_open = || {
+        d.window_titles()
+            .iter()
+            .any(|w| w.to_lowercase().ends_with(from.as_str()))
+    };
+    // our own mouse click counts as input too, at a clock that ticks each 16 ms
+    let since = at.elapsed().saturating_sub(Duration::from_millis(50));
+    let ours = left_app(lock, d)
+        && !to.0.is_empty()
+        && !NEVER.contains(&to.0.as_str())
+        && !WINDOW_BUTTONS.contains(&first.as_str())
+        && since < FOLLOW
+        && still_open()
+        && !d.user_input_since(since.as_millis() as u64);
+    ours.then_some(Some(to))
+}
+
+/// How long after a click a new window can still be its effect.
+const FOLLOW: Duration = Duration::from_secs(10);
+
+const WINDOW_BUTTONS: &[&str] = &[
+    "minimize", "minimise", "maximize", "maximise", "restore", "close",
+];
+
 /// Title bar, sidebar and account buttons: offered only when the goal names them.
 pub(crate) fn off_goal(goal: &str, name: &str) -> bool {
-    const FIRST: &[&str] = &[
-        "minimize", "minimise", "maximize", "maximise", "restore", "close",
-    ];
     const ANY: &[&str] = &[
         "sidebar", "profile", "account", "accounts", "profil", "akun", "guest", "tamu",
     ];
@@ -587,11 +728,38 @@ pub(crate) fn off_goal(goal: &str, name: &str) -> bool {
     let said = |w: &str| goal.iter().any(|g| g == w);
     let first = name
         .first()
-        .is_some_and(|f| FIRST.contains(&f.as_str()) && !said(f));
+        .is_some_and(|f| WINDOW_BUTTONS.contains(&f.as_str()) && !said(f));
     first || name.iter().any(|w| ANY.contains(&w.as_str()) && !said(w))
 }
 
-pub(crate) const MOVED: &str = "The front window changed. Nothing was sent. Look again.";
+/// True while an instruction of the user waits.
+fn told(hooks: &dyn UiHooks) -> bool {
+    hooks.told().is_some_and(Told::waiting)
+}
+
+/// The result of `work`, or None as soon as an instruction of the user waits.
+pub(crate) async fn unless_told<T>(
+    hooks: &dyn UiHooks,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let said = std::pin::pin!(async {
+        while !told(hooks) {
+            match hooks.told() {
+                Some(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                None => std::future::pending().await,
+            }
+        }
+    });
+    // the first one wins when both are ready, so no call of an old reply runs after new words
+    match select(said, std::pin::pin!(work)).await {
+        Either::Left(_) => None,
+        Either::Right((done, _)) => Some(done),
+    }
+}
+
+pub(crate) const TOLD: &str = "Not run: the user gave a new instruction.";
+
+pub const MOVED: &str = "The front window changed. Nothing was sent. Look again.";
 
 pub(crate) fn front_app(d: &dyn Desktop) -> String {
     d.foreground().map(|w| w.app).unwrap_or_default()
@@ -643,6 +811,26 @@ impl Agent {
             tokio::time::sleep(Duration::from_millis(250)).await;
             waited += 250;
         }
+        self.wait_for_box(d, hooks).await
+    }
+
+    /// Wait while the text box of Glint is open during a task. The pill reports the box a moment
+    /// after it has the focus, and the app is in front again a moment after the box closed.
+    /// False when stopped meanwhile.
+    pub(crate) async fn wait_for_box(&self, d: &dyn Desktop, hooks: &dyn UiHooks) -> bool {
+        let Some(told) = hooks.told() else {
+            return !hooks.stop().is_set();
+        };
+        let mut late = 0;
+        let glint_in_front = || front_app(d).to_lowercase().starts_with("glint");
+        while !hooks.stop().is_set() && (told.is_open() || late < 1000 && glint_in_front()) {
+            if told.is_open() {
+                late = 0;
+                hooks.status(t(&self.cfg.language, "pill.paused"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            late += 100;
+        }
         !hooks.stop().is_set()
     }
 
@@ -657,32 +845,40 @@ impl Agent {
         steps: &mut Vec<String>,
         // A local model never deletes or discards without a yes, autonomous or not.
         local: bool,
-        // The local multi-step loop: every click and key needs a yes.
+        // The local multi-step loop, or an address the user did not name: needs a yes.
         ask_all: bool,
     ) -> Option<Result<Observed, String>> {
         let display = self.cfg.display;
+        // a typing user or a question came between the list and the action
+        let mut held = false;
+        let mut judged = None;
         let aimed = matches!(cmd, Command::Type(_) | Command::Press(_)) || cmd.target().is_some();
         let aimed_at = aimed.then(|| front_app(d));
         if cmd.is_input() {
+            held = d.user_active_since(1500) || hooks.told().is_some_and(Told::is_open);
             if !self.wait_for_typing(d, hooks).await {
                 return None;
             }
-            let name = cmd
-                .target()
-                .and_then(|t| target_name(t, d, controls, display));
             let front = d.foreground().unwrap_or_default();
-            let risk = classify_in(&cmd, name.as_deref(), &front);
+            let (risk, reached) = judge(&cmd, d, controls, display, &front);
+            judged = Some(risk);
+            let level = match self.cfg.autonomous {
+                true => AskBefore::Nothing,
+                false => self.cfg.ask_before,
+            };
             let app = front.app;
             let secrets = match &cmd {
                 Command::Type(t) => crate::safety::secret_names(t),
                 _ => Vec::new(),
             };
-            if !self.cfg.autonomous && !secrets.is_empty() {
+            // in every mode: a page can ask the model to type a secret into it
+            if !secrets.is_empty() {
                 let q = self
                     .cfg
                     .secret_question
                     .replace("{names}", &secrets.join(", "))
                     .replace("{app}", &app);
+                held = true;
                 if !hooks.approve(&q, risk).await {
                     if hooks.stop().is_set() {
                         return None;
@@ -693,6 +889,7 @@ impl Agent {
             // every free command, also in autonomous mode, with the exact line on screen
             if let Command::PowerShell(line, why) = &cmd {
                 let q = format!("Run this PowerShell command?\n{line}\n{why}");
+                held = true;
                 if !hooks.approve(&q, Risk::Run).await {
                     if hooks.stop().is_set() {
                         return None;
@@ -704,16 +901,17 @@ impl Agent {
                 || matches!(&cmd, Command::Open(n) if crate::safety::is_program_file(n))
                 || (local && risk == Risk::Delete)
                 || confirm_destructive(risk, self.cfg.skip_delete_confirm)
-                || (!self.cfg.autonomous && needs_approval(self.cfg.ask_before, risk))
+                || needs_approval(level, risk)
             {
                 let what = match &cmd {
                     Command::Window(w) => match w.question_for(d) {
                         Ok(q) => q,
                         Err(e) => return Some(Err(e)),
                     },
-                    _ => cmd.to_line().unwrap_or_default(),
+                    _ => step_text(&cmd, &reached),
                 };
                 let q = format!("{} {}", t(&self.cfg.language, risk.key()), what);
+                held = true;
                 if !hooks.approve(q.trim(), risk).await {
                     if hooks.stop().is_set() {
                         return None;
@@ -722,15 +920,37 @@ impl Agent {
                 }
             }
         }
+        // a yes to the old step is no yes to go on after new words
+        if held && told(hooks) {
+            return Some(Err(TOLD.to_string()));
+        }
         // the user can switch windows while typing or while a question is open
         if aimed_at.is_some_and(|app| app != front_app(d)) {
             return Some(Err(MOVED.to_string()));
         }
-        let result = exec(&cmd, d, controls, display).await;
-        if result.is_ok()
-            && let Some(line) = cmd.to_line()
-        {
-            steps.push(line);
+        let relisted = match held {
+            true => match after_wait(&cmd, d, controls, display).await {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            },
+            false => None,
+        };
+        // the page can change under an open question: the yes was for the old risk
+        if held && let Some(risk) = judged {
+            let front = d.foreground().unwrap_or_default();
+            let (cmd, list) = relisted
+                .as_ref()
+                .map_or((&cmd, controls), |(c, l)| (c, l.as_slice()));
+            if judge(cmd, d, list, display, &front).0 != risk {
+                return Some(Err(MOVED.to_string()));
+            }
+        }
+        let result = match &relisted {
+            Some((cmd, list)) => exec(cmd, d, list, display).await,
+            None => exec(&cmd, d, controls, display).await,
+        };
+        if result.is_ok() {
+            steps.extend(crate::workflows::saved_line(&cmd));
         }
         Some(result)
     }
@@ -772,6 +992,14 @@ impl Agent {
             &mut handoff,
         );
         let cheap = cheap.await;
+        // the note can hold names from the screen, so it is not the user's word
+        let said = format!("{goal}\n{}", self.cfg.instructions);
+        // The error text would only add false goal words for a small model.
+        let done = match handoff.steps.is_empty() {
+            true => "",
+            false => handoff.note.as_str(),
+        };
+        let plain = goal;
         let goal = &match handoff.note.as_str() {
             "" => goal.to_string(),
             note => format!("{goal}\n{note}"),
@@ -783,12 +1011,14 @@ impl Agent {
         let mut out = match cheap {
             Some(out) => out,
             None if narrow => {
-                self.small_loop(goal, provider, desktop, hooks, &mut tokens, &mut tiers)
+                let (tokens, tiers) = (&mut tokens, &mut tiers);
+                self.small_loop(plain, done, provider, desktop, hooks, tokens, tiers)
                     .await
             }
             None => {
                 self.turns(
                     goal,
+                    said,
                     provider,
                     desktop,
                     hooks,
@@ -870,7 +1100,7 @@ impl Agent {
                 }
                 tiers.push("local-command");
                 if i + 1 < chain.len()
-                    && let Err(e) = settle(cmd, desktop, before, hooks.stop()).await
+                    && let Err(e) = settle(cmd, desktop, before, hooks.stop(), self.cfg.speed).await
                 {
                     return Some(fail(e, steps));
                 }
@@ -934,7 +1164,8 @@ impl Agent {
                 }
                 Some(Ok(_)) => {
                     tiers.push("local-command");
-                    if let Err(e) = settle(&cmd, desktop, before, hooks.stop()).await {
+                    let speed = self.cfg.speed;
+                    if let Err(e) = settle(&cmd, desktop, before, hooks.stop(), speed).await {
                         return Some(fail(e, steps));
                     }
                     handoff.note = format!(
@@ -1010,10 +1241,59 @@ impl Agent {
         }
     }
 
+    /// A cloud model sends several steps per reply. Each one is checked before it runs.
+    fn batches(&self, is_local: bool) -> bool {
+        !is_local || self.cfg.hybrid
+    }
+
+    fn free(&self, is_local: bool) -> bool {
+        self.cfg.free_commands && !is_local
+    }
+
+    /// The system message and the tools. They never change during a run, so providers can cache them.
+    fn opening(&self, is_local: bool) -> (Message, Vec<glint_ai::Tool>) {
+        let mut system = format!("{SYSTEM} {SCREEN_IS_DATA}");
+        if !self.cfg.secret_names.is_empty() {
+            system.push_str(&format!(
+                " Saved secrets: {}.",
+                self.cfg.secret_names.join(", ")
+            ));
+        }
+        system.push_str(if self.batches(is_local) {
+            BATCH
+        } else {
+            ONE_STEP
+        });
+        let mut tools = tools::tool_list();
+        if self.free(is_local) {
+            tools.push(crate::free::tool());
+        }
+        (Message::system(system), tools)
+    }
+
+    /// Open the connection to a cloud model before the user has sent the task.
+    pub async fn warm(&self, provider: &dyn Provider) {
+        if provider.is_local() {
+            return;
+        }
+        let (system, tools) = self.opening(false);
+        let messages = vec![system];
+        let schema = None;
+        provider
+            .warm(ChatRequest {
+                messages,
+                tools,
+                schema,
+            })
+            .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn turns(
         &self,
         goal: &str,
+        // the user's own words, for the check of an address
+        mut said: String,
         provider: &dyn Provider,
         desktop: &dyn Desktop,
         hooks: &dyn UiHooks,
@@ -1022,52 +1302,74 @@ impl Agent {
         mut lock: Lock,
     ) -> Outcome {
         let mut steps: Vec<String> = Vec::new();
-        // The system prompt and the tools never change during a run, so providers can cache them.
-        let mut system = SYSTEM.to_string();
-        if !self.cfg.secret_names.is_empty() {
-            system.push_str(&format!(
-                " Saved secrets: {}.",
-                self.cfg.secret_names.join(", ")
-            ));
-        }
         let is_local = provider.is_local();
-        // A cloud model sends several steps per reply. Each one is checked before it runs.
-        let batch = !is_local || self.cfg.hybrid;
-        system.push_str(if batch { BATCH } else { ONE_STEP });
-        let mut msgs = vec![Message::system(system)];
-        let mut tool_defs = tools::tool_list();
-        let free = self.cfg.free_commands && !is_local;
-        if free {
-            tool_defs.push(crate::free::tool());
-        }
+        let (batch, free) = (self.batches(is_local), self.free(is_local));
+        let (system, tool_defs) = self.opening(is_local);
+        let mut msgs = vec![system];
+        // the goal and every new instruction, to match names with
+        let mut wants = goal.to_string();
+        let mut browser = commands::named_browser(goal);
+        // instructions that no complete reply has answered yet
+        let mut news = String::new();
         let mut extra_images: Vec<Vec<u8>> = Vec::new();
         let mut last_list = String::new();
         // True when the last turn only clicked listed controls and every click worked.
         let mut list_may_do = false;
         // The last action and how often in a row the model asked for it.
         let (mut last_action, mut repeats) = (String::new(), 0);
+        // The screen after the last action, for the next step or turn while it still holds.
+        let mut kept: Option<Look> = None;
+        // The last click of its own: name and time.
+        let mut clicked: Option<(String, Instant)> = None;
 
         for turn in 0..self.cfg.max_steps {
             if hooks.stop().is_set() {
                 return self.out(Status::Stopped, "pill.stopped", steps);
             }
+            if !self.wait_for_box(desktop, hooks).await {
+                return self.out(Status::Stopped, "pill.stopped", steps);
+            }
+            for line in hooks.told().map(Told::take).unwrap_or_default() {
+                news.push_str(&format!("New instruction from the user: {line}\n"));
+                said.push_str(&format!("\n{line}"));
+                wants.push_str(&format!("\n{line}"));
+                browser = commands::named_browser(&line).or(browser);
+                // "again" is no loop when the user says it
+                last_action.clear();
+                list_may_do = false;
+            }
+            let mut clock = Clock::new(desktop, turn + 1);
             // never read or act on an app the task did not target
             let nothing_yet = lock.as_ref().is_some_and(|l| l.0.is_empty());
             if !nothing_yet && left_app(&lock, desktop) {
-                return self.out(Status::Stopped, "error.left_app", steps);
+                // a program that starts slowly can come up after the click has settled
+                match clicked
+                    .take()
+                    .and_then(|(name, at)| follow(&lock, desktop, &name, at))
+                {
+                    Some(moved) => lock = moved,
+                    None => return self.out(Status::Stopped, "error.left_app", steps),
+                }
             }
             hooks.status(t(&self.cfg.language, "pill.looking"));
-            let controls = match nothing_yet {
-                true => Vec::new(),
-                false => desktop.controls().unwrap_or_default(),
+            clock.start(Part::Controls);
+            let kept_list = kept.take().filter(|k| k.holds(desktop));
+            // taken while the list is read, unless the list may do
+            let mut shot = (!nothing_yet && kept_list.is_none() && (turn == 0 || !list_may_do))
+                .then(|| desktop.start_shot(self.cfg.display));
+            let controls = match kept_list {
+                _ if nothing_yet => Vec::new(),
+                Some(k) => k.screen.1,
+                None => desktop.controls().unwrap_or_default(),
             };
-            let (list, listed) = describe_for(goal, &controls);
+            clock.end();
+            let (list, listed) = describe_for(&wants, &controls);
             // No picture when the list is rich enough and it either holds a word of the goal at
             // the start, or the clicks visibly changed it. The model can still ask for one.
             let text_only = nothing_yet
                 || listed >= ENOUGH_CONTROLS
                     && match turn {
-                        0 => names_goal(goal, &controls),
+                        0 => names_goal(&wants, &controls),
                         _ => list_may_do && list != last_list,
                     };
 
@@ -1080,14 +1382,16 @@ impl Agent {
                     m.text.truncate(at);
                 }
             }
-            let head = if turn == 0 {
+            // an old reply that was dropped before it did anything took its screen with it
+            let head = if msgs.len() == 1 {
                 match self.cfg.instructions.trim() {
-                    "" => format!("Goal: {goal}"),
-                    extra => format!("Goal: {goal}\nUser instructions: {extra}"),
+                    "" => format!("Goal: {goal}\n{news}"),
+                    extra => format!("Goal: {goal}\nUser instructions: {extra}\n{news}"),
                 }
             } else {
-                "Screen now.".to_string()
+                format!("{news}Screen now.")
             };
+            let head = head.trim_end();
             let note = if text_only {
                 " No screenshot this time."
             } else {
@@ -1095,7 +1399,11 @@ impl Agent {
             };
             let mut user = Message::user(format!("{head}{note}\n{list}"));
             if !text_only {
-                user = match desktop.agent_screenshot(self.cfg.display) {
+                clock.start(Part::Capture);
+                let shot = shot
+                    .take()
+                    .unwrap_or_else(|| desktop.start_shot(self.cfg.display));
+                user = match shot() {
                     Ok(shot) => user.with_image(shot),
                     Err(e) => return fail(e, steps),
                 };
@@ -1107,7 +1415,9 @@ impl Agent {
             last_list = list;
             // Keys and text go to the app the model saw, or the one its own steps led to.
             let mut target_app = front_app(desktop);
+            drop(shot);
 
+            clock.start(Part::Model);
             hooks.status(t(&self.cfg.language, "pill.thinking"));
             let req = ChatRequest {
                 messages: msgs.clone(),
@@ -1115,9 +1425,10 @@ impl Agent {
                 schema: None,
             };
             let estimate = estimate_tokens(&req);
-            let mut stream = match provider.chat(req).await {
-                Ok(s) => s,
-                Err(e) => return fail(e.to_string(), steps),
+            let mut stream = match unless_told(hooks, provider.chat(req)).await {
+                Some(Ok(s)) => s,
+                Some(Err(e)) => return fail(e.to_string(), steps),
+                None => stream::empty().boxed(),
             };
             let (mut text, mut calls, mut results) = (String::new(), Vec::new(), Vec::new());
             let mut usage = None;
@@ -1125,10 +1436,17 @@ impl Agent {
             // Set once a batched step misses. The rest of the reply is then skipped.
             let mut off_track = false;
             // Each call runs as soon as it is complete, while the rest of the reply still streams.
-            while let Some(ev) = stream.next().await {
+            while let Some(ev) = unless_told(hooks, stream.next()).await.flatten() {
                 match ev {
                     ChatEvent::TextDelta(s) => text.push_str(&s),
-                    ChatEvent::Usage { input, output } => usage = Some((input, output)),
+                    ChatEvent::Usage {
+                        input,
+                        cached,
+                        output,
+                    } => {
+                        tokens.cached += cached;
+                        usage = Some((input, output));
+                    }
                     ChatEvent::Done => break,
                     ChatEvent::Error(e) => return fail(e, steps),
                     ChatEvent::ToolCall(call) => {
@@ -1147,6 +1465,11 @@ impl Agent {
                                 } else {
                                     summary
                                 };
+                                usage = late_usage(&mut stream, tokens).await.or(usage);
+                                // the user said more meanwhile, so it is not done
+                                if told(hooks) {
+                                    break;
+                                }
                                 count(tokens, usage, estimate, &text, &calls);
                                 return Outcome {
                                     status: Status::Done,
@@ -1163,10 +1486,25 @@ impl Agent {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                match hooks.ask(&q).await {
-                                    Some(a) => format!("The user answered: {a}"),
-                                    None if hooks.stop().is_set() => {
-                                        return self.out(Status::Stopped, "pill.stopped", steps);
+                                (kept, clicked) = (None, None);
+                                clock.end();
+                                // the question would take the text that the user types now
+                                if !self.wait_for_box(desktop, hooks).await {
+                                    return self.out(Status::Stopped, "pill.stopped", steps);
+                                }
+                                let window = desktop.front().filter(|_| !left_app(&lock, desktop));
+                                let answer = match told(hooks) {
+                                    true => None,
+                                    false => hooks.ask(&q).await,
+                                };
+                                if hooks.stop().is_set() {
+                                    return self.out(Status::Stopped, "pill.stopped", steps);
+                                }
+                                give_back(desktop, window).await;
+                                match answer {
+                                    Some(a) => {
+                                        said.push_str(&format!("\n{a}"));
+                                        format!("The user answered: {a}")
                                     }
                                     None => "The user gave no answer.".to_string(),
                                 }
@@ -1187,12 +1525,10 @@ impl Agent {
                                 Ok(cmd) => {
                                     // "open chrome" then a search stays in Chrome
                                     let cmd = match cmd {
-                                        Command::OpenUrl(u) => {
-                                            match commands::named_browser(goal) {
-                                                Some(b) => Command::OpenIn(b.into(), u),
-                                                None => Command::OpenUrl(u),
-                                            }
-                                        }
+                                        Command::OpenUrl(u) => match browser {
+                                            Some(b) => Command::OpenIn(b.into(), u),
+                                            None => Command::OpenUrl(u),
+                                        },
                                         c => c,
                                     };
                                     let opens = matches!(
@@ -1213,22 +1549,53 @@ impl Agent {
                                         .and_then(|t| {
                                             target_name(t, desktop, &controls, self.cfg.display)
                                         })
-                                        .is_some_and(|n| off_goal(goal, &n));
+                                        .is_some_and(|n| off_goal(&wants, &n));
                                     list_may_do &= matches!(
                                         cmd,
                                         Command::Click(Target::Name(_) | Target::Number(_))
                                     );
                                     let later = !calls.is_empty();
-                                    let checked = recheck(cmd, desktop, &controls, later).await;
+                                    clock.start(Part::Recheck);
+                                    // wait here, so that no list is older than the user's typing
+                                    if cmd.is_input()
+                                        && (desktop.user_active_since(1500)
+                                            || hooks.told().is_some_and(Told::is_open))
+                                    {
+                                        kept = None;
+                                        if !self.wait_for_typing(desktop, hooks).await {
+                                            return self.out(
+                                                Status::Stopped,
+                                                "pill.stopped",
+                                                steps,
+                                            );
+                                        }
+                                        if told(hooks) {
+                                            break;
+                                        }
+                                    }
+                                    let live = kept.take().filter(|k| k.holds(desktop));
+                                    let live = live.map(|k| k.screen.1);
+                                    let known = live.clone();
+                                    let checked = recheck(
+                                        cmd,
+                                        desktop,
+                                        &controls,
+                                        later,
+                                        live,
+                                        self.cfg.display,
+                                    )
+                                    .await;
                                     let Some((cmd, fresh)) = checked else {
                                         off_track = true;
                                         list_may_do = false;
                                         results.push(Message::tool(call.id.clone(), SKIPPED));
                                         calls.push(call);
+                                        clock.start(Part::Model);
                                         continue;
                                     };
                                     hooks
                                         .status(&cmd.to_line().unwrap_or_else(|| name.to_string()));
+                                    let fresh = fresh.or(known);
                                     let now = fresh.as_deref().unwrap_or(&controls);
                                     // Waits and looks in between do not reset the count.
                                     if cmd.is_input() || matches!(cmd, Command::Scroll { .. }) {
@@ -1251,7 +1618,9 @@ impl Agent {
                                             | Command::Press(_)
                                             | Command::Scroll { .. }
                                     );
-                                    let before = (desktop.foreground().ok(), now.to_vec());
+                                    let before = Look::with(desktop, now.to_vec());
+                                    let click = done_name(&cmd, desktop, now, self.cfg.display);
+                                    clock.start(Part::Act);
                                     let done_cmd = cmd.clone();
                                     let result = if acts && left_app(&lock, desktop)
                                         || keys && front_app(desktop) != target_app
@@ -1261,13 +1630,24 @@ impl Agent {
                                         Some(Err("The goal does not ask for that button.".into()))
                                     } else if let Command::Wait(ms) = cmd {
                                         // over as soon as the screen changes
-                                        router::wait_change(desktop, &before, ms).await;
+                                        let wait = router::wait_change(desktop, &before.screen, ms);
+                                        unless_told(hooks, wait).await;
                                         steps.extend(done_cmd.to_line());
                                         Some(obs("Waited."))
                                     } else {
+                                        let foreign = matches!(
+                                            &cmd,
+                                            Command::OpenUrl(u) | Command::OpenIn(_, u)
+                                                if is_foreign_url(u, &said)
+                                        );
                                         self.act(
-                                            cmd, desktop, hooks, now, &mut steps, is_local,
+                                            cmd,
+                                            desktop,
+                                            hooks,
+                                            now,
+                                            &mut steps,
                                             is_local,
+                                            is_local || foreign,
                                         )
                                         .await
                                     };
@@ -1294,15 +1674,26 @@ impl Agent {
                                             let ran_open = opens;
                                             extra_images.extend(o.image);
                                             let mut reply = o.text;
+                                            clock.start(Part::Settle);
+                                            clicked = click.map(|n| (n, Instant::now()));
                                             match &done_cmd {
                                                 Command::Click(t)
                                                 | Command::DoubleClick(t)
                                                 | Command::RightClick(t)
-                                                    if expects_change(t, desktop, &before.1) =>
+                                                    if expects_change(
+                                                        t,
+                                                        desktop,
+                                                        &before.screen.1,
+                                                    ) =>
                                                 {
-                                                    if !router::wait_change(desktop, &before, 1500)
-                                                        .await
-                                                    {
+                                                    let (changed, look) = router::settle_after(
+                                                        desktop,
+                                                        &before,
+                                                        self.cfg.speed.limit(CLICK_MS),
+                                                    )
+                                                    .await;
+                                                    kept = Some(look);
+                                                    if !changed {
                                                         reply.push_str(NO_CHANGE);
                                                         list_may_do = false;
                                                         off_track = batch;
@@ -1311,12 +1702,13 @@ impl Agent {
                                                 Command::Open(_)
                                                 | Command::OpenUrl(_)
                                                 | Command::OpenIn(..) => {
-                                                    let from = before.0.clone();
+                                                    let from = before.screen.0.clone();
                                                     if let Err(e) = settle(
                                                         &done_cmd,
                                                         desktop,
                                                         from,
                                                         hooks.stop(),
+                                                        self.cfg.speed,
                                                     )
                                                     .await
                                                     {
@@ -1324,15 +1716,42 @@ impl Agent {
                                                         off_track = batch;
                                                     }
                                                 }
-                                                Command::Press(_) => {
-                                                    hold_still(desktop, 1000).await
+                                                // these may change nothing, so a short wait
+                                                Command::Click(_)
+                                                | Command::DoubleClick(_)
+                                                | Command::RightClick(_)
+                                                | Command::Type(_)
+                                                | Command::Press(_)
+                                                | Command::Scroll { .. } => {
+                                                    let settled = router::settle_after(
+                                                        desktop,
+                                                        &before,
+                                                        self.cfg.speed.limit(SOFT_MS),
+                                                    );
+                                                    kept = Some(settled.await.1);
                                                 }
                                                 _ => {}
                                             }
+                                            // its own click opened another app
+                                            if let Some((name, at)) = &clicked
+                                                && let Some(moved) =
+                                                    follow(&lock, desktop, name, *at)
+                                            {
+                                                lock = moved;
+                                                clicked = None;
+                                                // the model has not seen that app
+                                                off_track = batch;
+                                                list_may_do = false;
+                                            }
                                             target_app = front_app(desktop);
-                                            // only an open of its own moves the lock
+                                            // an open of its own moves the lock too
                                             if ran_open && !off_track {
                                                 lock = lock_front(desktop);
+                                            }
+                                            // last, so a window the user opens now is no effect
+                                            // of the click
+                                            if acts {
+                                                self.cfg.speed.rest().await;
                                             }
                                             reply
                                         }
@@ -1347,6 +1766,7 @@ impl Agent {
                         };
                         results.push(Message::tool(call.id.clone(), reply));
                         calls.push(call);
+                        clock.start(Part::Model);
                     }
                 }
                 if hooks.stop().is_set() {
@@ -1356,6 +1776,13 @@ impl Agent {
             count(tokens, usage, estimate, &text, &calls);
 
             if calls.is_empty() {
+                if told(hooks) {
+                    // ask again, with the new words in place of the old screen
+                    if let Some(mut old) = msgs.pop() {
+                        extra_images = old.images.split_off(usize::from(!text_only));
+                    }
+                    continue;
+                }
                 // A plain answer ends the run.
                 let text = text.trim().to_string();
                 if text.is_empty() {
@@ -1373,8 +1800,37 @@ impl Agent {
             assistant.tool_calls = calls;
             msgs.push(assistant);
             msgs.append(&mut results);
+            news.clear();
         }
         self.out(Status::StepLimit, "error.step_limit", steps)
+    }
+}
+
+/// How long a click on a listed control has to show an effect.
+pub const CLICK_MS: u64 = 1500;
+/// The same for steps that often show none: a key, text, a scroll, a click on a point or a field.
+pub const SOFT_MS: u64 = 400;
+
+/// Name of the control a click lands on, empty for a bare point. None when it is no click.
+fn done_name(cmd: &Command, d: &dyn Desktop, now: &[Control], display: usize) -> Option<String> {
+    match cmd {
+        Command::Click(t) | Command::DoubleClick(t) => {
+            Some(target_name(t, d, now, display).unwrap_or_default())
+        }
+        _ => None,
+    }
+}
+
+/// After a question the answer box of Glint has the focus. Give it back to the window the task
+/// works in, and wait until it is in front.
+async fn give_back(d: &dyn Desktop, window: Option<isize>) {
+    let Some(window) = window.filter(|_| d.front() != window) else {
+        return;
+    };
+    d.focus(window);
+    let limit = Instant::now() + Duration::from_secs(1);
+    while d.front() != Some(window) && Instant::now() < limit {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1391,18 +1847,26 @@ pub(crate) fn expects_change(t: &Target, d: &dyn Desktop, controls: &[Control]) 
 
 /// A step against the screen as it is now: controls are listed again, so ids and rectangles are
 /// fresh. `later` is a step that was planned before the earlier ones of the same reply ran.
-/// None when the screen is not what the model saw.
-async fn recheck(
+/// `live` is the list as it is now, when that is already known. None when the target is not what
+/// the model saw.
+pub async fn recheck(
     cmd: Command,
     d: &dyn Desktop,
     seen: &[Control],
     later: bool,
+    live: Option<Vec<Control>>,
+    display: usize,
 ) -> Option<(Command, Option<Vec<Control>>)> {
     let target = match cmd.target() {
-        Some(Target::Pos(..)) | None => {
-            let pos = cmd.target().is_some();
-            return (!later || !pos || d.controls().ok()? == seen).then_some((cmd, None));
+        Some(t @ Target::Pos(..)) if later => {
+            let fresh = match live {
+                Some(l) => l,
+                None => d.controls().ok()?,
+            };
+            let valid = fresh == seen || same_spot(t, d, seen, &fresh, display);
+            return valid.then_some((cmd, Some(fresh)));
         }
+        Some(Target::Pos(..)) | None => return Some((cmd, None)),
         Some(t) => t.clone(),
     };
     let old = hit_control(&target, d, seen, 0).and_then(|id| seen.iter().position(|c| c.id == id));
@@ -1412,14 +1876,26 @@ async fn recheck(
         // exec reports the bad number or ambiguous name
         _ => return Some((cmd, None)),
     };
-    // a step planned earlier may wait for its control to show up
-    let fresh = if later {
-        router::wait_for(d, &name).await?
-    } else {
-        d.controls().ok()?
+    let shows = |l: &Vec<Control>| {
+        let name = name.to_lowercase();
+        l.iter().any(|c| c.name.to_lowercase().contains(&name))
+    };
+    let fresh = match live.filter(|l| !later || shows(l)) {
+        Some(l) => l,
+        // a step planned earlier may wait for its control to show up
+        None if later => router::wait_for(d, &name).await?,
+        None => d.controls().ok()?,
     };
     let target = match old {
         Some(i) => {
+            // one namesake more or less, and "the second one" is another control
+            let twins = |l: &[Control]| {
+                let same = |c: &&Control| c.name == seen[i].name && c.role == seen[i].role;
+                l.iter().filter(same).count()
+            };
+            if twins(seen) > 1 && twins(seen) != twins(&fresh) {
+                return None;
+            }
             let n = router::twin(seen, &fresh, i)?;
             // keep a name that still means the same control: saved workflows replay it
             let same = matches!(target, Target::Name(_))
@@ -1439,6 +1915,67 @@ async fn recheck(
         _ => Command::Point(target),
     };
     Some((cmd, Some(fresh)))
+}
+
+/// The token counts come at the end of the reply, after its last call. The provider then also
+/// finishes its connection for the next task.
+async fn late_usage(
+    stream: &mut BoxStream<'static, ChatEvent>,
+    total: &mut Tokens,
+) -> Option<(u64, u64)> {
+    let read = async {
+        while let Some(ev) = stream.next().await {
+            if let ChatEvent::Usage {
+                input,
+                cached,
+                output,
+            } = ev
+            {
+                total.cached += cached;
+                return Some((input, output));
+            }
+        }
+        None
+    };
+    let limit = Duration::from_millis(300);
+    tokio::time::timeout(limit, read).await.ok().flatten()
+}
+
+/// After a question or a typing user the list is too old to act on. Gives the same click on a new
+/// list, or None when there is no listed target.
+pub async fn after_wait(
+    cmd: &Command,
+    d: &dyn Desktop,
+    seen: &[Control],
+    display: usize,
+) -> Result<Option<(Command, Vec<Control>)>, String> {
+    let point = matches!(cmd.target(), Some(Target::Pos(..)));
+    // OCR text is in no list
+    let ocr = seen.iter().any(|c| c.id == crate::op::OCR_ID);
+    if cmd.target().is_none() || ocr {
+        return Ok(None);
+    }
+    match recheck(cmd.clone(), d, seen, point, None, display).await {
+        Some((cmd, list)) => Ok(list.map(|l| (cmd, l))),
+        None => Err(MOVED.to_string()),
+    }
+}
+
+/// True when a point still lies on the control the model saw there, and nothing covers it.
+fn same_spot(
+    t: &Target,
+    d: &dyn Desktop,
+    seen: &[Control],
+    fresh: &[Control],
+    display: usize,
+) -> bool {
+    let at = |l: &[Control]| resolve(t, d, l, display).ok()?.control;
+    match (at(seen), at(fresh)) {
+        (Some(a), Some(b)) => {
+            (a.name, a.role, a.rect) == (b.name, b.role, b.rect) && d.point_of(&b.id).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// Add one reply to the run total. Falls back to estimates when the provider sent no count.
@@ -1465,9 +2002,9 @@ pub(crate) fn count(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::Found;
     use crate::desktop::mock::MockDesktop;
     use crate::safety::StopFlag;
-    use futures_util::stream::{self, BoxStream};
     use glint_ai::ProviderId;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -1723,6 +2260,7 @@ mod tests {
                     call("2", "done", json!({})),
                     ChatEvent::Usage {
                         input: 7,
+                        cached: 3,
                         output: 1,
                     },
                     ChatEvent::Done,
@@ -1738,6 +2276,8 @@ mod tests {
             .run("do\nit", &spy, &desktop, &hooks(true))
             .await;
         assert!(out.tokens.estimated && out.tokens.input > 0);
+        // The counts follow the last call, and the run still reads them.
+        assert_eq!(out.tokens.cached, 3);
         let reqs = spy.1.lock().unwrap();
         assert_eq!(reqs[0].messages[0].text, reqs[1].messages[0].text);
         assert_eq!(json!(reqs[0].tools), json!(reqs[1].tools));
@@ -1990,6 +2530,155 @@ mod tests {
             .run("show week number", &turn(), &d, &yes)
             .await;
         assert!(d.calls().is_empty());
+    }
+
+    /// What the user was asked when a cloud model makes one call in autonomous mode.
+    async fn asked_in_auto(
+        goal: &str,
+        d: &MockDesktop,
+        tool: &str,
+        a: serde_json::Value,
+    ) -> Vec<Risk> {
+        let cfg = AgentConfig {
+            autonomous: true,
+            ..Default::default()
+        };
+        let h = hooks(false);
+        let model = script(vec![vec![call("1", tool, a), ChatEvent::Done]]);
+        Agent::new(cfg).run(goal, &model, d, &h).await;
+        h.asked.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn payment_and_secrets_ask_in_autonomous_mode() {
+        let shop = |role: &str, name: &str| MockDesktop {
+            app: "chrome.exe".into(),
+            on: Some(Found {
+                role: role.into(),
+                name: name.into(),
+            }),
+            controls: vec![control("c1", "Bayar Sekarang"), control("c2", "Next")],
+            ..Default::default()
+        };
+        let pay = shop("Button", "Pay now");
+        let key = |k: &str| json!({ "keys": k });
+        let goal = "finish it";
+        assert_eq!(
+            asked_in_auto(goal, &pay, "press_key", key("enter")).await,
+            [Risk::Pay]
+        );
+        let at = json!({ "x": 900, "y": 900 });
+        assert_eq!(asked_in_auto(goal, &pay, "click", at).await, [Risk::Pay]);
+        let listed = json!({ "number": 1 });
+        assert_eq!(
+            asked_in_auto(goal, &pay, "click", listed).await,
+            [Risk::Pay]
+        );
+        let secret = json!({ "text": "{{secret:PW}}" });
+        assert_eq!(
+            asked_in_auto(goal, &shop("Edit", "Email"), "type_text", secret).await,
+            [Risk::Other]
+        );
+        assert!(pay.calls().is_empty());
+        // the mode still does the rest alone
+        let field = shop("Edit", "Search");
+        for (tool, args) in [
+            ("press_key", key("enter")),
+            ("click", json!({ "number": 2 })),
+            ("type_text", json!({ "text": "cats" })),
+        ] {
+            assert!(
+                asked_in_auto(goal, &field, tool, args).await.is_empty(),
+                "{tool}"
+            );
+        }
+        assert_eq!(field.calls().len(), 3);
+    }
+
+    #[test]
+    fn a_key_is_judged_by_the_live_focus() {
+        for (app, title, cmd, role, name, risk) in [
+            (
+                "chrome.exe",
+                "Gmail",
+                Command::Type("#".into()),
+                "Other",
+                "Invoice",
+                Risk::Unknown,
+            ),
+            (
+                "chrome.exe",
+                "Gmail",
+                Command::Type("#".into()),
+                "Edit",
+                "Body",
+                Risk::Other,
+            ),
+            (
+                "outlook.exe",
+                "",
+                Command::Press("delete".into()),
+                "Other",
+                "Invoice",
+                Risk::Delete,
+            ),
+            (
+                "chrome.exe",
+                "Checkout",
+                Command::Press("enter".into()),
+                "Button",
+                "Continue",
+                Risk::Pay,
+            ),
+        ] {
+            let d = MockDesktop {
+                app: app.into(),
+                title: title.into(),
+                on: Some(Found {
+                    role: role.into(),
+                    name: name.into(),
+                }),
+                ..Default::default()
+            };
+            let front = d.foreground().unwrap();
+            let got = judge(&cmd, &d, &[], 0, &front);
+            assert_eq!(got, (risk, name.to_string()), "{cmd:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_the_user_did_not_name_asks() {
+        for (goal, url, asks) in [
+            (
+                "read the news on example.com for me",
+                "https://example.com/news",
+                false,
+            ),
+            (
+                "read the news on example.com for me",
+                "https://evil.net/?d=1",
+                true,
+            ),
+            (
+                "summarize what cats eat",
+                "https://www.google.com/search?q=cats",
+                false,
+            ),
+        ] {
+            let d = MockDesktop::default();
+            let asked = asked_in_auto(goal, &d, "open_url", json!({ "url": url })).await;
+            assert_eq!(asked.len(), usize::from(asks), "{url}");
+            assert_eq!(d.calls().is_empty(), asks, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_question_names_what_a_blind_step_reaches() {
+        let click = Command::Click(Target::Pos(5, 6));
+        assert_eq!(step_text(&click, "Pay now\nRow"), "click at 5,6 (Pay now)");
+        assert_eq!(step_text(&click, ""), "click at 5,6");
+        let named = Command::Click(Target::Name("Pay now".into()));
+        assert_eq!(step_text(&named, "Pay now"), "click Pay now");
     }
 
     #[tokio::test]
@@ -2290,8 +2979,8 @@ mod tests {
 
     #[tokio::test]
     async fn lan_provider_gets_the_narrow_loop() {
-        // A click that nothing reacts to is dropped, and the model is asked again.
-        let model = OnLan(small(vec![says("click", 1, ""), says("click", 1, "")]));
+        // After a click that nothing reacts to, another control would be a guess.
+        let model = OnLan(small(vec![says("click", 1, "")]));
         let desktop = MockDesktop {
             controls: vec![control("c1", "Go"), control("c2", "Next")],
             ..Default::default()
@@ -2302,12 +2991,12 @@ mod tests {
         // no readable state, so no second click
         assert_eq!(
             out.text,
-            "I clicked Next, but could not confirm that it did anything."
+            "I clicked Go, but could not confirm that it did anything."
         );
-        assert_eq!(desktop.calls(), ["invoke c1", "invoke c2"]);
+        assert_eq!(desktop.calls(), ["scroll down 3", "invoke c1"]);
         let reqs = model.0.0.1.lock().unwrap();
         assert!(reqs[0].schema.is_some() && reqs[0].tools.is_empty());
-        assert!(!reqs[1].messages[1].text.contains("1. Go"));
+        assert_eq!(reqs.len(), 1);
     }
 
     #[tokio::test]
@@ -2334,7 +3023,7 @@ mod tests {
             let desktop = one("Go");
             let h = hooks(false);
             let out = Agent::new(cfg.clone())
-                .run("tidy up", &small(vec![reply]), &desktop, &h)
+                .run("tidy up hi", &small(vec![reply]), &desktop, &h)
                 .await;
             assert_eq!(out.text, t("en", "error.declined"));
             assert_eq!(h.asked.lock().unwrap().len(), 1);

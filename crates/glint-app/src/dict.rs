@@ -10,6 +10,8 @@ type Boot = Result<(Dictation, Receiver<DictationEvent>), String>;
 pub struct Dict {
     pub shown: String,
     pub partial: String,
+    /// Words said while Glint itself had the keyboard, for its text box.
+    pub held: String,
     typing: bool,
     session: Option<Dictation>,
     rx: Option<Receiver<DictationEvent>>,
@@ -18,7 +20,7 @@ pub struct Dict {
 
 pub enum Poll {
     Running,
-    /// Done. The text is a reason to show the user, if any.
+    /// Done. The text is a reason to show the user, or its key in `strings`.
     Stopped(Option<String>),
 }
 
@@ -45,6 +47,7 @@ impl Dict {
         Self {
             shown: String::new(),
             partial: String::new(),
+            held: String::new(),
             typing,
             session: None,
             rx,
@@ -89,10 +92,14 @@ impl Dict {
                     let (text, stop) = strip_stop(&f);
                     if let Some(t) = spoken(&text) {
                         self.shown = join(&self.shown, &t);
-                        // never type into Glint itself; the text stays on the pill
+                        // never type into Glint itself: its text box takes the words from `held`
+                        let own = glint_win::shell::foreground_is_self();
+                        if own {
+                            self.held = join(&self.held, &t);
+                        }
                         let flyout = glint_win::apps::foreground()
                             .is_some_and(|w| crate::desktop::is_flyout(&w.process_name));
-                        if self.typing && !flyout && !glint_win::shell::foreground_is_self() {
+                        if self.typing && !flyout && !own {
                             let _ = glint_win::input::type_text(&t);
                         }
                     }

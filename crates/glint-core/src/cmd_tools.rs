@@ -814,7 +814,7 @@ pub struct Env<'a> {
     pub extra: &'a Map<String, Value>,
 }
 
-const BROWSER_APPS: [&str; 8] = [
+pub(crate) const BROWSER_APPS: [&str; 8] = [
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -1325,7 +1325,7 @@ fn zip(env: &Env<'_>, name: &str) -> Result<String, String> {
         .find(|p| !p.exists())
         .ok_or("Too many zip files with this name.")?;
     let arg = |p: &Path| p.display().to_string();
-    env.host.run_program(
+    let made = env.host.run_program(
         "tar.exe",
         &[
             "-a".into(),
@@ -1337,7 +1337,12 @@ fn zip(env: &Env<'_>, name: &str) -> Result<String, String> {
             // "./" keeps a name that starts with "-" from being read as an option
             format!("./{base}"),
         ],
-    )?;
+    );
+    if let Err(e) = made {
+        // a stopped tar leaves half a file, and `out` did not exist before
+        let _ = std::fs::remove_file(&out);
+        return Err(e);
+    }
     Ok(format!("Made {}", out.display()))
 }
 

@@ -1,7 +1,7 @@
 //! Kill-on-close job: the model servers die with Glint, also after a crash or a forced kill.
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::sync::OnceLock;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::*;
 
 /// Only for our own servers. Apps the user asked to open must not join the job.
@@ -29,6 +29,31 @@ pub fn kill_with_parent(child: BorrowedHandle<'_>) {
         let _ = unsafe {
             AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle()))
         };
+    }
+}
+
+/// A job around one child and everything it starts. Dropping it lets them all live on.
+pub struct Tree(HANDLE);
+
+impl Tree {
+    pub fn new(child: BorrowedHandle<'_>) -> Option<Self> {
+        // SAFETY: plain creation without a name; Drop closes the handle.
+        let tree = Self(unsafe { CreateJobObjectW(None, None) }.ok()?);
+        // SAFETY: both handles are open for the length of the call.
+        unsafe { AssignProcessToJobObject(tree.0, HANDLE(child.as_raw_handle())) }.ok()?;
+        Some(tree)
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: the job handle is open until Drop.
+        let _ = unsafe { TerminateJobObject(self.0, 1) };
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner of the handle.
+        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 

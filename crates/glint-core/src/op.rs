@@ -13,16 +13,19 @@
 //!
 //! Every action goes through `Agent::act`, so approval rules apply. A second try repeats the
 //! approved action. Nothing is sent when the front window is not the one the task started in.
-use crate::agent::{Agent, MOVED, Outcome, Status, Tokens, left_app, lock_front, settle};
+use crate::agent::{
+    Agent, Clock, MOVED, Outcome, Part, Status, Tokens, follow, left_app, lock_front, settle,
+};
 use crate::commands::{Command, Message, SCROLL_END, Target, parse_message};
 use crate::desktop::{Button, Control, Desktop, Dir, Rect};
 use crate::router::{self, Screen};
-use crate::safety::{Risk, StopFlag, UiHooks, classify_name};
+use crate::safety::{Risk, StopFlag, UiHooks, classify_in};
 use crate::small::{self, words};
 use glint_ai::Provider;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const POLL: Duration = Duration::from_millis(100);
 /// How long a click or typed text has to show an effect.
@@ -313,6 +316,10 @@ pub(crate) async fn choose(
     hooks: &dyn UiHooks,
     list: &[Control],
 ) -> Option<Control> {
+    // the question would take the text that the user types now
+    while hooks.told().is_some_and(|t| t.is_open()) && !hooks.stop().is_set() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let window = d.foreground().map(|w| w.rect).unwrap_or_default();
     let shown = &list[..list.len().min(4)];
     let options: Vec<String> = shown
@@ -348,16 +355,21 @@ pub(crate) async fn choose(
 
 /// What the screen looked like around one control.
 pub(crate) struct Look {
-    screen: Screen,
+    look: router::Look,
     rect: Option<Rect>,
     pixels: Option<u64>,
     pub(crate) value: Option<String>,
 }
 
 pub(crate) fn look(d: &dyn Desktop, at: Option<&Control>) -> Look {
-    let screen = router::screen(d);
+    look_from(d, at, router::Look::new(d))
+}
+
+/// `look`, where the window was just read.
+fn look_from(d: &dyn Desktop, at: Option<&Control>, look: router::Look) -> Look {
     let value = at.and_then(|c| {
-        let now = screen
+        let now = look
+            .screen
             .1
             .iter()
             .find(|o| o.name == c.name && o.role == c.role && o.rect == c.rect)?;
@@ -368,7 +380,7 @@ pub(crate) fn look(d: &dyn Desktop, at: Option<&Control>) -> Look {
         pixels: rect.and_then(|r| d.pixels(r)),
         rect,
         value,
-        screen,
+        look,
     }
 }
 
@@ -382,7 +394,7 @@ fn some_names<'a>(of: &'a [Control], not_in: &'a [Control]) -> Vec<&'a str> {
 
 /// What is different, in words for the model and the user. None means nothing changed.
 pub(crate) fn changes(before: &Look, after: &Look) -> Option<String> {
-    let ((w0, c0), (w1, c1)) = (&before.screen, &after.screen);
+    let ((w0, c0), (w1, c1)) = (&before.look.screen, &after.look.screen);
     let title = |w: &Option<crate::desktop::WindowInfo>| w.as_ref().map(|w| w.title.clone());
     let mut said = Vec::new();
     if title(w0) != title(w1) {
@@ -422,27 +434,41 @@ pub(crate) fn changes(before: &Look, after: &Look) -> Option<String> {
     (!said.is_empty()).then(|| said.join("; "))
 }
 
-/// Poll until something differs from `before`, then until it holds still.
+/// Poll until something differs from `before`, then until it holds still. `max_ms` is real time.
 pub(crate) async fn await_change(
     d: &dyn Desktop,
     before: &Look,
     at: Option<&Control>,
     max_ms: u64,
 ) -> Option<String> {
+    let limit = Instant::now() + Duration::from_millis(max_ms);
+    let mut next_list = Instant::now() + router::LIST_EVERY;
+    let mut last = before.look.glance.clone();
     let mut seen: Option<String> = None;
-    for _ in 0..max_ms / 100 {
+    loop {
         tokio::time::sleep(POLL).await;
+        // the pixels say when a look at the whole list is worth its time
+        let glance = d.glance();
+        let calm = glance.is_some() && !router::differs(&last, &glance);
+        let same = calm
+            && !router::differs(&before.look.glance, &glance)
+            && before.rect.and_then(|r| d.pixels(r)) == before.pixels;
+        last = glance;
+        if same && seen.is_none() && Instant::now() < next_list.min(limit) {
+            continue;
+        }
+        next_list = Instant::now() + router::LIST_EVERY;
         let mut now = look(d, at);
         now.pixels = before.rect.and_then(|r| d.pixels(r));
         let diff = changes(before, &now);
-        if diff.is_some() && diff == seen {
-            return diff;
-        }
+        let still = diff.is_some() && (calm || diff == seen);
         if diff.is_some() {
             seen = diff;
         }
+        if still || Instant::now() >= limit {
+            return seen;
+        }
     }
-    seen
 }
 
 // ---------------------------------------------------------------- act
@@ -478,7 +504,7 @@ impl<'a> Run<'a> {
 /// None: the user stopped the run.
 pub(crate) type Acted = Option<Result<String, String>>;
 
-fn takes_text(role: &str) -> bool {
+pub(crate) fn takes_text(role: &str) -> bool {
     matches!(role, "Edit" | "ComboBox" | "Document")
 }
 
@@ -510,6 +536,11 @@ impl Agent {
     ) -> Acted {
         let d = run.d;
         let ocr = target.id == OCR_ID;
+        if !run.steps.is_empty() {
+            self.cfg.speed.rest().await;
+        }
+        let mut clock = Clock::new(d, run.steps.len() + 1);
+        clock.start(Part::Recheck);
         // fresh ids and rectangles: time passed since the list was made
         let (fresh, i) = if ocr {
             (vec![target.clone()], 0)
@@ -535,9 +566,17 @@ impl Agent {
         } else {
             Command::Click(Target::Number(i as u32 + 1))
         };
-        let before = look(d, Some(&now));
+        let list = if ocr {
+            router::Look::new(d)
+        } else {
+            router::Look::with(d, fresh.clone())
+        };
+        let before = look_from(d, Some(&now), list);
         let app = crate::agent::front_app(d);
+        clock.start(Part::Act);
         let sent = self.send(run, cmd, &fresh).await?;
+        clock.start(Part::Settle);
+        let sent_at = Instant::now();
         if let Err(e) = sent {
             return Some(Err(e));
         }
@@ -549,6 +588,9 @@ impl Agent {
             return Some(Ok("the field has focus".into()));
         }
         if let Some(what) = await_change(d, &before, Some(&now), EFFECT_MS).await {
+            if let Some(lock) = follow(&run.lock, d, &now.name, sent_at) {
+                run.lock = lock;
+            }
             return Some(Ok(what));
         }
         // No readable state: the click may have worked unseen, so it is never sent twice.
@@ -565,7 +607,9 @@ impl Agent {
         if on && picks {
             return Some(Ok("it was already selected".into()));
         }
-        if classify_name(&now.name) != Risk::Other {
+        let click = Command::Click(Target::Name(now.name.clone()));
+        let front = d.foreground().unwrap_or_default();
+        if classify_in(&click, Some(&now.name), None, &front) != Risk::Other {
             return Some(Err(format!(
                 "I clicked {} and saw no change. I did not click again, because it may pay, send or delete.",
                 now.name
@@ -611,6 +655,9 @@ impl Agent {
         text: &str,
     ) -> Acted {
         let d = run.d;
+        if !run.steps.is_empty() {
+            self.cfg.speed.rest().await;
+        }
         if let Some(f) = field {
             let controls = d.controls().unwrap_or_default();
             if let Err(e) = self.click_verified(run, &controls, f).await? {
@@ -816,7 +863,7 @@ impl Agent {
             if let Err(e) = self.send(run, cmd.clone(), &[]).await? {
                 return Some(Err(e));
             }
-            if let Err(e) = settle(&cmd, d, before, run.hooks.stop()).await {
+            if let Err(e) = settle(&cmd, d, before, run.hooks.stop(), self.cfg.speed).await {
                 return Some(Err(e));
             }
             run.lock = lock_front(d);
@@ -915,7 +962,8 @@ impl Agent {
                     let sent = self.send(&mut run, cmd.clone(), &[]).await;
                     match sent {
                         Some(Ok(_)) => {
-                            let settled = settle(&cmd, d, before, hooks.stop()).await;
+                            let settled =
+                                settle(&cmd, d, before, hooks.stop(), self.cfg.speed).await;
                             run.lock = lock_front(d);
                             Some(settled.map(|_| String::new()))
                         }
@@ -1172,8 +1220,9 @@ pub async fn wait(
     };
     let mut writing = start.1 > 0;
     let mut last = None;
-    let ticks = limit.as_millis() / POLL.as_millis();
-    for tick in 0..=ticks {
+    let end = Instant::now() + limit;
+    let mut files_at = Instant::now();
+    loop {
         if stop.is_set() {
             return Err(WaitError::Stopped);
         }
@@ -1183,7 +1232,8 @@ pub async fn wait(
             Cond::Window(x) => has_window(x),
             Cond::NoWindow(x) => !has_window(x),
             // every half second: two equal looks in a row mean the sizes hold still
-            Cond::Download(dir) if tick % 5 == 0 => {
+            Cond::Download(dir) if Instant::now() >= files_at => {
+                files_at = Instant::now() + 5 * POLL;
                 let now = files(dir);
                 writing |= now.1 > 0;
                 let arrived = now.0.iter().any(|f| !start.0.contains(f));
@@ -1198,9 +1248,9 @@ pub async fn wait(
         if met {
             return Ok(());
         }
-        if tick < ticks {
-            tokio::time::sleep(POLL).await;
+        if Instant::now() >= end {
+            return Err(WaitError::Timeout);
         }
+        tokio::time::sleep(POLL).await;
     }
-    Err(WaitError::Timeout)
 }

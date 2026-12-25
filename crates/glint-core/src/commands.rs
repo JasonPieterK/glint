@@ -122,9 +122,10 @@ impl Command {
     /// Text form that `parse_step` reads back. None for steps a workflow cannot replay.
     pub fn to_line(&self) -> Option<String> {
         Some(match self {
-            Command::Click(Target::Name(n)) => format!("click {n}"),
-            Command::Click(Target::Number(n)) => format!("click {n}"),
-            Command::Type(t) if !t.contains('\n') => format!("type {t}"),
+            Command::Click(t) => format!("click {}", aim_line(t)),
+            Command::DoubleClick(t) => format!("double_click {}", aim_line(t)),
+            Command::RightClick(t) => format!("right_click {}", aim_line(t)),
+            Command::Type(t) => format!("type {t}"),
             Command::Press(k) => format!("press {k}"),
             Command::Scroll { dir, amount } => match ENDS.iter().find(|e| e.0 == *dir) {
                 Some(e) if *amount == SCROLL_END => e.1.to_string(),
@@ -136,8 +137,31 @@ impl Command {
             Command::System(s) => s.line(),
             Command::Wait(ms) => format!("wait {ms}"),
             Command::ExpectSelected(n) => format!("expect selected {n}"),
+            Command::Record(on) => format!("record screen {}", if *on { "start" } else { "stop" }),
             _ => return None,
         })
+    }
+}
+
+fn aim_line(t: &Target) -> String {
+    match t {
+        Target::Name(n) => n.clone(),
+        Target::Number(n) => n.to_string(),
+        Target::Pos(x, y) => format!("at {x},{y}"),
+    }
+}
+
+/// Reads `aim_line` back.
+fn parse_aim(text: &str) -> Target {
+    let grid = |n: &str| n.parse().ok().filter(|n| (0..=1000).contains(n));
+    let pos = text
+        .strip_prefix("at ")
+        .and_then(|p| p.split_once(','))
+        .and_then(|(x, y)| Some(Target::Pos(grid(x)?, grid(y)?)));
+    match (pos, text.parse()) {
+        (Some(p), _) => p,
+        (None, Ok(n)) if n > 0 => Target::Number(n),
+        _ => Target::Name(text.to_string()),
     }
 }
 
@@ -455,6 +479,13 @@ const SITES: &[(&str, &str, &str)] = &[
         "https://mail.google.com/mail/u/0/#search/",
     ),
 ];
+
+/// The home page or a search of a site above. Such an address carries nothing to a stranger.
+pub(crate) fn is_known_site(url: &str) -> bool {
+    SITES
+        .iter()
+        .any(|(_, home, search)| url.trim_end_matches('/') == *home || url.starts_with(search))
+}
 
 /// "search SITE for Q", "search Q on SITE", "cari Q di SITE", "open SITE and search for Q".
 /// Gives the query in its own case and the search address of the site.
@@ -1047,9 +1078,18 @@ pub fn for_glint(line: &str, is_app: &dyn Fn(&str) -> bool) -> bool {
 
 /// Like `parse`, plus the lines a saved workflow holds: click NAME, type TEXT, press KEY, wait MS.
 pub fn parse_step(line: &str) -> Option<Command> {
-    // saved text stays as it is, quotes included
-    if let Some(t) = rest_of(line, "type ") {
+    // saved text stays as it is, quotes, spaces and line breaks included
+    if let Some(t) = line.strip_prefix("type ").filter(|t| !t.is_empty()) {
         return Some(Command::Type(t.to_string()));
+    }
+    if let Some(t) = rest_of(line, "double_click ") {
+        return Some(Command::DoubleClick(parse_aim(t)));
+    }
+    if let Some(t) = rest_of(line, "right_click ") {
+        return Some(Command::RightClick(parse_aim(t)));
+    }
+    if let Some(t @ Target::Pos(..)) = rest_of(line, "click ").map(parse_aim) {
+        return Some(Command::Click(t));
     }
     if let Some(c) = parse(line) {
         return Some(c);
@@ -1161,6 +1201,21 @@ mod tests {
             local("open youtube", &|_| true),
             Some(Command::Open("youtube".into()))
         );
+    }
+
+    #[test]
+    fn saved_steps_read_back_the_same() {
+        for c in [
+            Command::Click(Target::Pos(512, 0)),
+            Command::Click(Target::Name("Save as".into())),
+            Command::DoubleClick(Target::Pos(1, 1000)),
+            Command::DoubleClick(Target::Name("report.docx".into())),
+            Command::RightClick(Target::Number(4)),
+            Command::Type("one\ntwo \n".into()),
+            Command::Record(true),
+        ] {
+            assert_eq!(parse_step(&c.to_line().unwrap()), Some(c));
+        }
     }
 
     #[test]

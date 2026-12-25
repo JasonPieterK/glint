@@ -1,0 +1,6 @@
+sha256: 2010-06-11 : Igor Pavlov : Public domain
+
+sha1:
+SHA-1 in C
+By Steve Reid <steve@edmweb.com>
+100% Public Domain

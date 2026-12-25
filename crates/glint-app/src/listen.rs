@@ -21,7 +21,7 @@ pub enum Ev {
     Heard(String),
     /// What the engine heard and details of the clip, for the log.
     Log(String, String),
-    /// Live mode ended with this reason.
+    /// Live mode ended with this reason: a text or its key in `strings`.
     Failed(String),
 }
 

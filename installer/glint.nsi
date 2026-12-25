@@ -197,11 +197,10 @@ Section "$(SEC_CORE)" SecCore
 !endif
   File "${STAGE}\glint.ico"
   File "${STAGE}\LICENSE.txt"
+  File "${STAGE}\THIRD-PARTY-NOTICES.txt"
 
-  SetOutPath "$INSTDIR\vendor\whisper\cuda"
-  File "${STAGE}\vendor\whisper\cuda\*.*"
   SetOutPath "$INSTDIR\vendor\whisper"
-  File /x *.bin /x cuda "${STAGE}\vendor\whisper\*.*"
+  File /x *.bin "${STAGE}\vendor\whisper\*.*"
   SetCompress off
   File "${STAGE}\vendor\whisper\*.bin"
   SetCompress auto
@@ -330,6 +329,7 @@ Section "Uninstall"
   Delete "$INSTDIR\glint-cli.exe"
   Delete "$INSTDIR\glint.ico"
   Delete "$INSTDIR\LICENSE.txt"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   RMDir /r "$INSTDIR\vendor"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

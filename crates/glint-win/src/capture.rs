@@ -60,7 +60,23 @@ pub fn monitors() -> Vec<Rect> {
 
 /// Grab a rectangle of the virtual desktop as RGBA.
 pub fn grab(r: Rect) -> Result<RgbaImage> {
-    let (w, h) = (r.width(), r.height());
+    copy(r, r.width(), r.height())
+}
+
+/// Side of one cell of a glance, in screen pixels.
+const CELL: i32 = 32;
+
+/// The mean brightness of each 32 by 32 cell of a rectangle, to see that something changed.
+/// Too coarse to read, so it needs no password mask. Never keep or send it.
+pub fn glance(r: Rect) -> Option<Vec<u8>> {
+    let cells = |side: i32| (side + CELL - 1) / CELL;
+    let img = copy(r, cells(r.width()), cells(r.height())).ok()?;
+    let gray = |p: &image::Rgba<u8>| ((p[0] as u32 + 2 * p[1] as u32 + p[2] as u32) / 4) as u8;
+    Some(img.pixels().map(gray).collect())
+}
+
+/// Copy a screen rectangle to an image of `w` by `h` pixels.
+fn copy(r: Rect, w: i32, h: i32) -> Result<RgbaImage> {
     if w <= 0 || h <= 0 {
         return Err(fail("empty capture rect"));
     }
@@ -70,17 +86,36 @@ pub fn grab(r: Rect) -> Result<RgbaImage> {
         let dc = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, w, h);
         let old = SelectObject(dc, bmp.into());
-        let copied = BitBlt(
-            dc,
-            0,
-            0,
-            w,
-            h,
-            Some(screen),
-            r.left,
-            r.top,
-            SRCCOPY | CAPTUREBLT,
-        );
+        let copied = if (w, h) == (r.width(), r.height()) {
+            BitBlt(
+                dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                r.left,
+                r.top,
+                SRCCOPY | CAPTUREBLT,
+            )
+        } else {
+            // HALFTONE takes the mean of the pixels it joins
+            SetStretchBltMode(dc, HALFTONE);
+            StretchBlt(
+                dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                SRCCOPY | CAPTUREBLT,
+            )
+            .ok()
+        };
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -143,12 +178,13 @@ pub fn black_out(img: &mut RgbaImage, origin: Rect, rects: &[Rect]) {
 /// Encode as JPEG after scaling the long side to at most `max_side`.
 pub fn encode_jpeg(img: &RgbaImage, max_side: u32, quality: u8) -> Result<Vec<u8>> {
     let (w, h) = scaled_size(img.width(), img.height(), max_side);
-    let rgb = image::DynamicImage::ImageRgba8(if (w, h) == img.dimensions() {
-        img.clone()
-    } else {
-        image::imageops::resize(img, w, h, FilterType::Triangle)
-    })
-    .to_rgb8();
+    let mut rgb = image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+        let p = img.get_pixel(x, y);
+        image::Rgb([p[0], p[1], p[2]])
+    });
+    if (w, h) != img.dimensions() {
+        rgb = image::imageops::resize(&rgb, w, h, FilterType::Triangle);
+    }
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, quality)
         .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)

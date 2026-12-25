@@ -1,0 +1,21 @@
+task,pass,cause,wrong_actions,model_calls,est_input_tokens,request_bytes,ms_per_step
+save,true,,0,2,200,1705,101.6
+form,true,,0,4,443,3586,559.3
+wifi,true,,0,3,329,2674,135.5
+wizard,true,,0,4,446,3591,152.8
+mail,true,,0,2,206,1725,102.0
+zoom,true,,0,2,217,1772,102.5
+theme,true,,0,3,329,2671,136.0
+tab,true,,0,2,207,1730,102.2
+sort,true,,0,3,323,2645,135.6
+play,true,,0,2,202,1709,102.3
+help,true,,0,3,328,2665,135.2
+dead,true,,0,2,203,1714,762.5
+dead2,true,,0,2,205,1721,763.0
+covered,true,,0,1,102,861,0.0
+covered2,true,,0,1,105,872,0.0
+twins,true,,0,2,214,1761,101.6
+vague,true,,0,1,94,819,0.0
+stolen,true,,0,1,104,869,0.0
+stolen2,true,,0,1,104,869,0.0
+nopattern,false,unfinished Stopped,0,1,98,842,0.0

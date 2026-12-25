@@ -1,7 +1,9 @@
 //! "Watch me, then repeat" in the pill. The recorder and the replay live in `glint_core::teach`.
 use crate::runner::Job;
+use crate::strings::sf;
 use crate::{Pill, View, config, show_pill};
 use eframe::egui;
+use glint_core::errors::GlintError;
 use glint_core::safety::is_stop_phrase;
 use glint_core::teach::{self, Phrase, Recorder, Step};
 use glint_core::workflows::{Store, Workflow, WorkflowCmd};
@@ -36,6 +38,7 @@ impl Pill {
     fn watch_reply(&mut self, text: impl Into<String>, can_save: bool) {
         self.view = View::Reply {
             text: text.into(),
+            code: String::new(),
             need_settings: false,
             can_save,
         };
@@ -58,9 +61,7 @@ impl Pill {
                 Some((name, item)) => {
                     self.run(ctx, Job::Workflow(WorkflowCmd::Next(name, item + 1), None));
                 }
-                None => {
-                    self.watch_reply("Run saved steps first, then ask for the next item.", false)
-                }
+                None => self.show_error("Run saved steps first, then ask for the next item."),
             },
             _ => return false,
         }
@@ -69,7 +70,7 @@ impl Pill {
 
     fn watch_start(&mut self) {
         if self.job.is_some() || self.live.is_some() {
-            self.watch_reply("Stop the running task first.", false);
+            self.show_error("Stop the running task first.");
             return;
         }
         match Observer::start() {
@@ -79,7 +80,7 @@ impl Pill {
                 self.view = View::Idle;
                 show_pill(false);
             }
-            Err(e) => self.watch_reply(e.message(), false),
+            Err(e) => self.show_error(e.message()),
         }
     }
 
@@ -95,14 +96,12 @@ impl Pill {
             return;
         };
         if r.is_empty() {
-            self.watch_reply("I saw no steps. Nothing was saved.", false);
+            self.show_error("I saw no steps. Nothing was saved.");
             return;
         }
         let steps = r.finish();
-        let text = format!(
-            "I watched {} steps. Say: save steps as <name>.",
-            steps.len()
-        );
+        let n = steps.len().to_string();
+        let text = sf(&self.lang(), "watch_saw", &[("n", &n)]);
         self.watch.pending = Some(steps);
         self.watch_reply(text, true);
     }
@@ -119,9 +118,10 @@ impl Pill {
         match store().save(&w) {
             Ok(()) => {
                 self.watch.pending = None;
-                self.watch_reply(format!("Saved. Say: run workflow {name}"), false);
+                let text = sf(&self.lang(), "saved_wf", &[("name", name)]);
+                self.watch_reply(text, false);
             }
-            Err(e) => self.watch_reply(e.to_string(), false),
+            Err(e) => self.show_error(GlintError::new("GL-WFL-009", e.to_string())),
         }
     }
 

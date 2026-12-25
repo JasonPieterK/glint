@@ -4,15 +4,15 @@ use crate::apis::OverlayApi;
 use crate::overlay::Overlay;
 use crate::winhost::{SharedConfig, lock};
 use glint_core::commands::Command;
-use glint_core::desktop::{Badge, Button, Control, DResult, Desktop, Dir, Rect, WindowInfo};
+use glint_core::desktop::{
+    Badge, Button, Control, DResult, Desktop, Dir, Found, Rect, Shot, WindowInfo,
+};
+use glint_core::errors::GlintError;
 use glint_core::safety::{Risk, classify, classify_name};
 use glint_win::{apps, capture, input, keyboard, uia::Uia};
 use std::cell::RefCell;
 use std::sync::atomic::AtomicIsize;
 use std::sync::{Arc, Mutex};
-
-/// How long a click waits for the pointer and ring. Keep under 150 ms.
-const AIM_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// The process of the quick settings and notification flyouts.
 pub fn is_flyout(app: &str) -> bool {
@@ -43,7 +43,6 @@ pub struct AppDesktop {
     seen: Mutex<Vec<Control>>,
     /// Ids of the greyed out controls of that snapshot.
     disabled: Mutex<Vec<String>>,
-    aimed: Mutex<Option<std::time::Instant>>,
 }
 
 fn e(err: glint_win::Error) -> String {
@@ -115,7 +114,6 @@ impl AppDesktop {
             target: AtomicIsize::new(0),
             seen: Mutex::default(),
             disabled: Mutex::default(),
-            aimed: Mutex::default(),
         }
     }
 
@@ -143,16 +141,11 @@ impl AppDesktop {
         capture::encode_jpeg(&img, max_side, quality).map_err(e)
     }
 
-    /// Send the pointer and a ring to the target, then give them a moment to be seen.
+    /// Send the pointer and a ring to the target. The overlay draws them on its own thread and
+    /// keeps the pointer there, so the click does not wait.
     fn aim(&self, x: i32, y: i32) {
         self.overlay.cursor_to(x, y);
         self.overlay.tap(x, y);
-        // a refused invoke falls back to a click: that click must not wait a second time
-        let mut last = self.aimed.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|t| t.elapsed().as_millis() > 500) {
-            std::thread::sleep(AIM_DELAY);
-        }
-        *last = Some(std::time::Instant::now());
     }
 
     /// One log line per task with the model tokens it used.
@@ -182,9 +175,11 @@ impl AppDesktop {
         } else {
             "ask"
         };
-        let outcome = result.as_ref().err().map_or("ok", String::as_str);
+        let outcome = result.as_ref().err().map_or("ok".into(), |e| {
+            format!("{} {e}", GlintError::from(e.as_str()).id())
+        });
         self.log
-            .action(what, &window, &format!("{risk:?}"), mode, outcome);
+            .action(what, &window, &format!("{risk:?}"), mode, &outcome);
         result
     }
 }
@@ -201,6 +196,18 @@ impl Desktop for AppDesktop {
         let area = self::monitor(monitor)?;
         self.shot(area, capture::AGENT_MAX_SIDE, capture::AGENT_QUALITY)
     }
+    fn start_shot(&self, monitor: usize) -> Shot<'_> {
+        let area = self::monitor(monitor);
+        let taken = std::thread::spawn(move || {
+            let img = grab_masked(area?)?;
+            capture::encode_jpeg(&img, capture::AGENT_MAX_SIDE, capture::AGENT_QUALITY).map_err(e)
+        });
+        Box::new(move || {
+            taken
+                .join()
+                .unwrap_or_else(|_| Err("The screen capture failed.".into()))
+        })
+    }
     fn crop(&self, r: Rect) -> DResult<Vec<u8>> {
         self.overlay.circle(r);
         self.shot(win_rect(r), capture::MAX_SIDE, capture::CLOSE_UP_QUALITY)
@@ -215,6 +222,10 @@ impl Desktop for AppDesktop {
     }
     fn controls(&self) -> DResult<Vec<Control>> {
         let hwnd = apps::foreground().ok_or("No front window.")?.hwnd;
+        // reading a hung program would block the agent
+        if apps::is_hung(hwnd) {
+            return Err("The front program does not answer.".into());
+        }
         let nodes = with_uia(|u| u.snapshot(hwnd))?;
         *self.disabled.lock().unwrap_or_else(|e| e.into_inner()) = nodes
             .iter()
@@ -243,6 +254,12 @@ impl Desktop for AppDesktop {
         let n: usize = id.parse().ok()?;
         with_uia(|u| Ok(u.value(n))).ok().flatten()
     }
+    fn focused(&self) -> Option<Found> {
+        glint_win::uia::focused()
+    }
+    fn element_at(&self, x: i32, y: i32) -> Option<Found> {
+        glint_win::uia::element_at(x, y)
+    }
     // Only hashed or averaged here, never kept or sent, so no password mask walk is needed.
     // Glint's own windows are left out of captures.
     fn pixels(&self, r: Rect) -> Option<u64> {
@@ -251,6 +268,9 @@ impl Desktop for AppDesktop {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         img.as_raw().hash(&mut h);
         Some(h.finish())
+    }
+    fn glance(&self) -> Option<Vec<u8>> {
+        capture::glance(apps::foreground()?.rect)
     }
     fn color(&self, r: Rect) -> Option<(u8, u8, u8)> {
         main_color(&capture::grab(win_rect(r)).ok()?)
@@ -399,6 +419,18 @@ impl Desktop for AppDesktop {
     fn user_active_since(&self, ms: u64) -> bool {
         // real key presses only; our own SendInput does not count
         keyboard::last_key_tick().is_some_and(|t| u64::from(keyboard::now().wrapping_sub(t)) < ms)
+    }
+    fn user_input_since(&self, ms: u64) -> bool {
+        input::user_active_since(ms.min(u32::MAX.into()) as u32)
+    }
+    fn front(&self) -> Option<isize> {
+        apps::foreground().map(|w| w.hwnd)
+    }
+    fn focus(&self, window: isize) {
+        glint_win::shell::set_foreground(window);
+    }
+    fn timing(&self, line: &str) {
+        self.log.action(line, "", "Other", "", "ok");
     }
     fn show_badges(&self, badges: Vec<Badge>) -> DResult<()> {
         self.overlay.show_badges(badges);

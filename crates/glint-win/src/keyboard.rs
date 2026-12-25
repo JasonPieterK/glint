@@ -1,7 +1,7 @@
 //! Real key presses only. Keys sent with SendInput carry the injected flag and are skipped,
 //! so our own typing never looks like the user. Also spots two Escape presses within one second.
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, OnceLock, mpsc};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -12,7 +12,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 static LAST_KEY: AtomicU32 = AtomicU32::new(0);
 static LAST_ESC: AtomicU32 = AtomicU32::new(0);
 static DOUBLE_ESC: AtomicBool = AtomicBool::new(false);
-static START: Once = Once::new();
 
 const DOUBLE_ESC_MS: u32 = 1000;
 
@@ -143,21 +142,27 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 /// Install the hook once, on its own thread with a message loop.
-pub fn start() {
-    START.call_once(|| {
-        std::thread::spawn(|| {
+/// False when Windows refused it: then Esc twice and the hotkey recorder do not work.
+pub fn start() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
             // SAFETY: the hook lives as long as this thread's message loop, which never ends.
             unsafe {
                 let module = GetModuleHandleW(None).ok();
                 if SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), module.map(Into::into), 0).is_err()
                 {
+                    let _ = tx.send(false);
                     return;
                 }
+                let _ = tx.send(true);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
             }
         });
-    });
+        rx.recv().unwrap_or(false)
+    })
 }
 
 /// Current tick, the same clock as `last_key_tick`.

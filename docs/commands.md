@@ -136,7 +136,7 @@ If another program uses the dictation hotkey, Glint tries `ctrl+alt+d`, `ctrl+al
 Press `ctrl+alt+l`, use the voice button on the pill, or use the tray menu. The microphone stays open.
 A pause of 0.6 s ends an utterance, and Glint runs it as a command. A new utterance waits for the running task.
 Say "stop", "berhenti" or "cancel" to stop the task. Mute stops listening only. Press Esc twice to stop all.
-Live mode always asks for approval, also when Autonomous mode is on. A spoken "yes" does not approve.
+Live mode asks for approval like typed commands do. With Autonomous mode on, it still asks before a payment, a saved secret, a PowerShell line, and a delete or close unless you turned that off. A spoken "yes" does not approve.
 
 ## Sums, browsers and free commands
 

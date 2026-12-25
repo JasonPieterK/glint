@@ -26,7 +26,8 @@ The script replaces `dist\`. Output:
 | `whisper-bin-win-cuda-12.4.0-x64.zip` (whisper.cpp b5907) | 735571214 | `vendor\whisper\cuda\` |
 | `ggml-large-v3-turbo-q5_0.bin` | 574041195 | `vendor\whisper\` |
 
-Glint uses the CUDA server and the large model when `nvcuda.dll` (NVIDIA driver) exists.
+These two files are for a build from source only. The installer leaves them out, because the NVIDIA DLLs have
+their own licence terms. A source build uses the CUDA server and the large model when `nvcuda.dll` (NVIDIA driver) exists.
 Otherwise, or if that server does not start, it uses the CPU server and `ggml-base-q5_1.bin`.
 
 ## Size limit

@@ -4,6 +4,7 @@ Commands:
 
 ```
 glint-cli bench                    # mock suite, no model, no real input
+glint-cli measure --runs 20        # p50 and p95 of controls and capture; sends no input, saves no picture
 glint-cli bench --provider local-fake # llama-server on the fake desktop, or --url and --model
 glint-cli bench --provider local   # llama-server + Qwen3VL-2B, reads the screen, sends no input
 ```
@@ -56,7 +57,6 @@ The loop stopped after rounds 6 and 7 gave no gain.
 
 - One core task stays unfinished by design: the small model never clicks "Accept".
 - The held tasks were written by the same author as the fixes, before tuning. Treat them as a weak check.
-- The shorter prompt and schema are not tested on a real model. A small model can do worse with less text.
 - Seconds per step: not measured. The mock time is mostly the agent waiting for the screen.
 - Files `mock.csv`, `mock-batched.csv`, `mock-local.csv` in `bench/results` are from the older harness.
 
@@ -92,16 +92,42 @@ Not measured: a real model.
 
 ## Real model on the fake desktop
 
-Not measured. A game or emulator (FortniteClient, then HD-Player) was running, so no model was loaded. To run later:
+Measured 2026-12-25 on an AMD Ryzen 5 9600X with a GTX 1080 Ti. The 2B model runs on the CPU in the bundled
+`llama-server`. The 4B model runs on the GPU in Ollama. "Old" is commit `b3bdcd0`, "new" is the small-model loop
+after round 8. Token counts are estimates. A task fails when it has one wrong action or does not reach its end.
 
-```
-glint-cli bench --provider local-fake
-glint-cli bench --provider local-fake --url http://127.0.0.1:11434/v1 --model qwen3-vl:4b
-glint-cli bench --provider local-fake --url http://127.0.0.1:11434/v1 --model qwen3-vl:4b --full
-```
+The `fresh` set has 40 tasks that another author wrote without a look at the engine rules.
 
-`--full` gives the model the whole agent loop with screenshots. The fake screenshot has no readable
-text, so the model has only the control list.
+| Model, set | Passed, old to new | Wrong actions | Model calls | Input tokens | ms per step |
+|---|---|---|---|---|---|
+| 2B, fresh | 3/40 to 26/40 | 171 to 9 | 168 to 71 | 25387 to 10076 | 1794 to 1074 |
+| 4B, fresh | 26/40 to 31/40 | 6 to 3 | 116 to 71 | 17215 to 10119 | 5925 to 812 |
+| 2B, core + tune + held + new | not finished in 280 s, to 50/52 | to 3 | to 60 | to 7626 | to 823 to 995 |
+| 4B, core + tune + held + new | not finished in 290 s, to 50/52 | to 0 | to 58 | to 7355 | to 600 to 796 |
+| 8B on the GPU, fresh | not measured, to 32/40 | to 3 | to 71 | to 10064 | to 1021 |
+
+### Rounds
+
+| Round | Change | 2B, 52 tasks | 4B, 52 tasks |
+|---|---|---|---|
+| 1 | A closed thinking block for Ollama: 13 output tokens per step, not 130. The engine ends the task | not valid | 42 |
+| 2 | The block goes to Ollama only, because `llama-server` refuses it | 38 | |
+| 3 | Look further down before a guess. No "Cancel" or "Decline" unless the goal says it | | 47 |
+| 4 | The engine takes the text of a search from the goal. Text that the user did not say is not typed | 48 | 49 |
+| 5 | "find the language button" names a control, not a search | 49 | |
+| 6 | Stop after a click that gives no effect. A text field is first for a text goal | 50 | 50 |
+| 7, 8 | A text field is known by its role. After the text, only Enter or a named button | 50 | 50 |
+
+On `fresh`, the first run gave 27 (2B) and 30 (4B) with 11 and 5 wrong actions. Rounds 7 and 8 were made after that
+run and changed this to 26 and 31 with 9 and 3. Thus the first run is the clean check, and the set is no longer unseen.
+
+### Limits
+
+- The fake desktop has no pictures. Real programs have more controls and slower changes.
+- The model still picks a near name at times: "Change password" for a two-factor goal.
+- "Log out of all other sessions" is refused. A small model may not click a control with that risk.
+- The 8B model passes 32 of 40 fresh tasks and 48 of 52 others, and it is slower. The 4B model is the better choice.
+- One run for each round. Two runs can differ by one task.
 
 ## Local model (Qwen3VL-2B, Q4)
 

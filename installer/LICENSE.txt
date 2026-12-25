@@ -4,7 +4,7 @@ Copyright (c) 2026 Saad Kamal and Opensky contributors
 
 Glint is released under the MIT License below. Glint bundles third-party
 programs (whisper.cpp, llama.cpp, the LLVM OpenMP runtime and the Microsoft
-Visual C++ runtime) that carry their own licenses.
+Visual C++ runtime) that carry their own licenses. See THIRD-PARTY-NOTICES.txt.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

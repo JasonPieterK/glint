@@ -1,8 +1,9 @@
 //! Runs `glint_core::cmd_tools` on this PC.
-use crate::runner::{Cached, Hooks, UiEv, ask_level, local_commands, provider_config};
+use crate::runner::{Cached, Hooks, UiEv, ask_level, connect, local_commands, provider_config};
+use crate::strings::{s, sf};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use glint_ai::{ChatEvent, ChatRequest, Message, ProviderRegistry};
+use glint_ai::{ChatEvent, ChatRequest, Message};
 use glint_core::agent::settle;
 use glint_core::cmd_tools::{Dirs, Env, Host, Step, Tool, parse_one, run};
 use glint_core::config::Config;
@@ -14,6 +15,11 @@ use std::time::{Duration, SystemTime};
 
 /// The text of the last write command, for "save it as".
 static DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Zipping a large folder takes minutes. Longer than this is a hang.
+const PROGRAM_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// A little more than the time limit that curl gets.
+const FETCH_LIMIT: Duration = Duration::from_secs(25);
 
 struct Pc<'a> {
     provider: tokio::sync::Mutex<&'a mut Cached>,
@@ -33,16 +39,19 @@ impl Host for Pc<'_> {
         clipboard::sequence()
     }
     fn run_program(&self, program: &str, args: &[String]) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
+        use std::os::windows::{io::AsHandle, process::CommandExt};
         // the full path: a tar.exe in the current folder must not run
         let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("No SystemRoot.")?)
             .join("System32")
             .join(program);
-        let status = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(args)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status()
+            .spawn()
             .map_err(|e| e.to_string())?;
+        glint_win::job::kill_with_parent(child.as_handle());
+        let status = glint_win::ps::wait(&mut child, PROGRAM_LIMIT, || self.hooks.stop.is_set())
+            .map_err(|e| e.message())?;
         status
             .success()
             .then_some(())
@@ -58,6 +67,7 @@ impl Host for Pc<'_> {
     }
     fn start_timer(&self, secs: u64, label: String) {
         let hooks = self.hooks.clone();
+        let lang = self.cfg.language.clone();
         // shortcut: timers live in this process only, save them to disk if users need more
         std::thread::spawn(move || {
             // wall clock, so time asleep counts
@@ -66,11 +76,11 @@ impl Host for Pc<'_> {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let text = if label.is_empty() {
-                "Time is up.".to_string()
+                s(&lang, "time_up")
             } else {
-                format!("Reminder: {label}")
+                sf(&lang, "reminder", &[("text", &label)])
             };
-            hooks.send(UiEv::Alert(text));
+            hooks.send(UiEv::Alert(text, String::new()));
         });
     }
     fn cloud_model(&self) -> Option<String> {
@@ -79,16 +89,11 @@ impl Host for Pc<'_> {
     }
     async fn complete(&self, system: &str, user: &str) -> Result<String, String> {
         let pcfg = provider_config(self.cfg)?;
-        let key = serde_json::to_string(&pcfg).unwrap_or_default();
         let mut cached = self.provider.lock().await;
         // shared with the agent, so a local server stays loaded
-        if cached.as_ref().is_none_or(|(k, _)| *k != key) {
-            **cached = None;
-            let built = ProviderRegistry::build(&pcfg)
-                .await
-                .map_err(|e| e.to_string())?;
-            **cached = Some((key, built));
-        }
+        connect(&pcfg, &mut cached)
+            .await
+            .map_err(|e| e.to_string())?;
         let provider = &cached.as_ref().ok_or("No model.")?.1;
         let request = ChatRequest {
             messages: vec![Message::system(system), Message::user(user)],
@@ -134,7 +139,8 @@ impl Host for Pc<'_> {
         Some(crate::config::data_dir())
     }
     async fn fetch(&self, url: &str) -> Result<String, String> {
-        use std::os::windows::process::CommandExt;
+        use std::io::Read;
+        use std::os::windows::{io::AsHandle, process::CommandExt};
         let exe = PathBuf::from(std::env::var_os("SystemRoot").ok_or("No SystemRoot.")?)
             .join(r"System32\curl.exe");
         let mut cmd = std::process::Command::new(exe);
@@ -148,15 +154,29 @@ impl Host for Pc<'_> {
             "Glint",
             url,
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let out = tokio::task::spawn_blocking(move || cmd.output())
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err("the page did not load.".into());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let stop = self.hooks.stop.clone();
+        // Quit waits for this thread, so it must see the stop flag too
+        tokio::task::spawn_blocking(move || {
+            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            glint_win::job::kill_with_parent(child.as_handle());
+            let mut pipe = child.stdout.take().ok_or("No output.")?;
+            let reader = std::thread::spawn(move || {
+                let mut page = Vec::new();
+                pipe.read_to_end(&mut page).map(|_| page)
+            });
+            let status = glint_win::ps::wait(&mut child, FETCH_LIMIT, || stop.is_set())
+                .map_err(|e| e.message())?;
+            match reader.join() {
+                Ok(Ok(page)) if status.success() => Ok(String::from_utf8_lossy(&page).into_owned()),
+                _ => Err("the page did not load.".into()),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -227,7 +247,7 @@ pub async fn job(
                     let before = desktop.foreground().ok();
                     text = local_commands(std::slice::from_ref(cmd), cfg, hooks, desktop).await?;
                     if i + 1 < count || j + 1 < cmds.len() {
-                        settle(cmd, desktop, before, hooks.stop()).await?;
+                        settle(cmd, desktop, before, hooks.stop(), cfg.action_speed).await?;
                     }
                 }
             }

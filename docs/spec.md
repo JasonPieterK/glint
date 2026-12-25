@@ -22,8 +22,9 @@ Glint is a Windows-only AI desktop agent written in Rust.
 
 ## Dynamic Island pill
 - Rest: a small pill sized to its content (logo, state label, mic). Minimum about 140x36. Text never clips. Width equals measured text plus padding, clamped to the display width.
-- States grow smoothly (spring or 400 ms ease-out) to: listening (wave), thinking (spinner and step text), reply (card with max height, then scroll), approval (confirm buttons), settings.
-- Long text wraps inside the expanded card. The rest pill never truncates. The pill shrinks when idle.
-- Window: borderless, transparent, always on top, no taskbar entry, top-center anchor, per-monitor v2 DPI aware. The OS window resizes in step with the animation so nothing clips.
-- Overlay: a second full-display transparent click-through window (WS_EX_TRANSPARENT and WS_EX_LAYERED). It is hidden from capture (WDA_EXCLUDEFROMCAPTURE). It shows pointer, labels, badges.
-- Reduced motion and high contrast: solid #1a2a4d surface.
+- States grow with one spring (see Motion in design.md) to: listening (voice icon), thinking (dots and step text), reply (card with max height, then scroll), approval (confirm buttons), settings.
+- Long text wraps inside the expanded card. The rest pill never truncates. The header of a running task has a fixed width and ends a long step with an ellipsis. The pill shrinks when idle.
+- Ctrl+Space keeps the size morph. The text box accepts text at once.
+- Window: borderless, transparent, always on top, no taskbar entry, top-center anchor, per-monitor v2 DPI aware. The OS window keeps its size during a morph, and the pill is painted in its center. The window grows only before a morph to a target that does not fit. A window region passes clicks in the empty part to the window below.
+- Overlay: a second full-display transparent click-through window (WS_EX_TRANSPARENT and WS_EX_LAYERED). It is hidden from capture (WDA_EXCLUDEFROMCAPTURE). It shows pointer, labels, badges. Each item uses the scale of its own monitor. It repaints only while something changes.
+- Reduced motion: the size changes at once, the content fades in 120 ms, nothing pulses. High contrast: Windows system colors.

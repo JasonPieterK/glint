@@ -1,14 +1,11 @@
 //! Gemini native `streamGenerateContent` with vision and tools.
-use std::time::Duration;
-
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures_util::stream::BoxStream;
 use serde_json::{Value, json};
 
 use crate::compat::merge_objects;
-use crate::defaults::REQUEST_TIMEOUT_SECS;
-use crate::error::{Result, status_error};
-use crate::stream::{Step, sse_stream};
+use crate::error::Result;
+use crate::stream::{Endpoint, Reader, Step};
 use crate::types::{ChatEvent, ChatRequest, Provider, ProviderId, Role, ToolCall};
 use crate::url_check::normalize_base_url;
 
@@ -21,24 +18,18 @@ pub struct GeminiParams {
 }
 
 pub struct Gemini {
-    http: reqwest::Client,
-    url: String,
-    key: String,
+    ep: Endpoint,
     extra_body: Value,
 }
 
 impl Gemini {
     pub fn new(p: GeminiParams) -> Result<Self> {
         let root = normalize_base_url(&p.base_url)?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .build()?;
+        let url = format!("{root}/models/{}:streamGenerateContent?alt=sse", p.model);
         // The key goes in a header, never in the URL.
+        let headers = vec![("x-goog-api-key".into(), p.key)];
         Ok(Self {
-            http,
-            url: format!("{root}/models/{}:streamGenerateContent?alt=sse", p.model),
-            key: p.key,
+            ep: Endpoint::new(url, "Google".into(), headers)?,
             extra_body: p.extra_body,
         })
     }
@@ -171,11 +162,37 @@ impl GeminiReader {
                 // Thinking tokens are billed as output.
                 let output =
                     n("candidatesTokenCount").unwrap_or(0) + n("thoughtsTokenCount").unwrap_or(0);
-                out.push(ChatEvent::Usage { input, output });
+                out.push(ChatEvent::Usage {
+                    input,
+                    cached: n("cachedContentTokenCount").unwrap_or(0),
+                    output,
+                });
             }
             out.push(ChatEvent::Done);
         }
         (out, done)
+    }
+}
+
+impl Reader for GeminiReader {
+    fn data(&mut self, data: &str) -> Step {
+        let (events, stop) = match serde_json::from_str::<Value>(data) {
+            Ok(v) => self.feed(&v),
+            Err(_) => (
+                vec![ChatEvent::Error(
+                    "Glint could not read the model's reply.".into(),
+                )],
+                true,
+            ),
+        };
+        Step { events, stop }
+    }
+    fn whole(v: &Value) -> Vec<ChatEvent> {
+        let (mut events, done) = Self::default().feed(v);
+        if !done {
+            events.push(ChatEvent::Error("Invalid response from the model.".into()));
+        }
+        events
     }
 }
 
@@ -186,35 +203,14 @@ impl Provider for Gemini {
     }
 
     fn is_local(&self) -> bool {
-        crate::is_local_url(&self.url)
+        crate::is_local_url(&self.ep.url)
     }
     async fn chat(&self, req: ChatRequest) -> Result<BoxStream<'static, ChatEvent>> {
-        let resp = self
-            .http
-            .post(&self.url)
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .header("x-goog-api-key", &self.key)
-            .json(&build_body(&req, &self.extra_body))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(status_error("Google", resp.status().as_u16()));
-        }
-        let mut reader = GeminiReader::default();
-        Ok(sse_stream(resp, move |data| {
-            match serde_json::from_str::<Value>(data) {
-                Ok(v) => {
-                    let (events, stop) = reader.feed(&v);
-                    Step { events, stop }
-                }
-                Err(_) => Step {
-                    events: vec![ChatEvent::Error(
-                        "Glint could not read the model's reply.".into(),
-                    )],
-                    stop: true,
-                },
-            }
-        }))
+        let body = build_body(&req, &self.extra_body);
+        Ok(self.ep.chat::<GeminiReader>(&body).await?)
+    }
+    async fn warm(&self, _: ChatRequest) {
+        self.ep.warm().await;
     }
 }
 

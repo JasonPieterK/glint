@@ -26,8 +26,31 @@ fn send(inputs: &[INPUT]) -> Result<()> {
     if n as usize == inputs.len() {
         Ok(())
     } else {
+        let up = still_down(&inputs[..n as usize]);
+        if !up.is_empty() {
+            // SAFETY: as above.
+            unsafe { SendInput(&up, size_of::<INPUT>() as i32) };
+        }
         Err(fail("SendInput blocked"))
     }
+}
+
+/// Key releases for the keys that `sent` pressed and did not release, last key first.
+fn still_down(sent: &[INPUT]) -> Vec<INPUT> {
+    let mut down: Vec<KEYBDINPUT> = Vec::new();
+    for i in sent.iter().filter(|i| i.r#type == INPUT_KEYBOARD) {
+        // SAFETY: the type field says that the union holds a KEYBDINPUT.
+        let k = unsafe { i.Anonymous.ki };
+        if k.dwFlags.contains(KEYEVENTF_KEYUP) {
+            down.retain(|d| (d.wVk, d.wScan) != (k.wVk, k.wScan));
+        } else {
+            down.push(k);
+        }
+    }
+    down.iter()
+        .rev()
+        .map(|k| key(k.wVk.0, k.wScan, k.dwFlags | KEYEVENTF_KEYUP))
+        .collect()
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
@@ -139,6 +162,10 @@ fn modifier_vk(m: Modifier) -> u16 {
 
 /// Press a virtual key with modifiers held (down in order, up in reverse).
 pub fn key_press(vk: u16, mods: &[Modifier]) -> Result<()> {
+    send(&key_events(vk, mods))
+}
+
+fn key_events(vk: u16, mods: &[Modifier]) -> Vec<INPUT> {
     let ext = if is_extended(vk) {
         KEYEVENTF_EXTENDEDKEY
     } else {
@@ -155,7 +182,7 @@ pub fn key_press(vk: u16, mods: &[Modifier]) -> Result<()> {
             .rev()
             .map(|m| key(modifier_vk(*m), 0, KEYEVENTF_KEYUP)),
     );
-    send(&v)
+    v
 }
 
 /// Navigation keys need the extended flag, or Windows reads them as numpad keys.
@@ -297,6 +324,29 @@ mod tests {
                 && parse_chord("a+b").is_none()
                 && parse_chord("f13").is_none()
         );
+    }
+
+    #[test]
+    fn a_cut_chord_releases_what_it_pressed() {
+        let all = key_events(b'L' as u16, &[Modifier::Ctrl, Modifier::Shift]);
+        let released = |n: usize| -> Vec<u16> {
+            still_down(&all[..n])
+                .iter()
+                .map(|i| {
+                    // SAFETY: still_down gives keyboard records only.
+                    let k = unsafe { i.Anonymous.ki };
+                    assert!(k.dwFlags.contains(KEYEVENTF_KEYUP));
+                    k.wVk.0
+                })
+                .collect()
+        };
+        let (ctrl, shift) = (VK_CONTROL.0, VK_SHIFT.0);
+        assert_eq!(released(0), []);
+        assert_eq!(released(1), [ctrl]);
+        assert_eq!(released(3), [b'L' as u16, shift, ctrl]);
+        assert_eq!(released(4), [shift, ctrl]);
+        assert_eq!(released(5), [ctrl]);
+        assert_eq!(released(6), []);
     }
 
     #[test]
